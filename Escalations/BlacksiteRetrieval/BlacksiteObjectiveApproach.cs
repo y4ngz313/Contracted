@@ -31,6 +31,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     // (BlacksiteReachability.Route), so a crossing through the mineshaft car is Reachable
     // and a point nobody can walk to is never published. What may never be published is a standing
     // point inside a sealed container, one no body fits in, or one without a complete route.
+    //
+    // #1788 W2-S2: and two more, before the route. A candidate within FailedStandMetres of a point
+    // an attempt for this objective already failed at is avoided (`failed`; both rings) while any
+    // other admissible candidate exists, and re-published only as the ring's last admissible point,
+    // bounded by the six-failure history; an open-object candidate whose settled body has no pickup
+    // line to the object is refused (`sight`; PickupLineRefusal, the live pickup's own line).
     internal static class BlacksiteObjectiveApproach
     {
         /// <summary>
@@ -82,6 +88,45 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// with is inside the container as far as a walking member is concerned.
         /// </summary>
         internal const float BarrierClearance = BlacksitePhysicalStep.BodyRadius;
+
+        /// <summary>
+        /// #1788 W2-S2: the pickup line's geometry, unchanged from HasPhysicalAccess: from the body's
+        /// chest (this far over its transform) to the object lifted this far, no longer than this.
+        /// </summary>
+        internal const float PickupEyeHeight = 1.2f;
+        internal const float PickupTargetLift = .15f;
+        internal const float PickupLineReach = 2.2f;
+
+        /// <summary>
+        /// #1788 W2-S2: the one pickup line, used by the live pickup (HasPhysicalAccess, from the
+        /// carrier's transform) and by the open-object ring (from a candidate's settled pose), so a
+        /// published point is one the gate can admit. Null when clear, else the refusal text the live
+        /// pickup has always logged. The object and the body are not obstacles, nor is an opened
+        /// cache's simple collision shell, which still encloses its item (the player reach contract);
+        /// shipping-container and room walls always are. Dune salvage 324 published a point the gate
+        /// then refused `blocked by BathroomTileMesh layer=8` on every tick.
+        /// </summary>
+        internal static string PickupLineRefusal(Vector3 bodyPosition, Transform target, Transform carrier, Transform openedCache, int mask)
+        {
+            Vector3 origin = bodyPosition + Vector3.up * PickupEyeHeight;
+            Vector3 end = target.position + Vector3.up * PickupTargetLift;
+            float length = Vector3.Distance(origin, end);
+            if (length > PickupLineReach) return "item beyond reach";
+            RaycastHit[] hits = PickupLineHits;
+            int count = Physics.RaycastNonAlloc(origin, (end - origin).normalized, hits, length, mask, QueryTriggerInteraction.Ignore);
+            // A full buffer is not guaranteed to hold the nearest hits: ask again, allocating only then.
+            if (count == hits.Length) { hits = Physics.RaycastAll(origin, (end - origin).normalized, length, mask, QueryTriggerInteraction.Ignore); count = hits.Length; }
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit hit = hits[i];
+                if (hit.transform.IsChildOf(target) || (carrier != null && hit.transform.IsChildOf(carrier))) continue;
+                if (openedCache != null && hit.transform.IsChildOf(openedCache)) continue;
+                return $"blocked by {hit.collider.name} layer={hit.collider.gameObject.layer}";
+            }
+            return null;
+        }
+        // Scratch for the pickup line (a 2.2 m segment never meets 32 colliders). Main thread only, like StandPath.
+        private static readonly RaycastHit[] PickupLineHits = new RaycastHit[32];
 
         /// <summary>
         /// The Shadow Raid barrier that currently hides the drive, if any. Resolved exactly the way
@@ -163,6 +208,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// (<c>BlacksiteObjectiveManifestController.ReachabilityOrigin</c>), never the operator's own
         /// motor. The unreachable verdict is the holder's own route instead (HolderReach).
         /// </param>
+        /// <param name="pickupTarget">
+        /// #1788 W2-S2: the object the open ring's pickup line is measured to, or null for none. The
+        /// lock ring never measures one: the object is behind the barrier it is opening.
+        /// </param>
+        /// <param name="openedCache">The opened Shadow Raid cache whose shell the pickup line ignores, or null.</param>
+        /// <param name="objectId">The record the ring resolves for; names it on the fallback's UAT line.</param>
+        /// <param name="failedStands">
+        /// #1788 W2-S2: the record's attempt history; both rings avoid a candidate within
+        /// <c>FailedStandMetres</c> of a standing point it noted failed while any other admissible
+        /// candidate exists, and publish the first admissible one only as the last resort. Null notes nothing.
+        /// </param>
         internal static bool TryResolve(
             Vector3 objectPosition,
             Vector3 supportFloor,
@@ -174,8 +230,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             Vector3 routeOrigin,
             int mask,
             int attempt,
+            ulong objectId,
+            Transform pickupTarget,
+            Transform openedCache,
+            BlacksiteObjectiveAttempts failedStands,
             out Vector3 point,
-            out string refusal)
+            out string refusal,
+            bool outside = false)
         {
             // #874 Q2: the bearing the ring starts from is the one the operator's route ARRIVES on
             // - its last corner before the object - not the straight line to wherever he stands. In
@@ -188,24 +249,28 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // navmesh sample is therefore always inside the expanded bounds; the ring around its
                 // ground projection is the goal, and the first heading is straight out of the door.
                 Vector3 centre = GroundOf(lockAnchor, supportFloor, objectPosition);
-                Vector3 arrival = barrierBounds.HasValue ? operatorPosition : LastRouteCorner(operatorPosition, centre);
+                Vector3 arrival = barrierBounds.HasValue ? operatorPosition : LastRouteCorner(operatorPosition, centre, outside);
                 Vector3 outward = barrierBounds.HasValue
                     ? Vector3.ProjectOnPlane(lockAnchor - barrierBounds.Value.center, Vector3.up)
                     : Vector3.ProjectOnPlane(arrival - lockAnchor, Vector3.up);
                 return TryRing(centre, Normalize(outward, arrival, lockAnchor), LockRingMin, LockRingStep,
-                    barrierBounds, operatorPosition, operatorTransform, routeOrigin, mask, attempt,
+                    barrierBounds, operatorPosition, operatorTransform, routeOrigin, mask, attempt, objectId, null, null, 0f, failedStands,
                     "no standing point outside the closed container within " + LockRingMax.ToString("0.00") + " m of its lock",
-                    out point, out refusal);
+                    out point, out refusal, outside);
             }
 
             // Open: the object itself is the goal, on its own supporting floor, with the same three
-            // tests the near branch used to apply only inside six metres.
-            Vector3 from = LastRouteCorner(operatorPosition, supportFloor);
+            // tests the near branch used to apply only inside six metres. #1788 W2-S2: and the pickup
+            // line from each candidate's settled pose - his transform sits the agent's baseOffset over
+            // the navmesh point (the navigator's BodyFloor), which is where HasPhysicalAccess measures from.
+            Vector3 from = LastRouteCorner(operatorPosition, supportFloor, outside);
             Vector3 away = Vector3.ProjectOnPlane(from - objectPosition, Vector3.up);
+            var agent = pickupTarget != null && operatorTransform != null ? operatorTransform.GetComponent<NavMeshAgent>() : null;
             return TryRing(supportFloor, Normalize(away, from, objectPosition), ObjectRingMin, ObjectRingStep,
-                null, operatorPosition, operatorTransform, routeOrigin, mask, attempt,
+                null, operatorPosition, operatorTransform, routeOrigin, mask, attempt, objectId,
+                pickupTarget, openedCache, agent != null ? agent.baseOffset : 0f, failedStands,
                 "no local standing point on target support floor",
-                out point, out refusal);
+                out point, out refusal, outside);
         }
 
         // One scratch path and corner buffer for the arrival bearing. Main thread only, like StandPath.
@@ -218,11 +283,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// himself; no route (another storey, another world) or a route longer than the buffer keeps
         /// the operator's own position, the bearing this resolver used before.
         /// </summary>
-        private static Vector3 LastRouteCorner(Vector3 operatorPosition, Vector3 target)
+        private static Vector3 LastRouteCorner(Vector3 operatorPosition, Vector3 target, bool outside)
         {
             if (!NavMesh.SamplePosition(operatorPosition, out var start, SampleRadius, NavMesh.AllAreas)
                 || !NavMesh.SamplePosition(target, out var end, SampleRadius, NavMesh.AllAreas)
-                || BlacksiteReachability.Walk(BlacksiteTraveller.Soldier(false, NavMesh.AllAreas), start.position, end.position,
+                || BlacksiteReachability.Walk(BlacksiteTraveller.Soldier(outside, NavMesh.AllAreas), start.position, end.position,
                     BearingPath).Reach == BlacksiteRouteReach.Unsupported)
                 return operatorPosition;
             int count = BearingPath.GetCornersNonAlloc(BearingCorners);
@@ -308,9 +373,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             Vector3 routeOrigin,
             int mask,
             int attempt,
+            ulong objectId,
+            Transform pickupTarget,
+            Transform openedCache,
+            float bodyLift,
+            BlacksiteObjectiveAttempts failedStands,
             string exhausted,
             out Vector3 point,
-            out string refusal)
+            out string refusal,
+            bool outside)
         {
             point = centre;
             refusal = null;
@@ -318,10 +389,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // "no local standing point on target support floor" and nothing said WHICH of the
             // tests below refused the 36 points, so the fix shape (an axis probe past the ring, or
             // the container prefab's navmesh carve) could not be chosen. Printed once per
-            // resolution and only when the ring publishes no point; the resolver runs at most once
+            // resolution and only when the ring publishes no point (#1788 W2-S2: or only a failed
+            // stand's fallback, event=failedStandFallback); the resolver runs at most once
             // a second per object (TryPickupApproach's _approachRetry), so this is one line a
             // second at worst and none at all on a clean resolution.
             var trace = BlacksiteDiagnostics.Enabled ? RingTrace.Clear() : null;
+            // #1788 W2-S2: the first candidate near a failed stand that passes every other test, held
+            // as the last resort; the rest of the ring is still searched for a point that is not one.
+            bool hasFallback = false; Vector3 fallback = centre;
             for (int ring = 0; ring < Rings; ring++)
             {
                 float radius = minRadius + ring * step;
@@ -330,7 +405,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 {
                     float heading = (i + attempt * Rings) * (360f / Headings);
                     Vector3 candidate = centre + Quaternion.Euler(0, heading, 0) * outward * radius;
-                    string verdict; string detail = null;
+                    string verdict; string detail = null; bool failed = false;
                     if (!NavMesh.SamplePosition(candidate, out var nav, SampleRadius, NavMesh.AllAreas))
                         verdict = "navmesh";
                     else if (Mathf.Abs(nav.position.y - centre.y) > FloorTolerance)
@@ -339,20 +414,49 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         verdict = "barrier";
                     else if (!BlacksitePhysicalStep.CanOccupy(operatorTransform, nav.position, mask, out var blocker))
                     { verdict = "occupy"; detail = blocker != null ? blocker.name : "saturated"; }
+                    // #1788 W2-S2 (Dune salvage 317): the same standing point five attempts running, each
+                    // stalled 2.4 m short of it. A point an attempt failed at is avoided while any other
+                    // candidate passes, but it is a preference, not a veto: a transient stall must not
+                    // leave the only admissible pocket to the probe path, whose ApproachRefused close is
+                    // Interrupted and never spends the six-failure history. Its remaining tests run only
+                    // until one fallback is held, so a resolution pays at most one extra route query.
+                    else if ((failed = failedStands != null && failedStands.IsFailedStand(nav.position.x, nav.position.y, nav.position.z,
+                            BlacksiteObjectiveManifestController.FailedStandMetres)) && hasFallback)
+                        verdict = "failed";
+                    else if (pickupTarget != null
+                        && (detail = PickupLineRefusal(nav.position + Vector3.up * bodyLift, pickupTarget, operatorTransform, openedCache, mask)) != null)
+                        verdict = "sight";
                     else
                     {
-                        // #874 S2 / #1271 S2 (rule 4): only a complete route from the tile's entrance
-                        // publishes a candidate; the old unrouted fallback (#950 A4) is gone, because
-                        // the service rides the mineshaft car and a partial route is not a way there.
-                        BlacksiteRouteVerdict route = BlacksiteReachability.Route(BlacksiteTraveller.Soldier(false), routeOrigin, nav.position);
-                        if (BlacksiteObjectivePolicy.StandRefusal(route.Reach) == null) { point = nav.position; return true; }
-                        verdict = "unrouted"; detail = trace != null ? route.PathReason : null;
+                        // #874 S2 / #1271 S2 (rule 4) / NEW-12: pass actual objective world so
+                        // outdoor Flooded water checks run outdoors instead of indoor door probes.
+                        BlacksiteRouteVerdict route = BlacksiteReachability.Route(BlacksiteTraveller.Soldier(outside), routeOrigin, nav.position);
+                        if (BlacksiteObjectivePolicy.StandRefusal(route.Reach) == null)
+                        {
+                            if (!failed) { point = nav.position; return true; }
+                            hasFallback = true; fallback = nav.position; verdict = "fallback";
+                        }
+                        else { verdict = "unrouted"; detail = trace != null ? route.PathReason : null; }
                     }
+                    // A failed stand reads `failed` whatever else it was, the later test's verdict in brackets.
+                    if (failed && verdict != "failed") { detail = verdict; verdict = "failed"; }
                     if (trace == null) continue;
                     if (i > 0) trace.Append(' ');
                     trace.Append(heading % 360f).Append(':').Append(verdict);
                     if (detail != null) trace.Append('(').Append(detail).Append(')');
                 }
+            }
+            if (hasFallback)
+            {
+                // #1788 W2-S2: no candidate but a failed stand passed, so the first admissible one is
+                // re-published; a holder who stalls there again closes Failed and spends the history.
+                if (trace != null)
+                    BlacksiteDiagnostics.Log("Objective",
+                        $"event=failedStandFallback, object={objectId}, point={BlacksiteDiagnosticFormat.V(fallback)}"
+                        + $", centre={BlacksiteDiagnosticFormat.V(centre)}, operator={BlacksiteDiagnosticFormat.V(operatorPosition)}"
+                        + $", attempt={attempt}, result=published{trace}");
+                point = fallback;
+                return true;
             }
             if (trace != null)
                 BlacksiteDiagnostics.Log("Objective",

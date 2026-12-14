@@ -22,7 +22,7 @@ namespace Y4NGZCompany.Experience.UITheme
     // instead — UiThemeState and UiThemeCommands for the theme, GameplayUiVisibilitySignal and
     // GameplayHudMotionSignal for the HUD gate and offset. Y4NGZUI publishes into those when it
     // is installed, so old consumers see exactly the values new ones do; when it is not, they see
-    // the Default (Orange) palette, a visible HUD and a resting offset, which is what that
+    // the Default (Vanilla) palette, a visible HUD and a resting offset, which is what that
     // profile renders. Contract code in this assembly compiles against these same forwards, which
     // is deliberate: it keeps `using Y4NGZCompany.Experience.UITheme;` files on one set of names.
     //
@@ -35,7 +35,6 @@ namespace Y4NGZCompany.Experience.UITheme
         public static HudColorPreset CurrentPreset => UiThemeState.CurrentPreset;
         public static UiColorTheme CurrentTheme => UiThemeState.CurrentTheme;
         public static UiPalette Palette => UiThemeState.Palette;
-        public static bool OrangeMode => UiThemeState.OrangeMode;
         public static bool GreenMode => UiThemeState.GreenMode;
         public static bool BlueMode => UiThemeState.BlueMode;
         public static bool GlobalUiOverhaulEnabled => UiThemeCommands.GlobalUiOverhaulEnabled;
@@ -45,6 +44,8 @@ namespace Y4NGZCompany.Experience.UITheme
         public static Color Dim => UiThemeState.Dim;
         public static Color Faint => UiThemeState.Faint;
         public static Color Panel => UiThemeState.Panel;
+        public static Color Backplate => UiThemeState.Backplate;
+        public static Color Border => UiThemeState.Border;
         public static Color White => UiThemeState.White;
         public static Color Muted => UiThemeState.Muted;
         public static Color Warning => UiThemeState.Warning;

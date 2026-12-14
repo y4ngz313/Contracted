@@ -8,18 +8,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     internal sealed class BlacksiteInteractionCoordinator : IDisposable
     {
-        // #1016 S2 (design note A.5, block L): ReservationLifetimeSeconds,
-        // DestinationClaimLifetimeSeconds and SharedDestinationThreshold are DELETED. They were
-        // four stale copies of the director's own reservation model - declared here, referenced
-        // nowhere, and three of them duplicating BlacksiteSquadDirector.cs:16-18, which is where
-        // the live values are and where ClaimChecks.cs:34 reflects for them. A grep across src/ and
-        // tests/ found zero references to any of the three outside this file.
-        // #874 S6.2: ObjectiveApproachDistance (3.4 m) is gone. It was the coordinator's own guess at
-        // when an override could start, measured to a substituted destination rather than to the lock,
-        // and it was the reason the container override could not start until the operator had already
-        // walked to the point behind its door. The gate is now the interaction's own use range,
-        // BlacksiteObjectiveInteraction.CanBeginOverride, and it has no other caller.
-
         private static RoundManager _reservationRound;
         private static int _reservationRoundKey = int.MinValue;
 
@@ -36,12 +24,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private Vector3 _lastIssuedDestination;
         private int _lastInteractionTickFrame = -1;
         private bool _disposed;
-        // #1293 R4 F2: the last finish printed for a survivor's link. A miss refuses his goal only until
+        // The last finish printed for a survivor's link. A miss refuses his goal only until
         // the car's state changes (BlacksiteElevatorInteraction.TickMissedLink), so a car that fails him
         // the same way is taken again on each change. Default when the last finish was anything else.
         // The car is the round's own controller, so a new round never matches.
         private (object Car, string Reason) _survivorLinkFailure;
-        // #1305 G1 (R15, R2): the destination's own-world route and, only when that is not Reachable,
+        // The destination's own-world route and, only when that is not Reachable,
         // its cross-world route, kept while they answer the same question. No clock: the exit events are
         // a different goal, a different world, the body 0.5 m or more from where they were asked, any
         // task ending (AdvanceActiveTask, Interrupt; the door hand's task included) and a world
@@ -50,7 +38,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private BlacksiteRouteVerdict _ownRoute, _acrossRoute;
         private bool _routesAsked, _acrossAsked, _routesOutside;
         private Vector3 _routesGoal, _routesFrom;
-        // #1305 G2 (R16): the leg's owner refused it here; the next memo ask or 0.5 m lifts it.
+        // The leg's owner refused it here; the next memo ask or 0.5 m lifts it.
         private bool _legRefused;
         private Vector3 _legRefusedAt;
 
@@ -78,25 +66,24 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal string ActiveLabel => _activeTask?.Label ?? string.Empty;
         internal bool IsEntranceTraversalActive => HasActiveTask
             && ActiveKind == BlacksiteInteractionKind.Entrance;
-        // #1293 R4: the whole elevator link ticks at frame rate from the soldier's update - its lane
+        // The whole elevator link ticks at frame rate from the soldier's update - its lane
         // forgets a holder or waiter that has not asked for 2 s, and the cabin carries a rider frame
         // by frame.
         internal bool IsElevatorRideActive => HasActiveTask
             && ActiveKind == BlacksiteInteractionKind.Elevator;
         internal bool IsTraversalActive => IsEntranceTraversalActive || IsElevatorRideActive;
-        // #1293 R3: once a frame from the navigator's maintenance tick (host only): the link's same-goal
+        // Once a frame from the navigator's maintenance tick (host only): the link's same-goal
         // refusal ends when the car's state changes.
         internal void TickMissedLink() => _elevatorInteraction.TickMissedLink();
-        // #312 P0.4 / #1293 R4: committed means the link holds the body (a hand step or the ride) or
+        // Committed means the link holds the body (a hand step or the ride) or
         // the body is in the cabin. Nothing outside the link - a re-destination, a stun, an
         // extraction order - may take him from here.
         internal bool IsCommittedTraversal => HasActiveTask
             && ActiveKind == BlacksiteInteractionKind.Elevator
             && _elevatorInteraction.IsCommitted(_activeTask);
-        // #874 S7.4: whether a MOTOR owns this member's body right now, so a stop is not the
-        // member's to make. This is the gate hazard avoidance is withheld behind; the gate it used
-        // to be withheld behind was "is a traversal committed", which the 2026-09-09 mineshaft run
-        // exercised as "walk into a slime and keep walking" (findings-reactivity.md M6).
+        // Whether a MOTOR owns this member's body right now, so a stop is not the
+        // member's to make. This is the gate hazard avoidance is withheld behind: "a traversal is
+        // committed" alone is too wide a gate, and a member walking into a slime would keep walking.
         //
         // TRUE while something other than the member's own steering is moving the body:
         //   - IsCommittedTraversal: the elevator link holds the body or the body is in the cabin.
@@ -126,7 +113,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal ulong SquadId => _soldier != null ? _soldier.SquadId : 0UL;
 
         /// <summary>
-        /// B1: <paramref name="issuer"/> is the requesting caller's <c>issuer:</c> tag. Optional, and null
+        /// <paramref name="issuer"/> is the requesting caller's <c>issuer:</c> tag. Optional, and null
         /// everywhere it is not known.
         /// </summary>
         internal bool TryHandleDestination(
@@ -145,17 +132,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (HasActiveTask)
                 return TickActiveTask(out issuedDestination);
 
-            // #1305 G1 (R15, Q2): a goal this member's own world does not reach may be the other world's,
+            // A goal this member's own world does not reach may be the other world's,
             // and the route service names the doorway: its cross-world route's first transition, taken
             // only when that route is Better than the own-world one - and, against an own route that
-            // cannot start (a flooded goal outside), only when it is Reachable. #874 A4: a goal the
-            // member's world reaches is never an entrance's - the bridge's main-out, fire-in loop of 99
-            // crossings in 70 s.
+            // cannot start (a flooded goal outside), only when it is Reachable. A goal the
+            // member's world reaches is never an entrance's.
             Vector3 body = _soldier.transform.position;
             AskRoutes(finalDestination, body);
             BlacksiteRouteVerdict own = _ownRoute;
             if (own.Reachable)
-                // #1305 G2 (R16): an own-world route that rides the mineshaft car is the car's (its gates
+                // An own-world route that rides the mineshaft car is the car's (its gates
                 // unchanged), asked only when the route rides it.
                 return own.Next.Kind == BlacksiteRouteLegKind.ElevatorCar
                     && _elevatorInteraction.TryCreateNativeMineshaftTask(finalDestination, out _activeTask)
@@ -170,12 +156,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (!across.Next.Exists || !BlacksiteRouteVerdict.Better(across, own)
                 || (!own.Planned && !across.Reachable))
                 return false;
-            // #1305 G2 (R16): the duty's world admission is the route's input, asked only for a
+            // The duty's world admission is the route's input, asked only for a
             // cross-world transition to hand - a world the duty refuses is never routed to
             // (BlacksiteSquadPlanner.AdmitsWorldCrossing).
             if (!_entranceInteraction.AdmitsWorld(!_soldier.isOutside))
                 return false;
-            // #1305 G2 (R16): the route's first transition goes to its owner. A door is walked through
+            // The route's first transition goes to its owner. A door is walked through
             // to its far side: the closed leaf ends the walk where the hand opens it (TickLeg). An
             // entrance is handed only inside the hand-off (CanBeginEntrance): short of it the member
             // walks to the doorway with no task, so his weapon, combat and the door's column are not
@@ -203,7 +189,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return created && TickActiveTask(out issuedDestination);
         }
 
-        // #1305 G1 (R15): the route memo, asked again only on one of its exit events.
+        // The route memo, asked again only on one of its exit events.
         private void AskRoutes(Vector3 goal, Vector3 body)
         {
             if (_routesAsked && _routesGoal == goal && _routesOutside == _soldier.isOutside
@@ -219,7 +205,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1305 G2 (R16): the transition belongs to the leg, whatever the order. Once a frame from the
+        /// The transition belongs to the leg, whatever the order. Once a frame from the
         /// navigator's maintenance tick (host only): when the body has reached the memoised route's
         /// next transition (<see cref="BlacksiteCombatPolicy.CanBeginEntrance"/>, the hand-off), that
         /// leg goes to its owner - an entrance or the car through <see cref="TryHandleDestination"/>, a
@@ -266,7 +252,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1233 S5 (rule 6): the hand, once per frame from the navigator's maintenance tick.
+        /// The hand, once per frame from the navigator's maintenance tick.
         /// <paramref name="held"/> is <see cref="BlacksiteSoldierAI.BlacksiteNavigator.BodyHeldOnRoute"/>:
         /// the agent is the writer, it has an unreached route in force and the body is not moving
         /// along it. Only then is the route ahead probed for an operable gate within reach, and a
@@ -310,10 +296,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return _activeTask.Kind == BlacksiteInteractionKind.ContainerOverride
                     || _activeTask.Kind == BlacksiteInteractionKind.CacheOverride;
 
-            // #874 S6.2: the override is the first step of the drive job, so it starts when the
-            // operator is inside the interaction's OWN use range of the lock. It used to start only
-            // inside 3.4 m of a substituted destination, which the operator only ever reached after
-            // walking to the wrong point - the point behind the container door - first.
+            // The override is the first step of the drive job, so it starts when the
+            // operator is inside the interaction's OWN use range of the lock.
             if (BlacksiteObjectiveInteraction.CanBeginOverride(_soldier.transform.position, alignAnchor)
                 && _objectiveInteraction.TryCreateTask(
                     mission,
@@ -383,7 +367,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         "Interaction",
                         $"member={_soldier.MemberIndex}, kind={_activeTask.Kind}, phase={_activeTask.Phase}, target={_activeTask.Label}, result=interrupted, reason={reason}.");
                 }
-                _survivorLinkFailure = default; // #1293 R4 F2: an interrupt is a finish of another result.
+                _survivorLinkFailure = default; // an interrupt is a finish of another result.
                 _activeTask = null;
                 _routesAsked = false;
                 // An interrupted task leaves no stamp: a task begun later on this frame takes its first tick.
@@ -421,28 +405,26 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 director.RenewInteraction(task, OwnerToken);
         }
 
-        // #874 S5.4 (#873): a member has transferred and the threshold is physically free. The
+        // A member has transferred and the threshold is physically free. The
         // director owns the column, so it owns the cleared-group measurement and its line.
         internal void NoteEntranceCleared(BlacksiteInteractionTask task)
         {
             if (task == null || task.Target == null)
                 return;
 
-            _soldier.NoteTraversalMilestone("entrance:cleared"); // #874 S6.1 wait milestone.
+            _soldier.NoteTraversalMilestone("entrance:cleared");
             if (_soldier.TryGetSquadDirector(out BlacksiteSquadDirector director))
                 director.NoteEntranceCleared(_soldier, task, OwnerToken);
         }
 
         /// <summary>
-        /// #874 F05: this member has just changed WORLD, and the standing destination this
+        /// This member has just changed WORLD, and the standing destination this
         /// coordinator holds was resolved for the world it left.
         ///
         /// <c>TryHandleDestination</c> records <c>_desiredDestination</c> on EVERY call, task
-        /// active or not. On 2026-09-21 round 3 member 2 crossed into the facility at t=903.39
-        /// while the last request it had taken was the outside main entrance, and the smart path
-        /// then restarted toward that point and reserved the same doorway outward 0.96 s later
-        /// (t=904.35), which is the exit half of the exit/re-entry loop that cost 5.4 s and three
-        /// more crossings.
+        /// active or not, so a point of the world the member left would restart the smart path
+        /// toward it and reserve the same doorway outward again: the exit half of an
+        /// exit/re-entry loop.
         ///
         /// So the request is DROPPED rather than re-pointed: this type does not own goals and must
         /// not invent one for the new world. The next decision issues its own.
@@ -467,7 +449,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #874 Q1: an interaction's own queue or staging point, claimed within the table's widest
+        /// An interaction's own queue or staging point, claimed within the table's widest
         /// crowd ring (<see cref="BlacksiteArrivalPolicy.MaxClaimOffset"/>).
         /// </summary>
         internal Vector3 ClaimDestination(Vector3 destination)
@@ -481,7 +463,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #874 Q2: <see cref="ClaimDestination"/> for a leg of the member's own request, which
+        /// <see cref="ClaimDestination"/> for a leg of the member's own request, which
         /// can refuse: false when the point sits in an objective holder's keep-out and cannot be
         /// moved out within <paramref name="acceptanceRadius"/>. Nothing is issued then.
         /// </summary>
@@ -505,7 +487,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _survivorLinkFailure = default;
         }
 
-        // #312, #1293 R3: a task advances at most once per frame whoever asks; a later ask on that
+        // A task advances at most once per frame whoever asks; a later ask on that
         // frame answers with the destination that tick issued.
         private bool TickActiveTask(out Vector3 issuedDestination)
         {
@@ -573,13 +555,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
             }
             issuedDestination = _soldier.transform.position;
-            // #1293 R3: a finished task ends the commitment the member's decision carried out.
+            // A finished task ends the commitment the member's decision carried out.
             _soldier.RequestDecision(BlacksiteDecisionCause.Outcome);
             return true;
         }
 
         /// <summary>
-        /// #1293 R4 F2: whether this finish repeats the survivor link failure printed last - a
+        /// Whether this finish repeats the survivor link failure printed last - a
         /// member with no mission whose link on the same car failed again for the same reason. Only
         /// the finish lines are withheld; the link's own [UAT][Elevator] lines are not. Any other
         /// finish (a mission member, another reason, another car, a Complete, another kind) is
@@ -601,12 +583,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return repeat;
         }
 
-        // #1016 S2 (design note A.5, block L): BuildQueuePosition is DELETED. It was the
-        // coordinator's own two-abreast fan for a queue position, superseded by
-        // BlacksiteSquadDirector.BuildInteractionQueuePosition and its entrance column in #874
-        // S5.4, and referenced nowhere since. Nothing replaces it: the column that took over its
-        // job is now a BlacksiteResourceLane, and BlacksiteEntranceColumn.BackMetres is the
-        // standing place.
         private static void EnsureRoundRegistry()
         {
             RoundManager round = RoundManager.Instance;

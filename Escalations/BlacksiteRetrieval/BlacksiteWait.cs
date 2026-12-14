@@ -3,16 +3,15 @@ using System;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     /// <summary>
-    /// #1219 A5: every wait that can hold a Blacksite round, by name. A wait is an owner holding
+    /// Every wait that can hold a Blacksite round, by name. A wait is an owner holding
     /// something until a predicate becomes true. Each one has a finite deadline and a named
     /// fallback verdict that runs when the deadline passes, so no single predicate that cannot
-    /// become true can freeze the mission (2026-09-26 playtest, rounds 2 and 3).
-    /// A hold that is not listed here is a defect: tests/BlacksiteLivenessChecks scans the owners
-    /// for unregistered holds. The value is printed, never serialised. #1233 S4: the hover station
-    /// and boarding holds are not waits; they end on live presence and the ledger's verdict.
-    /// #1293 R2: nor are the lift-off veto and the ship FIFO's holder and waiters - each ends on
-    /// its own event or on the progress ledger's answer to a member who stopped progressing - so
-    /// the ship's own landing bound is the one wait left.
+    /// become true can freeze the mission. A hold that is not listed here ends on its own event
+    /// or on the progress ledger's answer: the hover station and boarding end on live presence
+    /// and the ledger's verdict, and the lift-off veto and the ship FIFO's holder and waiters
+    /// end on their own event or on the ledger's answer to a member who stopped progressing, so
+    /// the ship's own landing bound is the one wait. tests/BlacksiteLivenessChecks pins the
+    /// catalogue and each wait's deadline arithmetic. The value is printed, never serialised.
     /// </summary>
     internal enum BlacksiteWaitKind : byte
     {
@@ -21,7 +20,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     }
 
     /// <summary>
-    /// #1219 A5: one open wait - which wait, when it opened and when it expires. Unity-free: the
+    /// One open wait - which wait, when it opened and when it expires. Unity-free: the
     /// owner supplies the clock and prints the two lines through
     /// <c>BlacksiteDiagnostics.Log("Wait", ...)</c>. <c>default</c> is "no wait open".
     /// </summary>
@@ -71,7 +70,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     }
 
     /// <summary>
-    /// #1219 A5: the catalogue of waits - who owns each, what it waits for and what its expiry
+    /// The catalogue of waits - who owns each, what it waits for and what its expiry
     /// does. The printed tokens are the <c>[UAT][Wait]</c> line contract.
     /// </summary>
     internal static class BlacksiteWaits
@@ -116,7 +115,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1219 A5: the bound each wait is opened with, read from its owner's constant.
+        /// The bound each wait is opened with, read from its owner's constant.
         /// <c>0</c> (never a valid bound) for an unknown kind.
         /// </summary>
         internal static float MaxSeconds(BlacksiteWaitKind kind)

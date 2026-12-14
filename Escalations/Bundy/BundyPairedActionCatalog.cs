@@ -14,8 +14,6 @@ namespace Y4NGZCompany.Escalations.Bundy
         private static readonly Dictionary<string, BundyPairedActionDefinition> ActionsById =
             new Dictionary<string, BundyPairedActionDefinition>(StringComparer.Ordinal);
 
-        internal static int ActionCount => ActionsById.Count;
-
         internal static void Register(AssetBundle bundle)
         {
             ActionsById.Clear();
@@ -40,8 +38,8 @@ namespace Y4NGZCompany.Escalations.Bundy
                     metadataJson = metadata.text;
             }
 
-            // The clean-probe bundle ships animation-only, so the paired timing/anchor metadata
-            // (harvested from the legacy bundle) is deployed as a loose JSON next to the plugin.
+            // The clean-probe bundle ships animation-only, so the paired timing metadata is deployed
+            // as a loose JSON next to the plugin.
             if (string.IsNullOrEmpty(metadataJson))
                 metadataJson = TryLoadLooseMetadataJson();
 
@@ -145,43 +143,8 @@ namespace Y4NGZCompany.Escalations.Bundy
     internal sealed class BundyPairedActionDefinition
     {
         public string id;
-        public string variant;
-        public string kind;
-        public int entryIndex;
-        public int bodyIndex;
-        public string anchorMode;
-        public string[] attackerSequence;
-        public string[] victimSequence;
-        public string[] victimClipIds;
         public float duration;
-        public float attackerDuration;
-        public float victimDuration;
-        public int damageClipIndex;
-        public float damageNormalizedTime;
-        public int releaseClipIndex;
-        public float releaseNormalizedTime;
-        public BundyPairedActionSample[] samples;
         public string[] warnings;
-    }
-
-    [Serializable]
-    internal sealed class BundyPairedActionSample
-    {
-        public float normalizedTime;
-        public float time;
-        public BundyVector3Data attackerAnchor;
-        public BundyVector3Data victimAnchor;
-        public BundyVector3Data anchorDelta;
-        public float horizontalDistance;
-        public float facingDot;
-    }
-
-    [Serializable]
-    internal sealed class BundyVector3Data
-    {
-        public float x;
-        public float y;
-        public float z;
     }
 
 #pragma warning restore 0649

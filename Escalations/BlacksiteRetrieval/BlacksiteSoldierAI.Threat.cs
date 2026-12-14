@@ -1,4 +1,5 @@
 using UnityEngine;
+using Y4NGZCompany.Contracts.ShadowRaid;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -157,6 +158,282 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             LastThreatIntent = intent;
             return intent;
+        }
+
+        internal void NotifyAttackedByEnemy(EnemyAI enemy)
+        {
+            if (!IsServerAuthority()
+                || enemy == null
+                || enemy == this
+                || enemy is BlacksiteSoldierAI
+                || enemy.isEnemyDead
+                || isEnemyDead)
+                return;
+
+            // Latch source 2. A sapsucker that has hit one of ours is a threat to
+            // fight, not a hazard to walk around, and this runs for every monster hit already. It
+            // is deliberately the FIRST thing after the guards: a member that is being killed must
+            // never be route-refused away from the bird that is killing it.
+            BlacksiteKiwiThreatState.NotifyAttacked(enemy);
+
+            // The hit is first-hand: the attacker's row is Heard where it stands, sight or
+            // not; the perception pass's eyes make it Saw.
+            NoteHeardServer(enemy.NetworkObjectId, enemy, BlacksiteWorldClass.Monster, enemy.transform.position, enemy.isOutside);
+
+            // A class the squad's weapons cannot hurt is a THREAT, not a target. The hit
+            // is still known - its row is written above and the brain re-decides - but it does not
+            // become the rifle's immediate attacker, because that would hand it to the converge
+            // order, the draw and the withdrawal's "still fighting" gate (TryGetLiveMonsterContact)
+            // as a fight to finish.
+            // It also CLOSES the squad's warning fire at it - every rifle of
+            // this squad evades it as the batons do - with this member's reaction recomputed at
+            // once, so the member that was hit starts walking away on its next frame.
+            if (BlacksiteThreatAdapterRegistry.EngagementRefusedFor(enemy))
+            {
+                BlacksiteThreatAdapterRegistry.NoteRefusedContactAttack(enemy, this);
+                ObserveMonsterReactionServer();
+                RequestDecision(BlacksiteDecisionCause.Stimulus);
+                return;
+            }
+
+            RequestDecision(BlacksiteDecisionCause.Stimulus);
+            EnsureCombatController();
+            _combatController.NotifyImmediateAttacker(enemy);
+        }
+
+        // How close a known threat is, and the only perception input the behaviour
+        // selector gets. Deliberately NOT TryFindCombatTarget, which stamps the carrier's
+        // acquisition latch. Read from the squad table - the nearest player row and the
+        // row of the monster contact this member holds, each only while some member's eyes have it
+        // now (row.InSight): a point a contact left seconds ago is not a threat at hand.
+        // That monster counts only while the contact (live or ordered) passes
+        // ContactEngageable. A sighting of a body the weapon cannot hit, or of a creature that
+        // shows no threat, is knowledge: it scores nothing here.
+        internal BlacksiteThreatProximity ThreatProximity()
+        {
+            if (!TryGetWorld(out BlacksiteWorldModel world))
+                return BlacksiteThreatProximity.None;
+            Vector3 here = transform.position;
+            float nearest = float.MaxValue;
+            var rows = world.Rows;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                BlacksiteWorldRow row = rows[i];
+                if (row.Class == BlacksiteWorldClass.Player && row.InSight)
+                    nearest = Mathf.Min(nearest, Vector3.Distance(here, row.Position));
+            }
+            EnemyAI contact = CombatEnemyTarget;
+            if (contact != null && world.TryGet(contact.NetworkObjectId, out BlacksiteWorldRow held)
+                && held.InSight && ContactEngageable(contact))
+                nearest = Mathf.Min(nearest, Vector3.Distance(here, held.Position));
+            // The courier drone, for a rifle (a baton cannot reach a flying body), while some
+            // member's eyes have it and it can still be hit - the enemy contact's own levels.
+            if (!UsesBaton && world.TryGet(BlacksiteWorldModel.DroneKey, out BlacksiteWorldRow drone)
+                && drone.Class == BlacksiteWorldClass.Drone && drone.InSight && BlacksiteCourierDroneBridge.IsTargetable())
+                nearest = Mathf.Min(nearest, Vector3.Distance(here, drone.Position));
+            // A protected carrier fighting a contact keeps it at melee reach out to
+            // CarrierHoldReach, so a contact standing on the gate neither flips him between Combat and
+            // his job nor flickers the Frame band event; the state is his own selection.
+            if (nearest <= BlacksiteCombatPolicy.BatonAttackRange
+                || (nearest <= BlacksiteCombatPolicy.CarrierHoldReach
+                    && _behaviourSelector.Current == BlacksiteBehaviour.Combat && IsObjectiveCarrier))
+                return BlacksiteThreatProximity.MeleeReach;
+            return nearest <= BlacksiteCombatPolicy.ThreatRadius
+                ? BlacksiteThreatProximity.ThreatRadius
+                : BlacksiteThreatProximity.None;
+        }
+
+        internal bool YieldedMonsterOrder(EnemyAI enemy) => ReferenceEquals(enemy, _yieldedMonsterOrder);
+        internal bool HasRecentDamage => Time.time - _lastDamageTakenAt < BlacksiteCombatPolicy.DamageCombatLockSeconds;
+        // Is this member already under an order about THIS contact? A refresh of a
+        // held order is free and must not be throttled; only reconsidering one is.
+        internal bool HasMonsterAlertOrderFor(EnemyAI enemy)
+            => enemy != null && HasMonsterAlertOrder && ReferenceEquals(enemy, _monsterOrderEnemy);
+        internal bool HasMonsterAlertOrder => _monsterOrderEnemy != null
+            && !_monsterOrderEnemy.isEnemyDead
+            && _monsterOrderEnemy.isActiveAndEnabled
+            && Time.time <= _monsterOrderUntil;
+        // The contact this member is actually fighting, live target first and its squad
+        // order second. The baton sweep prefers it when several candidates share one swept
+        // capsule.
+        private EnemyAI CombatEnemyTarget
+        {
+            get
+            {
+                var live = _combatController?.CurrentEnemyTarget;
+                if (live != null && !live.isEnemyDead) return live;
+                return HasMonsterAlertOrder ? _monsterOrderEnemy : null;
+            }
+        }
+
+        /// <summary>
+        /// A monster alert inside <see cref="BlacksiteCombatPolicy.ThreatRadius"/> is an
+        /// ORDER. The squad director raises it on every living member inside
+        /// <see cref="BlacksiteCombatPolicy.MonsterAlertOrderRadius"/> of the contact; this is what
+        /// a member does with it. The contact is already a row of the squad table - a
+        /// member's eyes raised the order - so the order adds the identity the behaviour selector's
+        /// threat input and the baton's draw-on-alert read, and asks for an immediate decision.
+        ///
+        /// It deliberately does NOT force a behaviour. The brain's rule still owns the outcome,
+        /// which is how the carrier rule survives: a protected carrier's ObjectiveJob precedes
+        /// Combat under a ThreatRadius contact, so an ordered carrier keeps walking the cargo out
+        /// and only fights when the contact reaches melee reach.
+        /// </summary>
+        internal void ReceiveMonsterAlertOrder(EnemyAI enemy)
+        {
+            if (!IsServerAuthority() || isEnemyDead || enemy == null || enemy.isEnemyDead) return;
+            if (enemy is BlacksiteSoldierAI || !AllowsCombatLifecycle) return;
+            // An order is an instruction to CLOSE, so it is refused for a contact
+            // THIS member's weapon cannot stop (a baton member is never ordered onto a keeper). The
+            // knowledge half is not lost: the contact's row stays in the squad table.
+            if (!BlacksiteThreatAdapterRegistry.IsAttackableBy(enemy, this)) return;
+            if (ReferenceEquals(enemy, _yieldedMonsterOrder)) return;
+            // An order ARBITRATES rather than overwriting. Two reporters
+            // fighting two monsters would otherwise make a third raider walk X, Y, X on consecutive thinks,
+            // because the last writer would win every time. A held order keeps the member unless the new
+            // contact is meaningfully closer, or the held one is dead, gone or has lapsed - the same
+            // shape as the target commitment combat selection uses, measured against the
+            // member's own body because that is what it is being ordered to walk to.
+            if (!ReferenceEquals(enemy, _monsterOrderEnemy) && HasMonsterAlertOrder
+                && !BlacksiteCombatPolicy.MonsterAlertOrderReplaces(
+                    Vector3.Distance(transform.position, _monsterOrderEnemy.transform.position),
+                    Vector3.Distance(transform.position, enemy.transform.position)))
+            {
+                // The held order is refreshed by a report about the SAME contact only; a refused
+                // rival must not extend it.
+                return;
+            }
+            bool fresh = !HasMonsterAlertOrder;
+            _monsterOrderEnemy = enemy;
+            _monsterOrderUntil = Time.time + BlacksiteCombatPolicy.MonsterAlertOrderSeconds;
+            EnsureCombatController();
+            if (fresh) RequestDecision(BlacksiteDecisionCause.Stimulus);
+        }
+
+        // The order's one approach ended without sight; the member goes back to its job.
+        private void YieldMonsterAlertOrder(BlacksiteFireReadiness readiness, bool arrived)
+        {
+            _yieldedMonsterOrder = _monsterOrderEnemy; _monsterOrderEnemy = null; _monsterOrderUntil = 0f;
+            ReleaseBatonApproach();
+            if (BlacksiteDiagnostics.Enabled)
+                BlacksiteDiagnostics.Log("Alert", $"monster order yielded member={MemberIndex}, "
+                    + $"target={BlacksiteDiagnosticFormat.Target(_yieldedMonsterOrder)}, readiness={readiness}, arrived={arrived}.");
+        }
+
+        // The live monster this member is fighting or has been ordered onto, and how far
+        // away it is. One accessor, so the withdrawal gate and the converge order ask one question.
+        internal bool TryGetLiveMonsterContact(out EnemyAI enemy, out float distance)
+        {
+            enemy = CombatEnemyTarget;
+            if (enemy == null || enemy.isEnemyDead || !enemy.isActiveAndEnabled)
+            { enemy = null; distance = float.PositiveInfinity; return false; }
+            distance = Vector3.Distance(transform.position, enemy.transform.position);
+            return true;
+        }
+
+        /// <summary>
+        /// The monster holding a squadmate within
+        /// <see cref="BlacksiteCombatPolicy.RescueRadius"/>, for a member carrying the tool that
+        /// ends a capture. One connected baton hit stuns the captor and
+        /// <c>BlacksiteVanillaMonsterPatches</c> ends the capture on the hurt reaction, so the
+        /// baton is a full rescue and the rifle - which is why this is baton-only - is not.
+        /// True only for the ONE member elected as that capture's committed rescuer
+        /// (<see cref="BlacksiteVanillaMonsters.TryGetRescueAssignment"/>), so the Rescue intent,
+        /// the captor acquisition and the rescue target priority all name the same member.
+        /// </summary>
+        internal bool TryGetRescueContact(out BlacksiteSoldierAI victim, out EnemyAI captor)
+        {
+            victim = null; captor = null;
+            return UsesBaton && BlacksiteVanillaMonsters.TryGetRescueAssignment(
+                this, BlacksiteCombatPolicy.RescueRadius, out victim, out captor);
+        }
+
+        // The rescuer election's question about a candidate. The weapons gate stays
+        // private under its own name (fixtures reflect on it); this is its one outside door.
+        // And the engagement gate - a captor with no body this member's baton
+        // can hit is no rescue for this member. A capture is evidence by itself (Hunts), so the
+        // second half is never what refuses a rescuer here.
+        internal bool CanConsiderRescueCaptor(EnemyAI captor) => CanConsiderEnemy(captor) && ContactEngageable(captor);
+
+        // Whether this enemy is holding a squadmate of this member's - the question the
+        // rifle asks before it fires, and the one the baton close-in asks for its ring. It is
+        // NOT gated on the baton: a rifleman never fires at a monster attached to a squadmate
+        // whatever he is carrying.
+        internal bool IsAllyAttachedContact(EnemyAI enemy)
+        {
+            if (enemy == null) return false;
+            BlacksiteSoldierAI victim = BlacksiteVanillaMonsters.CaptureVictim(enemy);
+            return victim != null && !ReferenceEquals(victim, this);
+        }
+
+        // Whether this enemy is THE rescue contact this baton member has chosen, which is
+        // the narrower question the target priority asks.
+        internal bool IsRescueTarget(EnemyAI enemy)
+            => enemy != null && TryGetRescueContact(out _, out EnemyAI captor) && ReferenceEquals(captor, enemy);
+
+        public ThreatType type => BlacksiteMonsterCapabilities.SoldierThreatType;
+
+        public int GetThreatLevel(Vector3 seenByPosition)
+        {
+            // GetInterestLevel and GetVisibility answer 0 for a corpse, and so does this, so no
+            // native consumer that ranks by threat level alone keeps scoring the body.
+            if (isEnemyDead || ReplicatedDead) return 0;
+            float distance = Vector3.Distance(seenByPosition, transform.position);
+            int weaponThreat = _weaponState.Value.State == BlacksiteWeaponState.FiringBurst ? 3 : 2;
+            return Mathf.Clamp(weaponThreat + (distance < 6f ? 1 : 0), 1, 4);
+        }
+
+        public int GetInterestLevel()
+        {
+            return isEnemyDead || ReplicatedDead ? 0 : 2;
+        }
+
+        public Transform GetThreatLookTransform()
+        {
+            ResolveAttachmentAnchors();
+            return _headAnchor != null ? _headAnchor : transform;
+        }
+
+        public Transform GetThreatTransform()
+        {
+            return transform;
+        }
+
+        public Vector3 GetThreatVelocity()
+        {
+            return _agent != null && _agent.enabled && _agent.isOnNavMesh
+                ? _agent.velocity
+                : Vector3.zero;
+        }
+
+        public float GetVisibility()
+        {
+            return isEnemyDead || ReplicatedDead || !gameObject.activeInHierarchy ? 0f : 1f;
+        }
+
+        public int SendSpecialBehaviour(int id)
+        {
+            if (IsServerAuthority() && id > 0)
+            {
+                ReactToStimulusServer(
+                    BlacksiteSoldierReactionKind.LoudNoise,
+                    transform.position - transform.forward * 2f,
+                    ulong.MaxValue,
+                    broadcastToSquad: false);
+            }
+            return 0;
+        }
+
+        public GrabbableObject GetHeldObject()
+        {
+            return BlacksiteHardDriveObjectiveService.TryGetDriveForCarrier(this, out BreachHardDriveItem drive)
+                ? drive.PhysicsProp
+                : null;
+        }
+
+        public bool IsThreatDead()
+        {
+            return isEnemyDead || ReplicatedDead;
         }
     }
 }

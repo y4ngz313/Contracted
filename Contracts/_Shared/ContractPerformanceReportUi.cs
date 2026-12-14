@@ -1,139 +1,47 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.IO;
+using System.Globalization;
 using System.Linq;
-using System.Reflection;
 using System.Text;
-using BepInEx;
 using TMPro;
 using UnityEngine;
-using UnityEngine.Networking;
 using UnityEngine.UI;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.Fonts;
 using Y4NGZCompany.Experience.UITheme;
+using Y4NGZCore.Diagnostics;
 namespace Y4NGZCompany.Contracts._Shared
 {
-    internal sealed class ContractPerformanceReportData
+
+    /// <summary>What one step of the round-end report apply achieved.</summary>
+    internal enum PerformanceReportApplyResult
     {
-        internal string Title;
-        internal bool HasContract;
-        internal bool Completed;
-        internal ContractPerformanceReportBox Directive;
-        internal ContractPerformanceReportBox HazardPay;
-        internal ContractPerformanceReportBox CrewLosses;
-        internal ContractPerformanceReportBox RevisedQuota;
-        internal IReadOnlyList<string> PlayerNotes;
-        internal string GradeOverride;
-
-        /// <summary>
-        /// #1203: set only by the debug report preview. The preview renders through
-        /// <see cref="ContractPerformanceReportUi.TryApply"/> like a real report but owns no
-        /// round-end state: see <c>PerformanceReportPreview</c>.
-        /// </summary>
-        internal bool IsPreview;
-
-        /// <summary>
-        /// #1203: per-slot stand-ins for this round's XP note candidates, used instead of the
-        /// round stats when <see cref="IsPreview"/> is set.
-        /// </summary>
-        internal IReadOnlyList<PerformanceReportNoteEntry>[] PreviewXpNoteCandidates;
-
-        /// <summary>
-        /// #1200: the slot the preview's Your XP panel reads - the sample's ledger slot, which is
-        /// the local player's when it fits. A real report asks the local player controller.
-        /// </summary>
-        internal int PreviewLocalSlot = -1;
-    }
-
-    internal sealed class ContractPerformanceReportBox
-    {
-        internal string Heading;
-        internal string Detail;
-        internal int Amount;
-        internal int StartAmount;
-        internal float ImpactPercent;
-        internal string MiddleText;
-        internal bool HasStartAmount;
-        internal bool HasSign;
-        internal bool IsIncrease;
-        internal bool Animate;
-        internal bool PlayConfirmWhenStatic;
-        internal bool IsFinalQuota;
-        internal string ValueOverride;
-        internal string SecondaryValue;
-        internal ReportPerformanceBoxKind Kind;
-
-        /// <summary>
-        /// Text for the cell's bottom qualifier band. Falls back to <see cref="MiddleText"/>
-        /// and then <see cref="Detail"/>, so the impact boxes keep working unchanged. A box
-        /// that resolves to nothing renders no bottom band at all.
-        /// </summary>
-        internal string Qualifier;
-
-        /// <summary>
-        /// #556: normally the qualifier states a fact about the value and rests at the muted
-        /// weight. Set this where the qualifier IS the fact the valence hue belongs to - the
-        /// casualties cell's body count - so the count is colored rather than the percent
-        /// alone. See docs/UI_PRESENTATION_GUIDELINES.md.
-        /// </summary>
-        internal bool QualifierCarriesValence;
-
-        /// <summary>
-        /// Renders a zero impact with its sign ("+0%") so a cell that always states its
-        /// effect on the quota states it the same way whether or not it fired.
-        /// </summary>
-        internal bool ShowSignAtZero;
-
-        /// <summary>
-        /// Leave at <see cref="ReportValence.Auto"/> to have the report derive it from the
-        /// box's own numbers; set it only when the derivation cannot know better.
-        /// </summary>
-        internal ReportValence Valence;
-    }
-
-    internal enum ReportPerformanceBoxKind
-    {
-        Amount,
-        Collected,
-        Impact,
-        RevisedQuota,
-        Grade,
-    }
-
-    /// <summary>
-    /// What a cell's primary value means for the crew, which is what colors it. The sign
-    /// convention across the whole row is "effect on the quota": a value that raises the
-    /// quota is a penalty, a value that lowers it is a benefit.
-    /// </summary>
-    internal enum ReportValence
-    {
-        /// <summary>Derive from the box's numbers.</summary>
-        Auto,
-        /// <summary>The raw figure the math starts from - neither good nor bad.</summary>
-        Lead,
-        Neutral,
-        Benefit,
-        Penalty,
+        /// <summary>Nothing is half-built; try again next frame (counts against the retry budget).</summary>
+        NotReady,
+        /// <summary>Part of the report is built, hidden; run the next stage next frame.</summary>
+        InProgress,
+        /// <summary>The report is on screen, or there was nothing to apply.</summary>
+        Applied,
     }
 
     internal static partial class ContractPerformanceReportUi
     {
-        private const string RowName = "LGU_ContractPerformanceQuotaSummaryRow";
+        private const string RowName = PerformanceReportCustomSubtree.RowName;
         // Every mod-owned object under the row is re-colored by name in
         // ApplyActiveReportTheme, so a new object needs its name known there or it keeps the
         // hue it was born with when the player switches theme mid-report.
         private const string CellFrameNamePrefix = "LGU_QuotaReportCellFrame_";
         private const string CellTextNamePrefix = "LGU_QuotaReportCellText_";
-        private const string ConnectorNamePrefix = "LGU_QuotaReportConnector_";
         private const string HeadingTextName = "Heading";
         private const string PrimaryTextName = "Primary";
-        private const string QualifierTextName = "Qualifier";
-        // #556: the row's own scanline wash and the distressed cell frame. Both are Images
+        // The optional-objective line under the row; re-colored with the headings.
+        private const string FooterTextName = "LGU_QuotaReportFooter";
+        // The row's own scanline wash and the distressed cell frame. Both are Images
         // under the row, so both have to be named here for ApplyActiveReportTheme to find.
         private const string ScanlineOverlayName = "LGU_QuotaReportScanlineOverlay";
-        // #747: the row's background is one of two objects. Preferred is a clone of the
+        // The row's background is one of two objects. Preferred is a clone of the
         // vanilla panel graphic itself - the strip is then literally the panel, continued,
         // and follows the source's live color so the vanilla animator's fade and any theme
         // retint of the panel carry over. The opaque scrub is the fallback when no panel
@@ -142,85 +50,35 @@ namespace Y4NGZCompany.Contracts._Shared
         private const string VanillaBottomScrubName = "LGU_QuotaReportVanillaBottomScrub";
         private const string VanillaPanelCloneName = "LGU_QuotaReportVanillaPanelClone";
         private const string CellFrameSliceName = "Frame";
-        // #716 (audit E12): named here for the same reason as everything above - the revised
+        // Named here for the same reason as everything above - the revised
         // quota's direction arrow is re-colored by name in ApplyActiveReportTheme.
         private const string DirectionArrowUpName = "FinalQuotaDirectionArrowUp";
         private const string DirectionArrowDownName = "FinalQuotaDirectionArrowDown";
-        private const string PerformanceReportAudioFolderName = "PerformanceReport";
-        private const string PerformanceReportImageFolderName = "PerformanceReport";
-        private const string CountdownClipFileName = "Countdown.wav";
-        private const string CountdownConfirmClipFileName = "Countdown Confirm.mp3";
-        private const string FinalQuotaConfirmClipFileName = "Final Quota Confirm.mp3";
-        private const string FinalQuotaDecreaseClipFileName = "soundshelfstudio-ui-chime-notification-sound-553111.mp3";
-        private const string FinalQuotaIncreaseClipFileName = "soundshelfstudio-ui-drop-error-521939.mp3";
-        private const string FinalQuotaIncreaseArrowFileName = "final_quota_arrow_up.png";
-        private const string FinalQuotaDecreaseArrowFileName = "final_quota_arrow_down.png";
-        private const float ReportSequenceStartDelaySeconds = 1.35f;
-        private const float ReportSequencePreAnimationHoldSeconds = 2f;
-        private const float ReportSequencePostAnimationHoldSeconds = 1.5f;
-        private const float ReportCloseAnimatorNormalizedTime = 0.92f;
+        private const string FinalQuotaArrowUpIcon = "FinalQuotaArrowUp";
+        private const string FinalQuotaArrowDownIcon = "FinalQuotaArrowDown";
         private const float ReportClosedAnimatorNormalizedTime = 0.99f;
-        private const float ReportCloseXpBufferSeconds = 0.05f;
-        private const float PostReportXpPopupBufferSeconds = 0.75f;
-        private const float PerformanceReportPendingDelaySeconds = 4f;
-        private const float PerformanceReportDelayFailsafeSeconds = 25f;
-        private const float XpPopupMinimumHoldSeconds = 1.1f;
-        private const float XpPopupValueDurationMaximumSeconds = 2.5f;
-        private const float XpPopupRankOrMarksBeatSeconds = 0.4f;
-        private const float XpPopupAudioTailSeconds = 1f;
-        private const float XpPopupVanillaSetPlayerLevelSeconds = 8f;
-        private const float XpPopupVanillaPostPlayerLevelHoldSeconds = 3f;
-        private const float XpPopupVanillaEntranceLeadSeconds = 0.75f;
-        private const float XpPopupEntranceVisibilityTimeoutSeconds = 4f;
-        // The endgame clip is held at speed 0 for the whole XP hold window, so it
-        // cannot fade the level box in or out around the meter. We drive that fade
-        // ourselves through a CanvasGroup we own on the level box.
-        private const float XpPopupOwnedFadeSeconds = 0.35f;
-        private const float XpPopupExitFailsafeSeconds = 3.5f;
-        private const float XpPopupReplayFailsafeExtraSeconds = 4f;
         private const float PostXpDaysLeftBufferSeconds = 1.5f;
+        // How long the HUD chrome stays held once the XP window hands the screen back.
+        private const float XpWindowCloseChromeHoldSeconds = 0.75f;
         private const float DaysLeftPopupHudChromeHoldSeconds = 4f;
-        private const float ConfirmBeatSeconds = 0.2f;
-        private const float PerformanceReportAudioVolume = 1f;
-        private const float PerformanceReportConfirmVolumeScale = 1.35f;
         private const string VanillaEndgameStatsStateName = "EndgameStats";
         private const string VanillaEndgameStatsChallengeStateName = "EndgameStatsChallenge";
         private const string VanillaEndgameStatsDisplayTriggerName = "displayStats";
         private const string VanillaEndgameStatsDisplayChallengeTriggerName = "displayStatsChallenge";
-        private const string VanillaEndgameStatsPenaltyTriggerName = "displayPenalty";
-        private const string VanillaLevelUpShakeTriggerName = "Shake";
+        internal const string VanillaEndgameStatsPenaltyTriggerName = "displayPenalty";
+        // The vanilla fines panel state; days left waits for it to finish playing.
+        private const string VanillaEndgameFinesStateName = "FinesUI";
 
-        // #654: when vanilla recoloring sits at Default the vanilla report keeps its stock
-        // red family and nothing retints it, so a strip drawn from the orange theme palette
-        // reads as a different screen. In that state every hue below swaps to a vanilla-red
-        // report family; any configured preset keeps the shared theme palette, whose
-        // VanillaUiThemePolish retint makes the two halves match from the other side.
-        private static bool UseVanillaReportFamily => UiTheme.CurrentPreset == HudColorPreset.Default;
-
-        // #747: the two hues the vanilla report actually draws its text in, read from the
-        // hierarchy dump: player names, the quota figures and the grade letter are #FF3200,
-        // the notes are #FF521F. Under the vanilla family the row uses those and nothing
-        // else - values in the name hue, chrome (headings, connectors, qualifiers) in the
-        // notes hue. A separate danger red and a brownish dim were the "random colors".
-        private static readonly Color VanillaReportAccent = new Color(1.00f, 0.196f, 0.00f, 1f);
-        private static readonly Color VanillaReportDim = new Color(1.00f, 0.32f, 0.12f, 1f);
-        private static readonly Color VanillaReportMuted = VanillaReportDim;
-        private static readonly Color VanillaReportDanger = VanillaReportAccent;
-        private static readonly Color VanillaReportPanel = new Color(0.17f, 0.035f, 0.02f, 0.94f);
-
-        private static Color ThemeAccent => UseVanillaReportFamily ? VanillaReportAccent : UiTheme.Accent;
-        private static Color ThemeDim => UseVanillaReportFamily ? VanillaReportDim : UiTheme.Dim;
-        private static Color ThemeMuted => UseVanillaReportFamily ? VanillaReportMuted : UiTheme.Muted;
-        private static Color ThemeDanger => UseVanillaReportFamily ? VanillaReportDanger : UiTheme.Danger;
-        private static Color ThemePanel => UseVanillaReportFamily ? VanillaReportPanel : UiTheme.Panel;
-
-        private static Color NeutralColor => ThemeAccent;
-        private static Color ActiveColor => Color.Lerp(ThemeAccent, UiTheme.White, 0.22f);
+        // Every hue of the row is a PerformanceReportInks lookup: the stock report colour under the stock look
+        // (Color Theme Vanilla, a game without Y4NGZUI, and every report under Hairline), the palette's slots under
+        // Green, Blue, Signal and Mint. The stock report text around the row stays stock.
+        private static Color NeutralColor => PerformanceReportInks.Accent;
+        private static Color ActiveColor => Color.Lerp(PerformanceReportInks.Accent, PerformanceReportInks.White, 0.22f);
         private static Color PanelColor
         {
             get
             {
-                Color color = ThemePanel;
+                Color color = PerformanceReportInks.Panel;
                 color.a = 0f;
                 return color;
             }
@@ -229,90 +87,78 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             get
             {
-                Color color = ThemePanel;
+                Color color = PerformanceReportInks.Panel;
                 color.a = 1f;
                 return color;
             }
         }
-        private static Color VanillaBottomRowRuleColor => UiPalette.WithAlpha(ThemeDim, 0.38f);
+        private static Color VanillaBottomRowRuleColor => UiPalette.WithAlpha(PerformanceReportInks.Dim, 0.38f);
 
-        // #554: the ledger reads left-to-right as quota math, so a cell's primary value is
-        // tinted by what it does to the quota rather than by which cell it sits in. Every
-        // hue here is a report-family lookup - see docs/UI_PRESENTATION_GUIDELINES.md.
-        // #747: white is a palette slot only a colored preset owns. Vanilla's report has no
-        // white in it, so under its family the lead value takes the accent like every other
-        // value and the row stops introducing a hue the panel above it never uses.
-        private static Color LeadValueColor => UseVanillaReportFamily ? ThemeAccent : UiTheme.White;
-        private static Color BenefitValueColor => ThemeAccent;
-        private static Color PenaltyValueColor => ThemeDanger;
-        // Also the resting hue of the qualifier band: a qualifier states a fact about the
-        // value rather than being one, so it reads at the same weight as a neutral value.
-        private static Color NeutralValueColor => ThemeMuted;
-        // The cell's structural glyphs - the heading above the value and the connector that
-        // points at the cell. Neither is a value, so neither carries a valence.
-        private static Color CellChromeColor => ThemeDim;
+        // The row's structural ink: the cell headings, the footer and the scanline wash.
+        // None is a value, so none carries a valence.
+        private static Color CellChromeColor => PerformanceReportInks.Dim;
 
         // An arrow pointing up is the quota rising, which is the row's Penalty sign; down is
         // Benefit. Derived from the glyph's own direction so the theme pass can re-resolve it
         // from the object's name alone, with no per-image box lookup.
         private static Color DirectionArrowColor(bool pointsUp) =>
-            pointsUp ? PenaltyValueColor : BenefitValueColor;
-
-        private static readonly Vector2 RowAnchorMin = new Vector2(0.135f, 0.035f);
-        private static readonly Vector2 RowAnchorMax = new Vector2(0.865f, 0.135f);
+            PerformanceReportInks.Value(pointsUp ? ReportValence.Penalty : ReportValence.Benefit);
 
         private static readonly List<GameObject> HiddenVanillaBottomRowObjects = new List<GameObject>();
-        private static AudioClip _countdownClip;
-        private static AudioClip _countdownConfirmClip;
-        private static AudioClip _finalQuotaConfirmClip;
-        private static AudioClip _finalQuotaDecreaseClip;
-        private static AudioClip _finalQuotaIncreaseClip;
+        // The stock rows past the fourth a report sequence hid (StockPlayerRows); shown again by ShowHiddenStockRows.
+        private static readonly List<GameObject> HiddenStockRowObjects = new List<GameObject>();
+        // The arrow sprites are white, embedded in the DLL and loaded on first use; the image tints them.
         private static Sprite _finalQuotaIncreaseArrowSprite;
         private static Sprite _finalQuotaDecreaseArrowSprite;
-        private static bool _audioLoadAttempted;
-        private static bool _imageLoadAttempted;
-        private static bool _performanceReportDelayArmed;
-        private static bool _reportSequenceActive;
-        private static bool _xpPopupSequenceActive;
-        private static bool _xpEndgameStatsAnimatorPaused;
-        private static float _xpEndgameStatsAnimatorOriginalSpeed = 1f;
-        private static CanvasGroup _xpPopupFadeGroup;
-        private static float _xpPopupFadeGroupRestoreAlpha = 1f;
-        private static XpPopupReplayPlan _xpPopupReplayPlan;
+        // The one owner of the report-to-XP hand-off: report open, hold, the XP window and
+        // the queued XP call. ShouldHoldXpPresentation and IsRoundEndPresentationActive read it.
+        internal static readonly ReportXpHandoff XpHandoff = new ReportXpHandoff(
+            message => ContractsBootstrap.Log?.LogInfo(message),
+            message => ContractsBootstrap.Log?.LogWarning(message));
+        // The report's hold on the endgame stats animator's speed; every release goes through ReleaseEndgameStatsSpeed.
+        internal static readonly EndgameStatsSpeedHold EndgameStatsSpeed = new EndgameStatsSpeedHold();
+        // The report's and XP box's hold on the active HUD theme's round-end renderers.
+        // Subscribed at plugin start and released at Contracted's teardown (Plugin).
+        internal static readonly ContractRoundEndThemeBinding RoundEndTheme = new ContractRoundEndThemeBinding(
+            message => ContractsBootstrap.Log?.LogWarning(message),
+            OnReportPresentationChanged);
+        // The newest close's RunXpHandoff; an older run sees a different number and stops.
+        private static int _xpHandoffRun;
+        // Each Notes label's text as the report found it, "Notes:" heading included:
+        // vanilla's, or another mod's (Coroner) that wrote first. Dropped in Restore.
         private static string[] _foreignPlayerNotes;
         private static HUDManager _foreignPlayerNotesHud;
-        private static float _performanceReportDelayFailsafeUntilRealtime;
-        private static float _performanceReportCloseObservedAtRealtime;
-        private static bool _performanceReportCloseObserved;
-        private static bool _performanceReportDelayFailsafeLogged;
-        private static float _delayXpPopupUntilRealtime;
+        // The applied report's PlayerNotes, kept so Upgrades' late Notes write composes
+        // a slot from the same Company block the report did. Dropped in Restore.
+        private static IReadOnlyList<string> _companyNoteBlocks;
+        // The themed report's publication buffers, by stock slot: each owned label's text and its composed lines.
+        private static string[] RoundEndNotes = new string[HudPrefabContract.RoundEndPath.RowCount];
+        private static IReadOnlyList<HudRoundEndNoteLine>[] RoundEndNoteLines =
+            new IReadOnlyList<HudRoundEndNoteLine>[HudPrefabContract.RoundEndPath.RowCount];
+        // Each stock slot's Notes as ApplyNoteRow last composed them, by slot, with their XP. Dropped in Restore.
+        private static readonly List<ContractComposedNotes> ComposedNotes = new List<ContractComposedNotes>();
         private static float _delayDaysLeftUntilRealtime;
         private static float _suppressRoundEndHudChromeUntilRealtime;
+        // Set by HandBackXpWindow whenever it released a slowed report speed hold, written back or not: while it is set,
+        // a queued days-left popup keeps the HUD chrome hidden through the report's own gates (HoldChromeWhileDaysLeftQueued).
+        private static bool _holdChromeForQueuedDaysLeft;
         private static Coroutine _tooltipRestoreCoroutine;
         private static bool _tooltipRestoreRunning;
         // How long the keep-alive tolerates a missing HUDManager before it decides
         // the round-end presentation is never coming back and hands the HUD over.
         private const float HudMissingKeepAliveGiveUpSeconds = 2f;
-        // #451: what the report *claims*, not what it snapshotted. The
-        // alpha/activeSelf snapshots live in HudSuppressionRegistry, refcounted
-        // against the monitor takeover, which hides the very same CanvasGroups and
-        // the very same hotbar icons.
-        private static readonly List<GameObject> SuppressedReportTooltips = new List<GameObject>();
-        private static readonly List<CanvasGroup> SuppressedReportHudCanvasGroups = new List<CanvasGroup>();
+        // What the report hides of the gameplay HUD, and the gate over it, Y4NGZUI's During Landing, Takeoff
+        // And Report read through ContractReportHudSetting.HidesHud (the claim lists live there).
+        private static readonly ContractReportHudHold ReportHudHold = new ContractReportHudHold();
         private static bool _themeSubscribed;
 
-        // #716 (audit B12): the three lookups below are polled from per-frame gates for the
-        // whole round-end presentation (WaitForPerformanceReportXpReplayClear,
-        // WaitForXpPopupEntrance, and the round-end patch's own wait), and each one used to
-        // walk every RectTransform or GameObject Unity has loaded - hidden and inactive
-        // objects included - on every one of those frames. Each is resolved once and held by
-        // reference. Unity's == reports a destroyed object as null, so a scene change
+        // The lookups below are polled from per-frame gates for the whole round-end presentation
+        // (the XP hand-off's level-box check and the days-left wait), so each is resolved once and
+        // held by reference. Unity's == reports a destroyed object as null, so a scene change
         // re-resolves on its own; a miss is retried on an interval rather than every frame,
         // which is what bounds the cost when the object genuinely does not exist yet.
         private const float RoundEndLookupRetrySeconds = 0.5f;
         private static bool _keepAliveStopFailureLogged;
-        private static RectTransform _cachedReportRow;
-        private static float _reportRowLookupRetryAtRealtime;
         private static RectTransform _cachedLevelUpBox;
         private static float _levelUpBoxLookupRetryAtRealtime;
         private static readonly List<RectTransform> CachedUpgradeTokenStrips = new List<RectTransform>();
@@ -320,22 +166,22 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static RectTransform _activeReportRow;
         private static TMP_Text _activeReportTitle;
-        // #747: the vanilla panel graphic the row measured itself against and clones for its
+        // The vanilla panel graphic the row measured itself against and clones for its
         // own fill. Resolved per apply, dropped in Restore.
         private static Graphic _vanillaPanelGraphic;
         private static ReportBackingOpacity _reportBackingOpacity;
-        // #747: where the vanilla panel art's lower band plate (the COLLECTED/GRADE band) is
+        // Where the vanilla panel art's lower band plate (the COLLECTED/GRADE band) is
         // drawn, in report-root units, for the report being shown. Null when the panel art
         // could not be measured; the row then falls back to rect-based placement.
         private static VanillaBandPlacement? _vanillaPanelBand;
-        // #747: the drawn panel's bounds in report-root units, kept so the note labels can be
+        // The drawn panel's bounds in report-root units, kept so the note labels can be
         // clamped inside the art after the row has been placed.
         private static LocalRectBounds? _vanillaPanelBounds;
         // The measured art the band came from, kept for the outline-sheet trim below.
         private static PerformanceReportSurfaceSprites.VanillaPanelArt? _vanillaPanelArt;
         private static float _vanillaPanelSpriteHeight;
 
-        // #747: the vanilla outline sheet (`EndgameStats/Lines`) bakes the COLLECTED box and
+        // The vanilla outline sheet (`EndgameStats/Lines`) bakes the COLLECTED box and
         // the GRADE label into the same image as the player boxes, and the panel plate under
         // them is translucent, so nothing drawn on top can hide them. Instead the sheet is
         // swapped for a copy cut off at the band's top edge and its rect shrunk by the same
@@ -344,7 +190,7 @@ namespace Y4NGZCompany.Contracts._Shared
         private static Image _trimmedOutlineSheet;
         private static Sprite _trimmedOutlineSheetOriginalSprite;
         private static Sprite _trimmedOutlineSheetSprite;
-        // #747: objects the suppressor has had to re-hide this report, each logged once.
+        // Objects the suppressor has had to re-hide this report, each logged once.
         private static readonly HashSet<GameObject> ReassertedVanillaBottomRowObjects = new HashSet<GameObject>();
         private static Vector2 _trimmedOutlineSheetOriginalSizeDelta;
         private static Vector2 _trimmedOutlineSheetOriginalAnchoredPosition;
@@ -363,33 +209,404 @@ namespace Y4NGZCompany.Contracts._Shared
             internal float Width => MaxX - MinX;
             internal float CenterX => (MinX + MaxX) * 0.5f;
         }
-        // #747: one EndgameStats hierarchy dump per report, at Debug. It is what lets the
+
+        // The vanilla stat grid the row fits, in report-root units (TryGetVanillaGridPlacement).
+        private struct VanillaGridPlacement
+        {
+            /// <summary>The grid's outer left and right edges.</summary>
+            internal float MinX;
+            internal float MaxX;
+            /// <summary>Bottom edge of the fourth player row's box.</summary>
+            internal float SlotBottomY;
+            /// <summary>Top and bottom edges of the COLLECTED box the row replaces.</summary>
+            internal float BlockTopY;
+            internal float BlockBottomY;
+        }
+        // One EndgameStats hierarchy dump per report, at Debug. It is what lets the
         // vanilla art lookups be corrected from a single run instead of guessed at.
         private static bool _hierarchyDumped;
-        // #554: a primary value is colored by what it does to the quota, which the label's
+        // A primary value is colored by what it does to the quota, which the label's
         // own name cannot say. The live row keeps the value->box link so a theme change can
         // re-derive the valence hue instead of flattening every label to one color.
         private static readonly Dictionary<TMP_Text, ContractPerformanceReportBox> ActiveReportPrimaryValues =
             new Dictionary<TMP_Text, ContractPerformanceReportBox>();
-        // #555: the note labels belong to the vanilla report, which also renders without a
-        // contract. What the report borrows it has to give back, so the first touch of each
-        // label is snapshotted here and replayed in Restore().
-        private static readonly Dictionary<TextMeshProUGUI, NoteLabelState> NoteLabelStates =
-            new Dictionary<TextMeshProUGUI, NoteLabelState>();
         private static readonly Vector3[] XpPopupWorldCorners = new Vector3[4];
 
         internal static bool IsRoundEndPresentationActive =>
-            _reportSequenceActive
-            || _performanceReportDelayArmed
-            || _xpPopupSequenceActive
+            XpHandoff.OwnsScreen
             || Time.realtimeSinceStartup < _suppressRoundEndHudChromeUntilRealtime;
 
-        internal static bool TryApply(HUDManager hud, ContractPerformanceReportData report, bool logMissing = true)
+        // The stages of one report's assembly, in the order the round-end retry runs
+        // them one per frame. Only the Notes label text changes on screen before ShowStage.
+        private const int CellsStage = 1;
+        private const int NotesStage = 2;
+        private const int ShowStage = 3;
+
+        /// <summary>
+        /// A report part-way through its assembly. The round-end retry builds the report
+        /// across frames under a row hidden by a CanvasGroup; the Notes labels have their
+        /// own frame before the reveal frame. References are held directly between
+        /// frames: the row is never found again by name, because Destroy is deferred and the name
+        /// can still resolve to a dying row.
+        /// </summary>
+        private sealed class StagedReportAssembly
+        {
+            internal HUDManager Hud;
+            internal ContractPerformanceReportData Report;
+            internal int NextStage;
+            internal TextMeshProUGUI TitleText;
+            internal RectTransform CanvasRoot;
+            internal RectTransform ReportRoot;
+            internal RectTransform Row;
+            internal CanvasGroup RowHider;
+            internal TextMeshProUGUI TextTemplate;
+            internal IReadOnlyList<ContractPerformanceReportBox> Boxes;
+            internal bool PlacedFromVanillaBottomRow;
+            internal List<AnimatedAmount> Animated;
+            // The row's footer lines (one text each), built hidden with the cells; empty when the
+            // report has none.
+            internal TextMeshProUGUI[] FooterTexts;
+            // The row children the cell stage built. The final stage adds the row fill and moves
+            // these back behind it, so the fill sits under the cells.
+            internal Transform[] CellObjects;
+            // Set once a stage starts changing what is on screen (the Notes labels, from the Notes stage).
+            internal bool Showing;
+        }
+
+        private static readonly PerformanceReportWindow<StagedReportAssembly> ReportWindow =
+            new PerformanceReportWindow<StagedReportAssembly>(PerformanceReportSpriteWarmup.Shared);
+        private static readonly PerformanceReportAssemblyTiming AssemblyTiming = new PerformanceReportAssemblyTiming();
+
+        /// <summary>
+        /// Why the last stage returned NotReady, in words a player can report. The round-end retry names
+        /// it when it gives up on the report.
+        /// </summary>
+        internal static string NotReadyCause { get; private set; }
+
+        private const string HierarchyChangedCause = "the end-of-round screen changed while the report was being built";
+
+        private static PerformanceReportApplyResult NotReady(string cause)
+        {
+            NotReadyCause = cause;
+            return PerformanceReportApplyResult.NotReady;
+        }
+
+        /// <summary>
+        /// Builds the whole report in one call. The debug preview's entry; the round end steps
+        /// through <see cref="TryApplyStage"/> one frame at a time instead.
+        /// </summary>
+        internal static bool TryApply(HUDManager hud, ContractPerformanceReportData report)
+        {
+            try
+            {
+                PerformanceReportApplyResult result;
+                do
+                    result = TryApplyStage(hud, report, 0.0);
+                while (result == PerformanceReportApplyResult.InProgress);
+                return result == PerformanceReportApplyResult.Applied;
+            }
+            finally
+            {
+                // Only a stage that threw leaves a part-built report behind.
+                DiscardStagedAssembly("synchronous apply ended");
+                CloseReportWindow();
+            }
+        }
+
+        /// <summary>
+        /// Runs the next stage of <paramref name="report"/>'s assembly. NotReady means
+        /// nothing is half-built (the hierarchy is not measurable yet, or a later stage found it
+        /// gone and the assembly was discarded) and <see cref="NotReadyCause"/> says why; InProgress
+        /// means call again next frame; Applied means the report is on screen.
+        /// <paramref name="dataMilliseconds"/> is the caller's own cost of building the report data
+        /// this frame, charged to the data stage.
+        /// </summary>
+        internal static PerformanceReportApplyResult TryApplyStage(
+            HUDManager hud,
+            ContractPerformanceReportData report,
+            double dataMilliseconds)
         {
             EnsureThemeSubscription();
             if (hud == null || hud.statsUIElements == null || report == null)
-                return false;
+            {
+                DiscardStagedAssembly("report HUD or data missing");
+                return NotReady("the end-of-round screen has no stats panel");
+            }
 
+            if (ReportWindow.Assembly != null && !IsStagedAssemblyFor(hud, report))
+                DiscardStagedAssembly("a different report asked to apply");
+
+            StagedReportAssembly assembly = ReportWindow.Assembly;
+            if (ReportWindow.Open())
+                AssemblyTiming.Reset();
+
+            AssemblyTiming.BeginFrame();
+            AssemblyTiming.Add(PerformanceReportStage.Data, dataMilliseconds);
+            PerformanceReportApplyResult result;
+            if (RoundEndTheme.HasPrefabView)
+            {
+                if (assembly != null)
+                    DiscardStagedAssembly("the report now has a prefab view");
+                result = ApplyPrefabReport(hud, report);
+            }
+            else
+                result = ApplyLegacyReportStage(hud, report, logMissing: false, settled: false);
+
+            if (result == PerformanceReportApplyResult.Applied)
+            {
+                // Timing is always collected; the Info tier prints only with Performance
+                // Timing Logging on, the over-50 ms Warning always prints.
+                PerformanceReportLogLevel level = AssemblyTiming.Level(ContractsBootstrap.PerformanceTimingLogging?.Value == true);
+                if (level != PerformanceReportLogLevel.None)
+                {
+                    string line = AssemblyTiming.Describe(PerformanceReportSpriteWarmup.Shared.ReportReadbacks);
+                    if (level == PerformanceReportLogLevel.Warning)
+                        ContractsBootstrap.Log?.LogWarning(line);
+                    else
+                        ContractsBootstrap.Log?.LogInfo(line);
+                }
+            }
+
+            if (result == PerformanceReportApplyResult.Applied)
+                CloseReportWindow();
+            return result;
+        }
+
+        private static PerformanceReportApplyResult ApplyLegacyReportStage(
+            HUDManager hud, ContractPerformanceReportData report, bool logMissing, bool settled)
+        {
+            StagedReportAssembly assembly = ReportWindow.Assembly;
+            if (assembly == null)
+                return BeginStagedReport(hud, report, logMissing, settled ? RoundEndTheme.PublishedBoxes : null);
+            if (assembly.NextStage == CellsStage)
+                return BuildStagedReportCells(assembly);
+            if (assembly.NextStage == NotesStage)
+                return BuildStagedReportNotes(assembly);
+            return ShowStagedReport(assembly, settled);
+        }
+
+        private static void OnReportPresentationChanged(bool hasPrefabView)
+        {
+            // A preview has its own saved labels, ledger and animation. Closing hands them back
+            // together rather than migrating a second presentation lifecycle.
+            PerformanceReportPreview.CloseIfOpen("round-end presentation mode changed");
+            HUDManager hud = HUDManager.Instance;
+            ContractPerformanceReportData report = PublishedReportOn(hud);
+            // An initial assembly has not published yet: its existing retry follows the new mode.
+            if (report == null || hud.statsUIElements == null)
+                return;
+
+            if (hasPrefabView)
+            {
+                RemoveLegacyReportRow();
+                // A theme change, if one follows, retints only the title, so the notes are re-inked here too.
+                ApplyActiveReportTheme();
+                TintReportNotes(hud, prefab: true);
+                if (_activeReportTitle != null)
+                    PublishRoundEndReport(hud, report, RoundEndTheme.PublishedBoxes, _activeReportTitle);
+                RoundEndTheme.RefreshReport();
+                return;
+            }
+
+            // The report's original coroutine still owns all holds, sounds and XP/penalty timing.
+            // Reuse its build stages, but reveal final values without starting another sequence.
+            ReportWindow.Open();
+            try
+            {
+                PerformanceReportApplyResult result;
+                do
+                    result = ApplyLegacyReportStage(hud, report, logMissing: true, settled: true);
+                while (result == PerformanceReportApplyResult.InProgress);
+            }
+            finally
+            {
+                DiscardStagedAssembly("presentation switch ended");
+                CloseReportWindow();
+            }
+        }
+
+        // Re-inks the Notes labels the report wrote, without recomposing their text.
+        private static void TintReportNotes(HUDManager hud, bool prefab)
+        {
+            TextMeshProUGUI[] noteTexts = hud.statsUIElements.playerNotesText;
+            if (noteTexts == null)
+                return;
+
+            Color ink = PerformanceReportInks.Note(prefab);
+            for (int i = 0; i < noteTexts.Length; i++)
+            {
+                if (noteTexts[i] != null && NoteLabelStates.ContainsKey(noteTexts[i]))
+                    noteTexts[i].color = ink;
+            }
+        }
+
+        private static void RemoveLegacyReportRow()
+        {
+            if (_activeReportRow != null)
+            {
+                _activeReportRow.gameObject.SetActive(false);
+                UnityEngine.Object.Destroy(_activeReportRow.gameObject);
+                _activeReportRow = null;
+            }
+            ClearPrimaryValueRegistry();
+            RestoreVanillaBottomRowBlock();
+            RestoreReportBackingOpacity();
+        }
+
+        // A prefab view needs the report's data, not an invisible legacy footer to measure.
+        // The original coroutine still owns the report hold, queued XP replay and deferred penalty.
+        // It plays the legacy row's sequence on the prefab's tiles, as reveal beats.
+        private static PerformanceReportApplyResult ApplyPrefabReport(
+            HUDManager hud, ContractPerformanceReportData report)
+        {
+            long lap = PerformanceReportAssemblyTiming.Now();
+            TextMeshProUGUI titleText = FindTitleText(hud);
+            RectTransform reportRoot = FindReportContentRoot(hud, titleText);
+            if (titleText == null || reportRoot == null)
+            {
+                AssemblyTiming.Lap(PerformanceReportStage.Resolve, lap);
+                return NotReady("the report's title or panel was not found on the end-of-round screen");
+            }
+
+            RemoveLegacyReportRow();
+
+            List<ContractPerformanceReportBox> boxes = BuildBottomRowBoxes(hud, report);
+            ApplyPlayerNotes(hud, report, prefab: true);
+            ClampPlayerNotesToPanel(hud, reportRoot);
+            titleText.text = string.IsNullOrWhiteSpace(report.Title) ? "PERFORMANCE REPORT" : report.Title;
+            titleText.color = PerformanceReportInks.Title(prefab: true);
+            titleText.fontSize = Mathf.Min(titleText.fontSize, 22f);
+            titleText.enableWordWrapping = false;
+            titleText.overflowMode = TextOverflowModes.Ellipsis;
+            TextMeshProUGUI[] noteTexts = hud.statsUIElements.playerNotesText;
+            if (noteTexts != null)
+                for (int playerIndex = 0; playerIndex < noteTexts.Length; playerIndex++)
+                    ApplyNoteRow(hud, playerIndex, report.IsPreview ? GetPreviewXpNoteCandidates(report, playerIndex) : null);
+            _activeReportTitle = titleText;
+            PublishRoundEndReport(hud, report, boxes, titleText);
+
+            // The sequence's reveal begins in StartCoroutine's first step, this frame, so the
+            // settled values just published hide before they can show.
+            var cells = new PerformanceReportPrefabCells(RoundEndTheme, boxes);
+            if (report.IsPreview)
+                StartPreviewSequence(hud, cells, boxes.Count);
+            else
+                hud.StartCoroutine(AnimateQuotaNumbers(hud, cells, boxes.Count, preview: false));
+
+            if (!report.IsPreview)
+                ContractsBootstrap.Log?.LogInfo(
+                    $"[MoonContracts] Performance report applied: cells={boxes.Count}, title='{titleText.text}'.");
+            RoundEndTheme.RefreshReport();
+            AssemblyTiming.Lap(PerformanceReportStage.Show, lap);
+            return PerformanceReportApplyResult.Applied;
+        }
+
+        private static void PublishRoundEndReport(
+            HUDManager hud, ContractPerformanceReportData report,
+            IReadOnlyList<ContractPerformanceReportBox> boxes, TMP_Text titleText)
+        {
+            RoundEndTheme.CopyReportNotes(hud.statsUIElements.playerNotesText, NoteLabelStates, ComposedNotes,
+                ref RoundEndNotes, ref RoundEndNoteLines);
+            RoundEndTheme.PublishReport(report, titleText.text, RoundEndNotes, RoundEndNoteLines, boxes);
+        }
+
+        /// <summary>The report Contracted published on <paramref name="hud"/>'s endgame panel, or null.</summary>
+        internal static ContractPerformanceReportData PublishedReportOn(HUDManager hud) =>
+            RoundEndTheme.ReportFor(hud != null && hud.endgameStatsAnimator != null ? hud.endgameStatsAnimator.transform : null);
+
+        /// <summary>True while <paramref name="report"/> is part-way through its assembly on <paramref name="hud"/>.</summary>
+        internal static bool IsStagedAssemblyFor(HUDManager hud, ContractPerformanceReportData report)
+        {
+            StagedReportAssembly assembly = ReportWindow.Assembly;
+            return assembly != null
+                && ReferenceEquals(assembly.Hud, hud)
+                && ReferenceEquals(assembly.Report, report);
+        }
+
+        /// <summary>
+        /// Drops <paramref name="hud"/>'s part-built report, row included. Only the
+        /// assembly that HUD's retry owns; a newer one on another HUD is left alone.
+        /// </summary>
+        internal static void DiscardStagedAssemblyFor(HUDManager hud, string reason)
+        {
+            StagedReportAssembly assembly = ReportWindow.Assembly;
+            if (assembly != null && ReferenceEquals(assembly.Hud, hud))
+                DiscardStagedAssembly(reason);
+        }
+
+        /// <summary>The report's apply attempts are over, applied or not.</summary>
+        internal static void CloseReportWindow()
+        {
+            ReportWindow.Close();
+        }
+
+        /// <summary>
+        /// Lifecycle teardown (disconnect, a new round) for a report no retry will
+        /// close. The retry closes its report from its finally, which a HUD destroyed mid-report
+        /// never reaches; the window it left open would otherwise hold off every later sprite
+        /// prewarm. Destroys the part-built row and closes the window. Does nothing when no report
+        /// is open; the caller decides whether a live retry still owns it.
+        /// </summary>
+        internal static void AbandonStagedReport(string reason)
+        {
+            if (!ReportWindow.IsActive)
+                return;
+
+            StagedReportAssembly assembly = ReportWindow.Abandon();
+            if (assembly != null)
+                DestroyStagedAssembly(assembly, reason);
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.ReportDiag] Abandoned a performance report its retry never closed ({reason}); " +
+                (assembly != null ? $"part-built before stage {assembly.NextStage}." : "nothing was part-built."));
+        }
+
+        private static void DiscardStagedAssembly(string reason)
+        {
+            StagedReportAssembly assembly = ReportWindow.Release();
+            if (assembly == null)
+                return;
+
+            DestroyStagedAssembly(assembly, reason);
+        }
+
+        private static void DestroyStagedAssembly(StagedReportAssembly assembly, string reason)
+        {
+            // A report that got as far as the final stage may have changed what is on screen;
+            // the vanilla report comes back whole rather than half-dressed.
+            if (assembly.Showing && assembly.Hud != null)
+                Restore(assembly.Hud);
+            // Before the final stage the hidden row is all an assembly has built; the cells
+            // registered for the theme pass go with it.
+            if (assembly.Row != null)
+                UnityEngine.Object.Destroy(assembly.Row.gameObject);
+            ClearPrimaryValueRegistry();
+            ContractsBootstrap.Log?.LogDebug(
+                $"[MoonContracts.ReportDiag] Discarded a part-built performance report before stage {assembly.NextStage} ({reason}).");
+        }
+
+        private static bool IsStagedAssemblyIntact(StagedReportAssembly assembly)
+        {
+            return assembly.Hud != null
+                && assembly.Hud.statsUIElements != null
+                && assembly.TitleText != null
+                && assembly.CanvasRoot != null
+                && assembly.ReportRoot != null
+                && assembly.Row != null
+                && assembly.RowHider != null
+                && assembly.TextTemplate != null;
+        }
+
+        /// <summary>
+        /// First stage: resolve the hierarchy, build the data, create the hidden row, measure
+        /// the panel and source the vanilla art. Nothing visible changes here.
+        /// </summary>
+        private static PerformanceReportApplyResult BeginStagedReport(
+            HUDManager hud,
+            ContractPerformanceReportData report,
+            bool logMissing,
+            IReadOnlyList<ContractPerformanceReportBox> retainedBoxes = null)
+        {
+            long lap = PerformanceReportAssemblyTiming.Now();
             var titleText = FindTitleText(hud);
             var canvasRoot = FindCanvasRoot(hud, titleText);
             var reportRoot = FindReportContentRoot(hud, titleText);
@@ -403,107 +620,250 @@ namespace Y4NGZCompany.Contracts._Shared
                     $"quota={DescribeText(hud.statsUIElements?.quotaNumerator)}, " +
                     $"animator={DescribeTransform(hud.endgameStatsAnimator != null ? hud.endgameStatsAnimator.transform : null)}.");
                 if (logMissing)
-                    ContractsBootstrap.Log?.LogWarning("[MoonContracts] Performance report title/root not found; contract report overlay fallback remains available.");
+                    ContractsBootstrap.Log?.LogWarning(
+                        "[MoonContracts] Performance report title or panel not found on the end-of-round screen; the report is not " +
+                        "redrawn after the HUD theme change; check for another mod that changes the end-of-round screen.");
                 else
                     ContractsBootstrap.Log?.LogDebug("[MoonContracts] Performance report title/root not ready; retrying.");
-                return false;
+                AssemblyTiming.Lap(PerformanceReportStage.Resolve, lap);
+                return NotReady("the report's title or panel was not found on the end-of-round screen");
             }
 
-            string titleBefore = titleText.text;
-            titleText.text = string.IsNullOrWhiteSpace(report.Title) ? "PERFORMANCE REPORT" : report.Title;
-            // #716 (audit E12): the palette's white slot, not the literal. ApplyActiveReportTheme
-            // already re-derives this title through UiTheme.White on a theme change, so a literal
-            // here was simply the one frame of the report that ignored the palette.
-            titleText.color = UiTheme.White;
-            titleText.fontSize = Mathf.Min(titleText.fontSize, 22f);
-            titleText.enableWordWrapping = false;
-            titleText.overflowMode = TextOverflowModes.Ellipsis;
-
+            // The previous report's row is going away; until the final stage hands the theme pass
+            // the new one, a theme change has no row to recolor.
+            _activeReportRow = null;
+            _activeReportTitle = null;
             DestroyChild(canvasRoot, RowName);
             var legacyRoot = FindReportRoot(hud, titleText);
             if (legacyRoot != null && legacyRoot != canvasRoot && legacyRoot != reportRoot)
             {
                 DestroyChild(legacyRoot, RowName);
             }
-
-            var boxes = BuildBottomRowBoxes(hud, report);
-            var animated = new List<AnimatedAmount>();
-            RectTransform row = GetOrCreateReportRow(reportRoot);
-            TextMeshProUGUI textTemplate = FindBoxTextTemplate(hud, titleText);
-            if (textTemplate == null)
-            {
-                ContractsBootstrap.Log?.LogDebug(
-                    "[MoonContracts.ReportDiag] TryApply blocked: " +
-                    $"textTemplateFound=False, title={DescribeText(titleText)}, row={DescribeTransform(row)}.");
-                if (logMissing)
-                    ContractsBootstrap.Log?.LogWarning("[MoonContracts] Performance report text template not found; contract report overlay fallback remains available.");
-                else
-                    ContractsBootstrap.Log?.LogDebug("[MoonContracts] Performance report text template not ready; retrying.");
-                return false;
-            }
-
-            ApplyPlayerNotes(hud, report, textTemplate);
-
-            bool placedFromVanillaBottomRow = TryPlaceReportRowInVanillaBottomRow(row, hud, reportRoot, boxes);
-            if (!placedFromVanillaBottomRow)
-            {
+            // The row is always built fresh (see StagedReportAssembly), so an old one under the
+            // content root goes too rather than being reused.
+            if (reportRoot != canvasRoot)
                 DestroyChild(reportRoot, RowName);
-                RestoreVanillaBottomRowBlock();
-                ContractsBootstrap.Log?.LogDebug(
-                    "[MoonContracts.ReportDiag] Performance report bottom-row placement not ready; " +
-                    "leaving custom quota cells hidden until vanilla bottom-row rects can be measured.");
-                return false;
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Resolve, lap);
+
+            IReadOnlyList<ContractPerformanceReportBox> boxes = retainedBoxes ?? BuildBottomRowBoxes(hud, report);
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Data, lap);
+
+            RectTransform row = CreateHiddenReportRow(reportRoot, out CanvasGroup rowHider);
+            bool placementStarted = false;
+            try
+            {
+                TextMeshProUGUI textTemplate = FindBoxTextTemplate(hud, titleText);
+                if (textTemplate == null)
+                {
+                    ContractsBootstrap.Log?.LogDebug(
+                        "[MoonContracts.ReportDiag] TryApply blocked: " +
+                        $"textTemplateFound=False, title={DescribeText(titleText)}, row={DescribeTransform(row)}.");
+                    UnityEngine.Object.Destroy(row.gameObject);
+                    if (logMissing)
+                        ContractsBootstrap.Log?.LogWarning(
+                            "[MoonContracts] Performance report text style not found on the end-of-round screen; the report's bottom " +
+                            "row is not redrawn after the HUD theme change; check for another mod that changes the end-of-round screen.");
+                    else
+                        ContractsBootstrap.Log?.LogDebug("[MoonContracts] Performance report text template not ready; retrying.");
+                    AssemblyTiming.Lap(PerformanceReportStage.Resolve, lap);
+                    return NotReady("the report's text style was not found on the end-of-round screen");
+                }
+
+                lap = AssemblyTiming.Lap(PerformanceReportStage.Resolve, lap);
+
+                placementStarted = true;
+                bool placedFromVanillaBottomRow = TryPlaceReportRowInVanillaBottomRow(
+                    row, hud, reportRoot, boxes, FooterLineCount(report));
+                if (!placedFromVanillaBottomRow)
+                {
+                    UnityEngine.Object.Destroy(row.gameObject);
+                    RestoreVanillaBottomRowBlock();
+                    ContractsBootstrap.Log?.LogDebug(
+                        "[MoonContracts.ReportDiag] Performance report bottom-row placement not ready; " +
+                        "leaving custom quota cells hidden until vanilla bottom-row rects can be measured.");
+                    AssemblyTiming.Lap(PerformanceReportStage.Sprites, lap);
+                    return NotReady("the report's bottom row could not be measured on the end-of-round screen");
+                }
+
+                // Sourced before any cell is built, because the cell frames ask for the
+                // vanilla box sprite while they are being created, and before the hide
+                // pass, which swaps the outline sheet for its trimmed copy - carving the box
+                // frame from the trimmed sheet lands on the wrong rows.
+                PerformanceReportSurfaceSprites.PrimeFromVanilla(FindVanillaBottomRowCleanupRoot(hud, reportRoot));
+                AssemblyTiming.Lap(PerformanceReportStage.Sprites, lap);
+
+                ReportWindow.Hold(new StagedReportAssembly
+                {
+                    Hud = hud,
+                    Report = report,
+                    NextStage = CellsStage,
+                    TitleText = titleText,
+                    CanvasRoot = canvasRoot,
+                    ReportRoot = reportRoot,
+                    Row = row,
+                    RowHider = rowHider,
+                    TextTemplate = textTemplate,
+                    Boxes = boxes,
+                    PlacedFromVanillaBottomRow = placedFromVanillaBottomRow,
+                    Animated = new List<AnimatedAmount>(),
+                });
+                return PerformanceReportApplyResult.InProgress;
+            }
+            catch
+            {
+                // Nothing holds the hidden row until the assembly does, so a throw before then
+                // takes it down here; the caller's own cancel path still handles the throw.
+                UnityEngine.Object.Destroy(row.gameObject);
+                if (placementStarted)
+                    RestoreVanillaBottomRowBlock();
+                throw;
+            }
+        }
+
+        /// <summary>Second stage: the cells, built hidden under the hidden row.</summary>
+        private static PerformanceReportApplyResult BuildStagedReportCells(StagedReportAssembly assembly)
+        {
+            if (!IsStagedAssemblyIntact(assembly))
+            {
+                DiscardStagedAssembly("report hierarchy changed before the cells were built");
+                return NotReady(HierarchyChangedCause);
             }
 
-            ClearChildren(row);
-            ApplyReportBackingOpacity(_vanillaPanelGraphic);
-            ClampPlayerNotesToPanel(hud, reportRoot);
-            // #556: sourced before any cell is built, because the cell frames ask for the
-            // vanilla box sprite while they are being created. #747: and before the hide
-            // pass, which swaps the outline sheet for its trimmed copy - carving the box
-            // frame from the trimmed sheet landed on the wrong rows. #1200: and before the
-            // Your XP panel, whose frame is the cells' frame.
-            PerformanceReportSurfaceSprites.PrimeFromVanilla(FindVanillaBottomRowCleanupRoot(hud, reportRoot));
-            // #1200: the panel first, so a panel that has to sit over the report's right edge
-            // has pulled the note labels back before any Notes row is fitted to them.
-            bool xpPanelShown = BeginXpPanel(hud, report, row, reportRoot, canvasRoot, textTemplate);
-            if (hud.statsUIElements?.playerNotesText != null)
-                for (int playerIndex = 0; playerIndex < hud.statsUIElements.playerNotesText.Length; playerIndex++)
-                    ApplyXpNoteRow(hud, playerIndex, report.IsPreview ? GetPreviewXpNoteCandidates(report, playerIndex) : null,
-                        xpPanelShown && playerIndex == _xpPanelHost.LocalSlot);
-            // Dumped before the hide pass so the record shows vanilla's own state.
-            DumpEndgameStatsHierarchyOnce(hud, reportRoot);
-            HideVanillaBottomRowBlock(hud, reportRoot);
-            EnsureVanillaBottomRowSuppressor(row);
-            CreateVanillaBottomRowScrubMask(row, _vanillaPanelGraphic);
-
+            long lap = PerformanceReportAssemblyTiming.Now();
+            RectTransform row = assembly.Row;
+            IReadOnlyList<ContractPerformanceReportBox> boxes = assembly.Boxes;
             ClearPrimaryValueRegistry();
             var visuals = new Dictionary<ContractPerformanceReportBox, ReportCellVisual>();
             for (int i = 0; i < boxes.Count; i++)
                 visuals[boxes[i]] = CreateCompactCategoryFrame(row, boxes[i], i, boxes);
             for (int i = 0; i < boxes.Count; i++)
-                CreateCompactCategoryText(row, textTemplate, boxes[i], i, boxes, visuals, animated);
+                CreateCompactCategoryText(row, assembly.TextTemplate, boxes[i], i, boxes, visuals, assembly.Animated);
             foreach (ReportCellVisual visual in visuals.Values)
                 SetCellVisible(visual, false);
+            assembly.FooterTexts = CreateReportFooter(row, assembly.TextTemplate, assembly.Report.FooterLines);
+
+            var cellObjects = new Transform[row.childCount];
+            for (int i = 0; i < cellObjects.Length; i++)
+                cellObjects[i] = row.GetChild(i);
+            assembly.CellObjects = cellObjects;
+            assembly.NextStage = NotesStage;
+            AssemblyTiming.Lap(PerformanceReportStage.Cells, lap);
+            return PerformanceReportApplyResult.InProgress;
+        }
+
+        /// <summary>
+        /// Third stage: the Notes labels take their contract text and are clamped inside the drawn
+        /// panel, hidden under the hidden row. Nothing but the Notes text changes on screen; the
+        /// title, the vanilla bottom row and the row itself wait for the reveal stage on the next
+        /// frame.
+        /// </summary>
+        private static PerformanceReportApplyResult BuildStagedReportNotes(StagedReportAssembly assembly)
+        {
+            if (!IsStagedAssemblyIntact(assembly))
+            {
+                DiscardStagedAssembly("report hierarchy changed before the Notes were written");
+                return NotReady(HierarchyChangedCause);
+            }
+
+            long lap = PerformanceReportAssemblyTiming.Now();
+            HUDManager hud = assembly.Hud;
+            RectTransform reportRoot = assembly.ReportRoot;
+            // The note labels are rewritten from here on: a discard must put them back.
+            assembly.Showing = true;
+            ApplyPlayerNotes(hud, assembly.Report, prefab: false);
+            ClampPlayerNotesToPanel(hud, reportRoot);
+            AssemblyTiming.Lap(PerformanceReportStage.Show, lap);
+            assembly.NextStage = ShowStage;
+            return PerformanceReportApplyResult.InProgress;
+        }
+
+        /// <summary>
+        /// Final stage: every remaining on-screen change together - title, the Notes rows, the
+        /// vanilla bottom-row hide, the row fill - then the theme, the row shown and the
+        /// animation started. The Notes rows are fitted to the labels the previous stage
+        /// clamped, so they are written here, after it.
+        /// </summary>
+        private static PerformanceReportApplyResult ShowStagedReport(StagedReportAssembly assembly, bool settled)
+        {
+            if (!IsStagedAssemblyIntact(assembly))
+            {
+                DiscardStagedAssembly("report hierarchy changed before the report was shown");
+                return NotReady(HierarchyChangedCause);
+            }
+
+            long lap = PerformanceReportAssemblyTiming.Now();
+            HUDManager hud = assembly.Hud;
+            ContractPerformanceReportData report = assembly.Report;
+            TextMeshProUGUI titleText = assembly.TitleText;
+            RectTransform canvasRoot = assembly.CanvasRoot;
+            RectTransform reportRoot = assembly.ReportRoot;
+            RectTransform row = assembly.Row;
+            TextMeshProUGUI textTemplate = assembly.TextTemplate;
+            IReadOnlyList<ContractPerformanceReportBox> boxes = assembly.Boxes;
+            bool placedFromVanillaBottomRow = assembly.PlacedFromVanillaBottomRow;
+
+            assembly.Showing = true;
+            string titleBefore = titleText.text;
+            titleText.text = string.IsNullOrWhiteSpace(report.Title) ? "PERFORMANCE REPORT" : report.Title;
+            // ApplyActiveReportTheme re-derives this title on a theme change.
+            titleText.color = PerformanceReportInks.Title(prefab: false);
+            titleText.fontSize = Mathf.Min(titleText.fontSize, 22f);
+            titleText.enableWordWrapping = false;
+            titleText.overflowMode = TextOverflowModes.Ellipsis;
+
+            ApplyReportBackingOpacity(_vanillaPanelGraphic);
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Show, lap);
+            // Every slot's Notes again, fitted to the labels as the clamp left them.
+            TextMeshProUGUI[] noteTexts = hud.statsUIElements != null ? hud.statsUIElements.playerNotesText : null;
+            if (noteTexts != null)
+                for (int playerIndex = 0; playerIndex < noteTexts.Length; playerIndex++)
+                    ApplyNoteRow(hud, playerIndex, report.IsPreview ? GetPreviewXpNoteCandidates(report, playerIndex) : null);
+            PublishRoundEndReport(hud, report, boxes, titleText);
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Panel, lap);
+            // Dumped before the hide pass so the record shows vanilla's own state.
+            DumpEndgameStatsHierarchyOnce(hud, reportRoot);
+            HideVanillaBottomRowBlock(hud, reportRoot);
+            EnsureVanillaBottomRowSuppressor(row);
+            CreateVanillaBottomRowScrubMask(row, _vanillaPanelGraphic, FooterLineCount(report));
+            for (int i = 0; i < assembly.CellObjects.Length; i++)
+            {
+                if (assembly.CellObjects[i] != null)
+                    assembly.CellObjects[i].SetAsLastSibling();
+            }
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Show, lap);
 
             _activeReportRow = row;
             _activeReportTitle = titleText;
             ApplyActiveReportTheme();
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Theme, lap);
+            ReportWindow.Release();
+            assembly.RowHider.alpha = 1f;
+            // The row fades with vanilla's report body (EndgameStats.anim keys Text's CanvasGroup alpha 1 to
+            // 0 over 8.5833-8.6833 s). On the stock hierarchy the report root is Text itself, so the row inherits the
+            // fade; under any other root the hider stays and copies that group's alpha.
+            CanvasGroup body = FindVanillaReportBodyGroup(hud);
+            if (body != null && !row.IsChildOf(body.transform))
+                row.gameObject.AddComponent<ReportRowFadeFollower>().Bind(body, assembly.RowHider);
+            else
+                UnityEngine.Object.Destroy(assembly.RowHider);
             row.gameObject.SetActive(boxes.Count > 0);
-            if (report.IsPreview)
-                StartPreviewSequence(hud, animated, boxes.Count);
+            if (settled)
+                ShowSettledAmounts(assembly.Animated, assembly.FooterTexts);
+            else if (report.IsPreview)
+                StartPreviewSequence(hud, new LegacyReportCells(assembly.Animated, assembly.FooterTexts), boxes.Count);
             else if (boxes.Count > 0)
-                hud.StartCoroutine(AnimateQuotaNumbers(hud, animated, boxes.Count, preview: false));
+                hud.StartCoroutine(AnimateQuotaNumbers(
+                    hud, new LegacyReportCells(assembly.Animated, assembly.FooterTexts), boxes.Count, preview: false));
             else
                 CancelPerformanceReportDelay(hud, "report applied with no boxes");
 
-            // #716 (audit F5): the one Info line the report emits per round. Every other
+            // The one Info line the report emits per round. Every other
             // [ReportDiag] line - this one included - is Debug: they run to several hundred
             // characters each and there are a dozen of them per round end, which is a
             // diagnostic dump rather than a log the player's console should carry by default.
-            // #1203: a preview is not a round's report; it logs its own ReportDiag line and
+            // A preview is not a round's report; it logs its own ReportDiag line and
             // must not add a marker the playtest-log round splitter counts.
-            if (!report.IsPreview)
+            if (!settled && !report.IsPreview)
             {
                 ContractsBootstrap.Log?.LogInfo(
                     $"[MoonContracts] Performance report applied: cells={boxes.Count}, title='{titleText.text}'.");
@@ -516,8 +876,9 @@ namespace Y4NGZCompany.Contracts._Shared
                 $"rowActive={row.gameObject.activeSelf}, rowAnchors=({row.anchorMin.x:0.###},{row.anchorMin.y:0.###})-({row.anchorMax.x:0.###},{row.anchorMax.y:0.###}), " +
                 $"rowPos=({row.anchoredPosition.x:0.0},{row.anchoredPosition.y:0.0}), rowSize=({row.rect.width:0.0},{row.rect.height:0.0}), " +
                 $"boxes={boxes.Count}, children={row.childCount}, textTemplate='{DescribeTransform(textTemplate.transform)}'.");
+            lap = AssemblyTiming.Lap(PerformanceReportStage.Show, lap);
 
-            // #1160: Y4NGZUI re-runs its own report restyle from this one success - the same
+            // Y4NGZUI re-runs its own report restyle from this one success - the same
             // retry that got here. Its FillEndGameStats postfix fires on the frame the panel
             // appears, which is routinely before this hierarchy is measurable, so the vanilla
             // player grid it recolours could stay un-themed for the whole report. Null when
@@ -532,11 +893,18 @@ namespace Y4NGZCompany.Contracts._Shared
                         $"[MoonContracts] Performance report restyle failed: {e.Message}");
                 }
             }
-            return true;
+            // The staged report is on screen; a theme drawing the report re-measures it.
+            RoundEndTheme.RefreshReport();
+            AssemblyTiming.Lap(PerformanceReportStage.Theme, lap);
+            return PerformanceReportApplyResult.Applied;
         }
 
         internal static void Restore(HUDManager hud)
         {
+            ReleaseEndgameStatsSpeed("restore");
+            DiscardStagedAssembly("restore");
+            // A retry torn down with its HUD never reaches its own close.
+            CloseReportWindow();
             var titleText = FindTitleText(hud);
             if (titleText != null && IsContractTitle(titleText.text))
             {
@@ -547,10 +915,13 @@ namespace Y4NGZCompany.Contracts._Shared
             var canvasRoot = FindCanvasRoot(hud, titleText);
             var reportContentRoot = FindReportContentRoot(hud, titleText);
             RestoreVanillaBottomRowBlock();
-            RestoreXpPopupFadeGroup();
             RestoreNoteLabelStates();
+            ShowHiddenStockRows();
             RestoreReportBackingOpacity();
             ClearForeignPlayerNotes();
+            _companyNoteBlocks = null;
+            ClearRoundEndNotes();
+            RoundEndTheme.ClearReportOverride();
             ContractsBootstrap.Log?.LogDebug(
                 "[MoonContracts.ReportDiag] Restore requested: " +
                 $"title={DescribeText(titleText)}, canvas='{DescribeTransform(canvasRoot)}', " +
@@ -572,9 +943,6 @@ namespace Y4NGZCompany.Contracts._Shared
             {
                 DestroyChild(reportRoot, RowName);
             }
-            // #1200: the panel is a child of the row and goes with it; this also drops the
-            // panel's host and the note limit it imposed, which RestoreNoteLabelStates undid.
-            ClearXpPanel();
             _activeReportRow = null;
             _vanillaPanelBounds = null;
             _activeReportTitle = null;
@@ -585,6 +953,8 @@ namespace Y4NGZCompany.Contracts._Shared
             _hierarchyDumped = false;
             ClearPrimaryValueRegistry();
             ResetRoundEndLookupCaches();
+            // The vanilla report is back; a theme drawing it re-measures and restyles it.
+            RoundEndTheme.RefreshReport();
         }
 
 
@@ -598,13 +968,147 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static void OnThemeChanged(HudColorPreset preset)
         {
+            // The neutral copies a colored preset needs are warmed again at the next
+            // quiet moment.
+            PerformanceReportSpriteWarmup.Shared.MarkDirty();
             ApplyActiveReportTheme();
+            // That repaint recoloured the staged report's footer in Contracted's palette; a
+            // HUD theme drawing the report re-adopts it. No theme attached (Vanilla): nothing runs.
+            if (_activeReportRow != null)
+                RoundEndTheme.RefreshReport();
+        }
+
+        // A report being assembled, a preview animating, or the round-end
+        // presentation holding the screen. The sprite prewarm never runs through any of them.
+        private static bool IsReportPresentationActive =>
+            ReportWindow.IsActive || _previewSequenceHost != null || XpHandoff.OwnsScreen;
+
+        /// <summary>
+        /// A quiet moment (the doors have opened, or the ship is back in orbit). Warms
+        /// the report's sprite readbacks one per frame on <see cref="Plugin.CoroutineHost"/> so the
+        /// round end only hits the caches. Nothing runs on the calling frame.
+        /// </summary>
+        internal static void StartSpritePrewarm(string reason)
+        {
+            MonoBehaviour host = Plugin.CoroutineHost;
+            if (host == null)
+                return;
+
+            EnsureThemeSubscription();
+            if (!PerformanceReportSpriteWarmup.Shared.TryBeginPrewarm(IsReportPresentationActive))
+                return;
+
+            host.StartCoroutine(RunSpritePrewarm(reason));
+        }
+
+        private const string PrewarmReportTookScreenReason = "a report took the screen";
+
+        private static IEnumerator RunSpritePrewarm(string reason)
+        {
+            PerformanceReportSpriteWarmup warmup = PerformanceReportSpriteWarmup.Shared;
+            bool completed = false;
+            string stopReason = null;
+            bool threw = false;
+            try
+            {
+                yield return null;
+                if (!warmup.ShouldContinuePrewarm(IsReportPresentationActive))
+                {
+                    stopReason = PrewarmReportTookScreenReason;
+                    yield break;
+                }
+
+                var steps = new List<Action>();
+                try
+                {
+                    if (!TryQueueSpritePrewarm(HUDManager.Instance, steps))
+                        stopReason = "report hierarchy not found";
+                }
+                catch (Exception ex)
+                {
+                    stopReason = $"{ex.GetType().Name}: {ex.Message}";
+                    threw = true;
+                }
+
+                if (stopReason != null)
+                    yield break;
+
+                // The hierarchy search above and the first readback stay on different frames.
+                yield return null;
+                while (true)
+                {
+                    if (!warmup.ShouldContinuePrewarm(IsReportPresentationActive))
+                    {
+                        stopReason = PrewarmReportTookScreenReason;
+                        yield break;
+                    }
+
+                    bool done = false;
+                    try
+                    {
+                        done = warmup.RunFrame(steps);
+                    }
+                    catch (Exception ex)
+                    {
+                        stopReason = $"{ex.GetType().Name}: {ex.Message}";
+                        threw = true;
+                    }
+
+                    if (stopReason != null)
+                        yield break;
+                    if (done)
+                        break;
+                    yield return null;
+                }
+
+                completed = true;
+            }
+            finally
+            {
+                warmup.EndPrewarm(completed);
+                // A run that stopped for a reason other than "a report took the screen" is an
+                // anomaly and always prints; a normal run prints by cost (see ResolveLevel).
+                PerformanceReportLogLevel level = PerformanceReportAssemblyTiming.ResolveLevel(
+                    warmup.PrewarmMilliseconds, ContractsBootstrap.PerformanceTimingLogging?.Value == true);
+                bool anomalousStop = stopReason != null && stopReason != PrewarmReportTookScreenReason;
+                if (level != PerformanceReportLogLevel.None || anomalousStop)
+                {
+                    string line = warmup.DescribePrewarm(reason, stopReason);
+                    if (level == PerformanceReportLogLevel.Warning
+                        || (threw && LogGate.Once("Contracted.Report.prewarmThrew")))
+                        ContractsBootstrap.Log?.LogWarning(line);
+                    else
+                        ContractsBootstrap.Log?.LogInfo(line);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Resolves the report hierarchy the way the first assembly stage does, so the art
+        /// warmed is the art a report finds under the same root.
+        /// </summary>
+        private static bool TryQueueSpritePrewarm(HUDManager hud, List<Action> steps)
+        {
+            if (hud == null || hud.statsUIElements == null || hud.endgameStatsAnimator == null)
+                return false;
+
+            TextMeshProUGUI titleText = FindTitleText(hud);
+            RectTransform canvasRoot = FindCanvasRoot(hud, titleText);
+            RectTransform reportRoot = FindReportContentRoot(hud, titleText);
+            if (titleText == null || canvasRoot == null || reportRoot == null)
+                return false;
+
+            PerformanceReportSurfaceSprites.QueuePrewarmSteps(
+                hud.endgameStatsAnimator.transform,
+                FindVanillaBottomRowCleanupRoot(hud, reportRoot),
+                steps);
+            return true;
         }
 
         private static void ApplyActiveReportTheme()
         {
             if (_activeReportTitle != null)
-                _activeReportTitle.color = UiTheme.White;
+                _activeReportTitle.color = PerformanceReportInks.Title(prefab: _activeReportRow == null);
             if (_activeReportRow == null)
                 return;
 
@@ -617,7 +1121,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
                 string name = image.name ?? string.Empty;
                 Color color;
-                // #747: the panel clone mirrors the vanilla graphic's own color every frame,
+                // The panel clone mirrors the vanilla graphic's own color every frame,
                 // and that graphic is what the theme retints; recoloring the clone here would
                 // fight the mirror.
                 if (name == VanillaPanelCloneName)
@@ -626,12 +1130,7 @@ namespace Y4NGZCompany.Contracts._Shared
                     color = VanillaBottomRowScrubColor;
                 else if (name == "TopRule" || name == "BottomRule")
                     color = VanillaBottomRowRuleColor;
-                // #1200: the Your XP panel's own fill and the rule above its Shift total.
-                else if (name == XpPanelName)
-                    color = XpPanelFillColor;
-                else if (name == XpPanelRuleName)
-                    color = VanillaBottomRowRuleColor;
-                // #556: the row's own CRT wash. It stands in for vanilla art the scrub mask
+                // The row's own CRT wash. It stands in for vanilla art the scrub mask
                 // covers, so it tracks the theme's chrome hue rather than the active accent -
                 // and it must be tested before the generic "Scanline" sweep match below.
                 else if (name == ScanlineOverlayName)
@@ -665,16 +1164,8 @@ namespace Y4NGZCompany.Contracts._Shared
 
                 string name = text.name ?? string.Empty;
                 Color color;
-                if (name == HeadingTextName)
+                if (name == HeadingTextName || name == FooterTextName)
                     color = CellChromeColor;
-                else if (name == QualifierTextName && !IsRegisteredPrimaryValue(text))
-                    color = NeutralValueColor;
-                else if (name.StartsWith(ConnectorNamePrefix, StringComparison.Ordinal))
-                    color = CellChromeColor;
-                else if (name == XpPanelLabelName)
-                    color = XpPanelLabelColor;
-                else if (name == XpPanelAmountName)
-                    color = XpPanelAmountColor;
                 else if (ActiveReportPrimaryValues.TryGetValue(text, out ContractPerformanceReportBox box))
                     color = GetValenceColor(box);
                 else
@@ -696,35 +1187,20 @@ namespace Y4NGZCompany.Contracts._Shared
             text.color = color;
         }
 
-        private static bool IsRegisteredPrimaryValue(TMP_Text text)
-        {
-            return text != null && ActiveReportPrimaryValues.ContainsKey(text);
-        }
-
         private static void ClearPrimaryValueRegistry()
         {
             ActiveReportPrimaryValues.Clear();
         }
 
-        private static Color GetValenceColor(ContractPerformanceReportBox box)
-        {
-            switch (ResolveValence(box))
-            {
-                case ReportValence.Lead:
-                    return LeadValueColor;
-                case ReportValence.Benefit:
-                    return BenefitValueColor;
-                case ReportValence.Penalty:
-                    return PenaltyValueColor;
-                default:
-                    return NeutralValueColor;
-            }
-        }
+        private static Color GetValenceColor(ContractPerformanceReportBox box) =>
+            PerformanceReportInks.Value(ResolveValence(box));
 
         /// <summary>
         /// Reads the box's own numbers as an effect on the quota: raising it is a penalty,
-        /// lowering it is a benefit, and a modifier that did not fire is neither. Only the
-        /// grade, whose letter is not a number, needs its own reading.
+        /// lowering it is a benefit. Only the revised quota carries both ends of that move; the
+        /// grade, whose letter is not a number, needs its own reading. An impact cell
+        /// states its fact in words and sets its valence where it is built, so one left at
+        /// <see cref="ReportValence.Auto"/> is neutral.
         /// </summary>
         private static ReportValence ResolveValence(ContractPerformanceReportBox box)
         {
@@ -743,14 +1219,8 @@ namespace Y4NGZCompany.Contracts._Shared
                     if (!box.HasStartAmount || box.Amount == box.StartAmount)
                         return ReportValence.Neutral;
                     return box.Amount > box.StartAmount ? ReportValence.Penalty : ReportValence.Benefit;
-                case ReportPerformanceBoxKind.Impact:
-                    if (Mathf.Abs(box.ImpactPercent) <= 0.001f)
-                        return ReportValence.Neutral;
-                    return box.IsIncrease ? ReportValence.Penalty : ReportValence.Benefit;
                 default:
-                    if (box.Amount == 0)
-                        return ReportValence.Neutral;
-                    return box.HasSign && box.IsIncrease ? ReportValence.Penalty : ReportValence.Benefit;
+                    return ReportValence.Neutral;
             }
         }
 
@@ -772,20 +1242,10 @@ namespace Y4NGZCompany.Contracts._Shared
                     return ReportValence.Neutral;
             }
         }
+
         private static List<ContractPerformanceReportBox> BuildBottomRowBoxes(HUDManager hud, ContractPerformanceReportData report)
         {
-            var boxes = new List<ContractPerformanceReportBox>();
-            AddBox(boxes, CreateCollectedBox(hud));
-            if (report != null)
-            {
-                AddBox(boxes, report.Directive);
-                AddBox(boxes, report.HazardPay);
-                AddBox(boxes, report.CrewLosses);
-                AddBox(boxes, report.RevisedQuota);
-            }
-
-            AddBox(boxes, CreateGradeBox(hud, report));
-            return boxes;
+            return BuildBottomRowBoxes(CreateCollectedBox(hud), report, CreateGradeBox(hud, report));
         }
 
         private static ContractPerformanceReportBox CreateCollectedBox(HUDManager hud)
@@ -796,14 +1256,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
             return new ContractPerformanceReportBox
             {
-                Heading = "SCRAP",
-                Detail = string.Empty,
-                // #554: the collected figure is the ledger's lead value, so it fills the
-                // primary band and the qualifier only names what the figure is.
-                Qualifier = "RECOVERED",
+                Heading = PerformanceReportCells.ScrapHeading,
                 Amount = Mathf.Max(0, numerator),
                 Animate = parsedNumerator && numerator > 0,
-                PlayConfirmWhenStatic = true,
                 Kind = ReportPerformanceBoxKind.Collected,
                 SecondaryValue = denominatorText,
                 ValueOverride = parsedNumerator ? null : GetCollectedValue(hud),
@@ -861,14 +1316,10 @@ namespace Y4NGZCompany.Contracts._Shared
             string grade = !string.IsNullOrWhiteSpace(report?.GradeOverride)
                 ? report.GradeOverride
                 : NormalizeGradeText(hud?.statsUIElements?.gradeLetter?.text);
-            // #554: the grade cell carries no qualifier. "FINAL" restated what the row's
-            // position already said and competed with the letter for the eye.
             return new ContractPerformanceReportBox
             {
-                Heading = "GRADE",
-                Detail = string.Empty,
+                Heading = PerformanceReportCells.GradeHeading,
                 Animate = true,
-                PlayConfirmWhenStatic = true,
                 Kind = ReportPerformanceBoxKind.Grade,
                 ValueOverride = string.IsNullOrWhiteSpace(grade) ? "-----" : grade,
             };
@@ -890,9 +1341,10 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>
         /// Snapshots the notes column before we write to it, so a slot another mod has already
-        /// filled — Coroner's cause of death — survives into the composed note. Taken once per
-        /// report because the apply pass retries until the report row is placeable, and by the
-        /// second attempt the slot holds our own text rather than theirs.
+        /// filled — Coroner's cause of death — survives into the composed note, and a slot the
+        /// report has nothing to add to gets the game's own text back. Taken once per report
+        /// because the apply pass retries until the report row is placeable, and by the second
+        /// attempt the slot holds our own text rather than theirs.
         /// </summary>
         internal static void CaptureForeignPlayerNotes(HUDManager hud)
         {
@@ -906,7 +1358,7 @@ namespace Y4NGZCompany.Contracts._Shared
             _foreignPlayerNotesHud = hud;
             _foreignPlayerNotes = new string[noteTexts.Length];
             for (int i = 0; i < noteTexts.Length; i++)
-                _foreignPlayerNotes[i] = PerformanceReportNoteSlots.StripHudHeader(noteTexts[i]?.text);
+                _foreignPlayerNotes[i] = noteTexts[i] != null ? noteTexts[i].text : null;
         }
 
         internal static void ClearForeignPlayerNotes()
@@ -915,7 +1367,9 @@ namespace Y4NGZCompany.Contracts._Shared
             _foreignPlayerNotesHud = null;
         }
 
-        private static string GetForeignPlayerNote(HUDManager hud, int index)
+        // The slot's text as captured, its "Notes:" heading included; null when nothing was
+        // captured for this hud and slot.
+        private static string GetCapturedPlayerNote(HUDManager hud, int index)
         {
             if (_foreignPlayerNotes == null
                 || _foreignPlayerNotesHud != hud
@@ -928,100 +1382,128 @@ namespace Y4NGZCompany.Contracts._Shared
             return _foreignPlayerNotes[index];
         }
 
+        // What another mod left in the slot, its "Notes:" heading stripped.
+        private static string GetForeignPlayerNote(HUDManager hud, int index)
+        {
+            string captured = GetCapturedPlayerNote(hud, index);
+            return captured != null ? PerformanceReportNoteSlots.StripHudHeader(captured) : null;
+        }
+
         /// <summary>
         /// Upgrades' entry, through <see cref="PerformanceReportXpPresenter"/>, once it has
-        /// recorded its ledger - which can land after the report was applied. #1200: for the
-        /// local slot the Your XP panel is rebuilt from the ledger as it now stands before the
-        /// slot's Notes row is written.
+        /// recorded a slot's ledger - which can land after the report was applied. The
+        /// slot's Notes are written again, now with its XP lines; writing a slot again lands the
+        /// same text.
         /// </summary>
         internal static bool TryApplyXpNotes(HUDManager hud, int playerIndex)
         {
-            bool xpPanelShown = _xpPanelHost != null
-                && playerIndex == _xpPanelHost.LocalSlot
-                && ApplyXpPanel(hud, playerIndex, null);
-            return ApplyXpNoteRow(hud, playerIndex, null, xpPanelShown);
-        }
-
-        /// <param name="previewCandidates">
-        /// #1203: the debug preview's stand-in for this round's Company XP note candidates.
-        /// Null reads the round stats, which is every real report.
-        /// </param>
-        /// <param name="xpPanelShown">
-        /// #1200: the slot's Your XP panel is on screen and lists every source, so its Notes row
-        /// keeps only its top line. A slot without the panel keeps its top two - every remote
-        /// slot with a snapshot (#458).
-        /// </param>
-        private static bool ApplyXpNoteRow(
-            HUDManager hud,
-            int playerIndex,
-            IEnumerable<PerformanceReportNoteEntry> previewCandidates,
-            bool xpPanelShown)
-        {
-            var slots = hud?.statsUIElements?.playerNotesText;
-            if (!PerformanceReportXpLedger.HasPlayer(playerIndex) || slots == null
-                || playerIndex < 0 || playerIndex >= slots.Length || slots[playerIndex] == null
-                || !NoteLabelStates.ContainsKey(slots[playerIndex]) || !_vanillaPanelBounds.HasValue)
+            ContractPerformanceReportData report = PublishedReportOn(hud);
+            if (report == null && ReportWindow.Assembly == null)
                 return false;
 
-            TextMeshProUGUI text = slots[playerIndex];
-            IReadOnlyList<PerformanceReportNoteEntry> entries = PerformanceReportXpLedger.ComposeRow(
-                playerIndex,
-                previewCandidates ?? MoonContractRoundStats.BuildXpNoteCandidates(playerIndex),
-                GetForeignPlayerNote(hud, playerIndex),
-                xpPanelShown ? ReportLayout.XpNoteLinesWithPanel : ReportLayout.XpNoteLinesWithoutPanel);
-            // ComposeRow puts the survival fact, when the slot has one, first.
-            bool hasSurvivalFact = entries.Count > 0 && entries[0].IsSurvivalFact;
+            if (!ApplyNoteRow(hud, playerIndex, null))
+                return false;
 
-            text.richText = false;
-            // A survival fact is never shortened. It wraps - every other line is fitted to one
-            // line below, so it is the only line wrapping can reach - the autosize may shrink
-            // the row within the Notes' own size range, and past the smallest size the row
-            // overflows rather than cutting it. A row without one keeps its ellipsis.
-            text.enableWordWrapping = hasSurvivalFact;
-            text.overflowMode = hasSurvivalFact ? TextOverflowModes.Overflow : TextOverflowModes.Ellipsis;
-            text.enableAutoSizing = true;
-            // fontSize and rect height share the label's local units: no canvas-scale conversion.
-            Vector2 noteFontRange = ReportLayout.NoteFontRangeForSlotHeight(text.rectTransform.rect.height);
-            text.fontSizeMin = noteFontRange.x;
-            text.fontSizeMax = noteFontRange.y;
-            text.fontSize = noteFontRange.y;
-            float width = Mathf.Max(1f, text.rectTransform.rect.width - text.margin.x - text.margin.z - 2f);
-            int count = entries.Count;
-            if (hasSurvivalFact)
-            {
-                // The fact takes its whole wrapped height first, at the largest size, and the
-                // XP lines give way to it.
-                float wrapWidth = Mathf.Max(1f, text.rectTransform.rect.width - text.margin.x - text.margin.z);
-                float available = text.rectTransform.rect.height - text.margin.y - text.margin.w;
-                float factHeight = text.GetPreferredValues("Notes:\n" + entries[0].Render(), wrapWidth, float.PositiveInfinity).y;
-                float lineHeight = text.GetPreferredValues("A\nA", wrapWidth, float.PositiveInfinity).y
-                    - text.GetPreferredValues("A", wrapWidth, float.PositiveInfinity).y;
-                count = 1 + PerformanceReportXpLedger.PersonalLinesUnderSurvivalFact(
-                    available, factHeight, lineHeight, entries.Count - 1);
-            }
-
-            var lines = new List<string>(count);
-            for (int i = 0; i < count; i++)
-                lines.Add(entries[i].IsSurvivalFact ? entries[i].Render() : FitXpNoteLine(text, entries[i], width, noteFontRange.y));
-            text.text = "Notes:\n" + string.Join("\n", lines);
+            if (report != null && _activeReportTitle != null)
+                PublishRoundEndReport(hud, report, RoundEndTheme.PublishedBoxes, _activeReportTitle);
             return true;
         }
 
-        private static string FitXpNoteLine(TextMeshProUGUI text, PerformanceReportNoteEntry entry, float width, float fontSizeMax)
+        /// <summary>
+        /// Writes one slot's Notes from <see cref="PerformanceReportXpLedger.ComposeNotes"/>,
+        /// the same way for a slot with a ledger and one without, local or remote, on every client.
+        /// When the composer has nothing to add, the slot gets back the game's captured
+        /// text and rich-text setting; the report's font, size, spacing, margin, colour and rect stay
+        /// until Restore. A slot nothing was captured for keeps its text and its plain-text setting.
+        /// Every write starts from the capture, so writing a slot again lands the same text.
+        /// False for a label this report has not taken over (<see cref="ApplyPlayerNotes"/>).
+        /// </summary>
+        /// <param name="previewCandidates">
+        /// The debug preview's stand-in for this round's Company XP note candidates.
+        /// Null reads the round stats, which is every real report.
+        /// </param>
+        private static bool ApplyNoteRow(
+            HUDManager hud,
+            int playerIndex,
+            IEnumerable<PerformanceReportNoteEntry> previewCandidates)
         {
-            // Shorten only the prose; the paid amount must remain readable at the right.
-            // Measure at the largest allowed size, then let TMP fit the combined row height.
-            text.fontSize = fontSizeMax;
-            return PerformanceReportXpLedger.FitLine(entry, width,
-                line => text.GetPreferredValues(line, float.PositiveInfinity, float.PositiveInfinity).x);
+            TextMeshProUGUI[] slots = hud != null && hud.statsUIElements != null ? hud.statsUIElements.playerNotesText : null;
+            if (slots == null || playerIndex < 0 || playerIndex >= slots.Length || slots[playerIndex] == null
+                || !NoteLabelStates.TryGetValue(slots[playerIndex], out NoteLabelState original))
+                return false;
+
+            TextMeshProUGUI text = slots[playerIndex];
+            // The composed Notes are plain text, measured and drawn with rich text off.
+            text.richText = false;
+            // fontSize and the rect share the label's local units, and the label already carries
+            // its fixed size, so it measures each candidate exactly as it will draw it.
+            float wrapWidth = Mathf.Max(1f, text.rectTransform.rect.width - text.margin.x - text.margin.z);
+            // TMP's GetPreferredValues already adds the label's top and bottom margins to the
+            // height it measures, so the whole rect is the budget.
+            float available = text.rectTransform.rect.height;
+            ContractComposedNotes composed = ComposedNotesFor(playerIndex);
+            var candidates = new List<PerformanceReportNoteEntry>(
+                previewCandidates ?? MoonContractRoundStats.BuildXpNoteCandidates(playerIndex));
+            string block = _companyNoteBlocks != null && playerIndex < _companyNoteBlocks.Count ? _companyNoteBlocks[playerIndex] : null;
+            string foreign = GetForeignPlayerNote(hud, playerIndex);
+            IReadOnlyList<string> lines = PerformanceReportXpLedger.ComposeNotes(
+                playerIndex, candidates, block, foreign,
+                block => text.GetPreferredValues(block, wrapWidth, float.PositiveInfinity).y,
+                available,
+                composed.Lines);
+            PerformanceReportXpLedger.ComposeThemeNotes(playerIndex, candidates, block, foreign,
+                previewCandidates == null ? HudRoundEndVanillaSource.OriginalNotes(hud, playerIndex) : null, composed.Lines);
+            if (lines.Count > 0)
+            {
+                text.text = string.Join("\n", lines);
+                composed.Text = text.text;
+                return true;
+            }
+
+            composed.Text = null;
+            string vanilla = GetCapturedPlayerNote(hud, playerIndex);
+            if (vanilla != null)
+            {
+                text.richText = original.RichText;
+                text.text = vanilla;
+            }
+            if (composed.Lines.Count != 0)
+                composed.Text = text.text;
+            return true;
         }
 
-        private static void ApplyPlayerNotes(HUDManager hud, ContractPerformanceReportData report, TextMeshProUGUI template)
+        // The slot's composition record, the list growing to reach it.
+        private static ContractComposedNotes ComposedNotesFor(int playerIndex)
         {
-            IReadOnlyList<string> notes = report?.PlayerNotes;
-            var noteTexts = hud?.statsUIElements?.playerNotesText;
+            while (ComposedNotes.Count <= playerIndex)
+                ComposedNotes.Add(new ContractComposedNotes());
+            return ComposedNotes[playerIndex];
+        }
+
+        // Forgets every slot's composed Notes and the publication buffers' entries.
+        private static void ClearRoundEndNotes()
+        {
+            for (int i = 0; i < ComposedNotes.Count; i++)
+                ComposedNotes[i].Clear();
+            Array.Clear(RoundEndNotes, 0, RoundEndNotes.Length);
+            Array.Clear(RoundEndNoteLines, 0, RoundEndNoteLines.Length);
+        }
+
+        /// <summary>
+        /// Takes over the Notes label of every slot that shows a player - the slots the report
+        /// has a note entry for; vanilla keeps the rest - and writes its Notes
+        /// (<see cref="ApplyNoteRow"/>). A label stays inside its own slot
+        /// (<see cref="ReclaimNoteRectPadding"/>). The reveal stage writes them again once the
+        /// clamp has placed the labels.
+        /// </summary>
+        private static void ApplyPlayerNotes(HUDManager hud, ContractPerformanceReportData report, bool prefab)
+        {
+            IReadOnlyList<string> notes = report != null ? report.PlayerNotes : null;
+            TextMeshProUGUI[] noteTexts = hud != null && hud.statsUIElements != null ? hud.statsUIElements.playerNotesText : null;
             if (notes == null || notes.Count == 0 || noteTexts == null || noteTexts.Length == 0)
                 return;
+
+            _companyNoteBlocks = notes;
 
             for (int i = 0; i < noteTexts.Length; i++)
             {
@@ -1033,97 +1515,23 @@ namespace Y4NGZCompany.Contracts._Shared
                 // non-contract report, so the first touch snapshots what it is about to
                 // overwrite and Restore() puts it back.
                 CaptureNoteLabelState(text);
-                text.text = PerformanceReportNoteSlots.FormatHudText(notes[i], GetForeignPlayerNote(hud, i));
+                // One fixed size, never autosized. The Notes are composed to what
+                // fits at it; the survival fact wraps and is never cut, so nothing ellipsizes.
                 text.enableWordWrapping = true;
-                text.overflowMode = TextOverflowModes.Ellipsis;
+                text.overflowMode = TextOverflowModes.Overflow;
                 text.alignment = TextAlignmentOptions.TopLeft;
-                // #555: the notes were capped at 7.2pt and read as fine print. The cap goes
-                // up, the lines are tightened so three of them still stack, and the label
-                // reclaims the padding its own rect was wasting. Everything touched here is
-                // a property of the TMP we write to - the vanilla animator's transforms are
-                // left alone.
-                text.enableAutoSizing = true;
+                text.enableAutoSizing = false;
+                text.fontSize = ReportLayout.NoteFontSize;
                 text.lineSpacing = ReportLayout.NoteLineSpacing;
-                // #556: TMP margin is (left, top, right, bottom). Only the bottom is spent,
-                // so a third line that wraps to a fourth cannot sit on the vanilla box's
-                // boundary rule. Anything past that ellipsizes rather than overflowing.
+                // TMP margin is (left, top, right, bottom). Only the bottom is spent,
+                // so the last line cannot sit on the vanilla box's boundary rule.
                 text.margin = new Vector4(0f, 0f, 0f, ReportLayout.NoteBottomMargin);
-                text.color = NeutralColor;
+                text.color = PerformanceReportInks.Note(prefab);
+                // Everything touched here is a property of the TMP we write to - the vanilla
+                // animator's transforms are left alone.
                 ReclaimNoteRectPadding(text);
-                // #874 S6: the range reads the reclaimed rect, the same rect ApplyXpNoteRow reads,
-                // so a slot with an XP row and one without size their notes alike.
-                Vector2 noteFontRange = ReportLayout.NoteFontRangeForSlotHeight(text.rectTransform.rect.height);
-                text.fontSizeMin = noteFontRange.x;
-                text.fontSizeMax = noteFontRange.y;
-                text.fontSize = noteFontRange.y;
+                ApplyNoteRow(hud, i, report.IsPreview ? GetPreviewXpNoteCandidates(report, i) : null);
             }
-        }
-
-        /// <summary>
-        /// Snapshots a note label's authored presentation the first time this report touches
-        /// it. Idempotent on purpose: the apply pass retries for up to 90 frames, and a
-        /// snapshot taken on the second pass would record our own mutations as the original.
-        /// </summary>
-        private static void CaptureNoteLabelState(TextMeshProUGUI note)
-        {
-            if (note == null || NoteLabelStates.ContainsKey(note))
-                return;
-
-            RectTransform rect = note.rectTransform;
-            NoteLabelStates[note] = new NoteLabelState
-            {
-                OffsetMin = rect != null ? rect.offsetMin : Vector2.zero,
-                OffsetMax = rect != null ? rect.offsetMax : Vector2.zero,
-                HasRect = rect != null,
-                RichText = note.richText,
-                WordWrapping = note.enableWordWrapping,
-                OverflowMode = note.overflowMode,
-                Alignment = note.alignment,
-                AutoSizing = note.enableAutoSizing,
-                FontSizeMin = note.fontSizeMin,
-                FontSizeMax = note.fontSizeMax,
-                FontSize = note.fontSize,
-                LineSpacing = note.lineSpacing,
-                Margin = note.margin,
-                Color = note.color,
-            };
-        }
-
-        /// <summary>
-        /// Hands every note label back the presentation it had before the contract report
-        /// borrowed it. Without this a following vanilla (non-contract) endgame report renders
-        /// with our offsets, our negative line spacing and our zeroed margin still applied.
-        /// </summary>
-        private static void RestoreNoteLabelStates()
-        {
-            foreach (KeyValuePair<TextMeshProUGUI, NoteLabelState> pair in NoteLabelStates)
-            {
-                TextMeshProUGUI note = pair.Key;
-                if (note == null)
-                    continue;
-
-                NoteLabelState original = pair.Value;
-                note.richText = original.RichText;
-                note.enableWordWrapping = original.WordWrapping;
-                note.overflowMode = original.OverflowMode;
-                note.alignment = original.Alignment;
-                note.enableAutoSizing = original.AutoSizing;
-                note.fontSizeMin = original.FontSizeMin;
-                note.fontSizeMax = original.FontSizeMax;
-                note.fontSize = original.FontSize;
-                note.lineSpacing = original.LineSpacing;
-                note.margin = original.Margin;
-                note.color = original.Color;
-
-                RectTransform rect = note.rectTransform;
-                if (original.HasRect && rect != null)
-                {
-                    rect.offsetMin = original.OffsetMin;
-                    rect.offsetMax = original.OffsetMax;
-                }
-            }
-
-            NoteLabelStates.Clear();
         }
 
         /// <summary>
@@ -1134,9 +1542,11 @@ namespace Y4NGZCompany.Contracts._Shared
         /// another HUD mod already inset past the reclaim keeps its own inset. Only the leaf
         /// label moves; the boxes the endgame animator drives do not.
         ///
-        /// #556: the bottom edge is deliberately never reclaimed. Pushing it down was what
-        /// put the last wrapped line on top of the vanilla box's boundary; the room the notes
-        /// need is taken from the top and the sides instead.
+        /// The label keeps its bottom margin, so the last wrapped line never sits on the
+        /// vanilla box's boundary rule. The bottom edge stays where the game put it
+        /// (<see cref="ReportLayout.ReclaimedNoteRect"/>, every side bounded by
+        /// <see cref="ReportLayout.NoteRectMaxReclaim"/>), so a label never reaches into another
+        /// player's slot. <see cref="RestoreNoteLabelStates"/> puts the snapshotted offsets back.
         /// </summary>
         private static void ReclaimNoteRectPadding(TextMeshProUGUI note)
         {
@@ -1149,16 +1559,16 @@ namespace Y4NGZCompany.Contracts._Shared
             if (!(noteRect.parent is RectTransform parent) || parent == noteRect)
                 return;
 
-            float side = Mathf.Min(ReportLayout.NoteRectSideReclaim, ReportLayout.NoteRectMaxReclaim);
-            float top = Mathf.Min(ReportLayout.NoteRectTopReclaim, ReportLayout.NoteRectMaxReclaim);
-            noteRect.offsetMin = new Vector2(original.OffsetMin.x - side, original.OffsetMin.y);
-            noteRect.offsetMax = new Vector2(original.OffsetMax.x + side, original.OffsetMax.y + top);
+            ReportRect reclaimed = ReportLayout.ReclaimedNoteRect(new ReportRect(
+                original.OffsetMin.x, original.OffsetMin.y, original.OffsetMax.x, original.OffsetMax.y));
+            noteRect.offsetMin = new Vector2(reclaimed.MinX, reclaimed.MinY);
+            noteRect.offsetMax = new Vector2(reclaimed.MaxX, reclaimed.MaxY);
         }
 
         /// <summary>
-        /// #747: pulls every note label this report wrote back inside the drawn panel. The
+        /// Pulls every note label this report wrote back inside the drawn panel. The
         /// labels' authored rects overhang the art like the BGBoxes rect does, and TMP wraps
-        /// at the rect, so a long line ran past the panel's right edge. Only the right edge
+        /// at the rect, so a long line runs past the panel's right edge. Only the right edge
         /// moves, only for labels whose snapshot exists (the ones this report rewrote), only
         /// once the panel has been measured, and always from the label's current rect - which
         /// <see cref="ReclaimNoteRectPadding"/> has just rebuilt from the snapshot, so the
@@ -1166,18 +1576,15 @@ namespace Y4NGZCompany.Contracts._Shared
         /// </summary>
         private static void ClampPlayerNotesToPanel(HUDManager hud, RectTransform coordinateRoot)
         {
-            if (coordinateRoot == null || !_vanillaPanelBounds.HasValue || !_vanillaPanelBounds.Value.HasAny)
+            float? limitX = GetNoteClampLimitX();
+            if (coordinateRoot == null || !limitX.HasValue)
                 return;
 
             var noteTexts = hud?.statsUIElements?.playerNotesText;
             if (noteTexts == null)
                 return;
 
-            float limit = _vanillaPanelBounds.Value.MaxX - ReportLayout.NotePanelRightMargin;
-            // #1200: a Your XP panel with no room beside the report sits over its right edge,
-            // and the Notes column then ends left of it.
-            if (_xpPanelNoteLimitX.HasValue)
-                limit = Mathf.Min(limit, _xpPanelNoteLimitX.Value);
+            float limit = limitX.Value;
             var clamped = new List<string>();
             for (int i = 0; i < noteTexts.Length; i++)
             {
@@ -1194,11 +1601,10 @@ namespace Y4NGZCompany.Contracts._Shared
                     continue;
                 }
 
-                float overshoot = bounds.MaxX - limit;
-                // A label that starts past the limit cannot be pulled back without inverting
-                // its rect; it stays where the game put it.
-                if (overshoot <= 0.5f || bounds.MinX >= limit)
+                if (!ReportLayout.NoteClampPullsBack(bounds.MinX, bounds.MaxX, limit))
                     continue;
+
+                float overshoot = bounds.MaxX - limit;
 
                 // The bounds are in the report root's units; the offset is in the label's
                 // parent's. The two differ only by the scale between them.
@@ -1219,41 +1625,41 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
-        private static List<ContractPerformanceReportBox> BuildBoxes(ContractPerformanceReportData report)
+        /// <summary>
+        /// The right edge <see cref="ClampPlayerNotesToPanel"/> pulls the note labels back to:
+        /// <see cref="ReportLayout.NotePanelRightMargin"/> inside the drawn panel. Null until the
+        /// drawn panel has been measured; the clamp does not run then.
+        /// </summary>
+        private static float? GetNoteClampLimitX()
         {
-            var boxes = new List<ContractPerformanceReportBox>();
-            AddBox(boxes, report.Directive);
-            AddBox(boxes, report.HazardPay);
-            AddBox(boxes, report.CrewLosses);
-            AddBox(boxes, report.RevisedQuota);
-            return boxes;
+            if (!_vanillaPanelBounds.HasValue || !_vanillaPanelBounds.Value.HasAny)
+                return null;
+
+            return _vanillaPanelBounds.Value.MaxX - ReportLayout.NotePanelRightMargin;
         }
 
-        private static void AddBox(List<ContractPerformanceReportBox> boxes, ContractPerformanceReportBox box)
+
+        /// <summary>
+        /// A fresh row, hidden until the final assembly stage shows it. Hidden by a
+        /// CanvasGroup rather than built inactive: a TextMeshProUGUI added under an inactive
+        /// parent is not awoken until the parent shows, and its Awake then skips the TMP
+        /// defaults (kerning, extra padding) it applies today.
+        /// </summary>
+        private static RectTransform CreateHiddenReportRow(RectTransform reportRoot, out CanvasGroup hider)
         {
-            if (boxes == null || box == null)
-                return;
-
-            if (string.IsNullOrWhiteSpace(box.Heading))
-                return;
-
-            boxes.Add(box);
-        }
-
-        private static RectTransform GetOrCreateReportRow(RectTransform reportRoot)
-        {
-            var existing = reportRoot.Find(RowName);
-            if (existing != null && existing is RectTransform existingRect)
-                return existingRect;
-
             var obj = new GameObject(RowName);
             obj.transform.SetParent(reportRoot, false);
             var rect = obj.AddComponent<RectTransform>();
-            rect.anchorMin = RowAnchorMin;
-            rect.anchorMax = RowAnchorMax;
-            rect.offsetMin = Vector2.zero;
-            rect.offsetMax = Vector2.zero;
+            // Centre-anchored at no size until TryPlaceReportRowInVanillaBottomRow sizes it; the hider keeps it unseen.
+            rect.anchorMin = new Vector2(0.5f, 0.5f);
+            rect.anchorMax = new Vector2(0.5f, 0.5f);
+            rect.pivot = new Vector2(0.5f, 0.5f);
+            rect.sizeDelta = Vector2.zero;
 
+            hider = obj.AddComponent<CanvasGroup>();
+            hider.alpha = 0f;
+            hider.blocksRaycasts = false;
+            hider.interactable = false;
             return rect;
         }
 
@@ -1261,9 +1667,9 @@ namespace Y4NGZCompany.Contracts._Shared
             RectTransform row,
             HUDManager hud,
             RectTransform coordinateRoot,
-            IReadOnlyList<ContractPerformanceReportBox> boxes)
+            IReadOnlyList<ContractPerformanceReportBox> boxes,
+            int footerLines)
         {
-            ApplyFallbackRowAnchors(row);
             if (row == null || hud?.statsUIElements == null || coordinateRoot == null)
                 return false;
 
@@ -1281,8 +1687,8 @@ namespace Y4NGZCompany.Contracts._Shared
             if (!lowerBounds.HasAny)
                 return false;
 
-            // #874 S6: the clamp is what the camera shows, not the Canvas rect: a row fitted to
-            // the Canvas rect put cell 0 on its edge and the camera clipped it. The viewport keeps
+            // The clamp is what the camera shows, not the Canvas rect: a row fitted to
+            // the Canvas rect puts cell 0 on its edge and the camera clips it. The viewport keeps
             // RowScreenMargin clear on both sides.
             if (!TryGetViewportX(coordinateRoot, out Canvas canvas, out float viewportMinX, out float viewportMaxX))
                 return false;
@@ -1291,47 +1697,63 @@ namespace Y4NGZCompany.Contracts._Shared
                 hud, coordinateRoot, lowerBounds, out var panelBounds, out string panelSource);
             int itemCount = boxes != null ? boxes.Count : 0;
 
-            // #553: the taller ledger row grows DOWNWARD only. Its top edge is pinned just
-            // above the measured vanilla bottom band, so the extra height is spent in the
-            // panel's lower margin and can never reach the player boxes the vanilla animator
-            // owns. Note that the bottom-row hiding heuristics
-            // (IsLikelyVanillaBottomRowGraphic) measure against lowerBounds, not against this
-            // row, so they are unaffected by how tall we end up drawing.
-            // #747: with the panel art measured, the row IS the lower band plate of that art:
-            // the plates' shared width, and the band's full-width rows for its height. That
-            // is the drawn panel, and the row follows it through the panel Image's rect when
-            // More Company widens it. Without the art (a swapped, non-Simple, or
-            // unreadable panel) the row falls back to the measured vanilla text band, growing
-            // downward into the panel's lower margin as before.
-            float bandTop;
-            float bandBottom;
+            // The row block is the cells with the footer line under them. Preferred is the vanilla stat
+            // grid itself (TryGetVanillaGridPlacement): the block spans the grid's outer columns and takes the
+            // COLLECTED box's rows, so the five cells line up with the player boxes above. Without the sheet the row
+            // falls back to the band plate of the panel art, inset on all four sides, and without the art to
+            // the measured vanilla text band, growing downward into the panel's lower margin - never upward
+            // into the player boxes the vanilla animator owns. The bottom-row hiding heuristics
+            // (IsLikelyVanillaBottomRowGraphic) measure against lowerBounds, not against this row.
+            float blockTop;
+            float blockBottom;
             float minX;
             float maxX;
-            if (_vanillaPanelBand.HasValue)
+            string blockSource;
+            bool blockCentered = true;
+            // The text band's row grows downward; a known panel bottom stops it, the footer included.
+            float floorY = float.NegativeInfinity;
+            if (TryGetVanillaGridPlacement(hud, coordinateRoot, out VanillaGridPlacement grid))
+            {
+                minX = grid.MinX;
+                maxX = grid.MaxX;
+                // The block never rises above the fourth player row and stays on the band plate when it is measured.
+                blockTop = Mathf.Min(grid.BlockTopY, grid.SlotBottomY);
+                blockBottom = grid.BlockBottomY;
+                if (_vanillaPanelBand.HasValue)
+                {
+                    blockTop = Mathf.Min(blockTop, _vanillaPanelBand.Value.TopY);
+                    blockBottom = Mathf.Max(blockBottom, _vanillaPanelBand.Value.FullBottomY);
+                }
+                blockSource = $"vanilla grid x={grid.MinX:0.0}..{grid.MaxX:0.0} slotBottom={grid.SlotBottomY:0.0}";
+            }
+            else if (_vanillaPanelBand.HasValue)
             {
                 VanillaBandPlacement band = _vanillaPanelBand.Value;
                 float insetX = Mathf.Max(ReportLayout.RowPlateInsetXMin, band.Width * ReportLayout.RowPlateInsetXFraction);
                 float insetY = Mathf.Max(
                     ReportLayout.RowPlateInsetYMin,
                     (band.TopY - band.FullBottomY) * ReportLayout.RowPlateInsetYFraction);
-                bandTop = band.TopY - insetY;
-                bandBottom = band.FullBottomY + insetY;
+                blockTop = band.TopY - insetY;
+                blockBottom = band.FullBottomY + insetY;
                 minX = band.MinX + insetX;
                 maxX = band.MaxX - insetX;
+                blockSource = "band plate";
             }
             else
             {
-                bandTop = lowerBounds.MaxY + ReportLayout.RowTopPadding;
-                bandBottom = hasFullPanelBounds
+                blockTop = lowerBounds.MaxY + ReportLayout.RowTopPadding;
+                blockBottom = hasFullPanelBounds
                     ? Mathf.Min(lowerBounds.MinY, panelBounds.MinY + ReportLayout.RowPanelBottomPadding)
                     : lowerBounds.MinY;
                 minX = hasFullPanelBounds ? panelBounds.MinX : lowerBounds.MinX;
                 maxX = hasFullPanelBounds ? panelBounds.MaxX : lowerBounds.MaxX;
+                blockSource = "text band";
+                blockCentered = false;
+                if (hasFullPanelBounds)
+                    floorY = panelBounds.MinY;
             }
 
-            // The measured panel/bottom row is the preferred width, but it is not allowed to
-            // outrun the viewport. This intersection is shared by the drawn-panel and
-            // measured-vanilla fallback paths; only the preferred vertical band differs.
+            // The measured grid or panel is the preferred width, but it is not allowed to outrun the viewport.
             if (!PerformanceReportCellLayout.TryFitRowToViewport(
                     minX,
                     maxX,
@@ -1346,25 +1768,20 @@ namespace Y4NGZCompany.Contracts._Shared
 
             float width = horizontalPlacement.Width;
             float heightForWidth = itemCount > 0
-                ? PerformanceReportCellLayout.RowHeightForWidth(
-                    ReportLayout.CellLayout, width, itemCount, GetGradeCellIndex(boxes))
+                ? PerformanceReportCellLayout.RowHeightForWidth(ReportLayout.CellLayout, width, itemCount)
                 : ReportLayout.RowHeightMax;
-            float height = Mathf.Clamp(
-                Mathf.Min(bandTop - bandBottom, heightForWidth),
+            ReportRowVerticalPlacement vertical = PerformanceReportCellLayout.PlaceRowInBlock(
+                blockTop,
+                blockBottom,
+                heightForWidth,
+                ReportLayout.FooterReserve,
                 ReportLayout.RowHeightMin,
-                ReportLayout.RowHeightMax);
-            // On the measured plate the inset band is the ceiling, whatever the minimum says:
-            // a row taller than the inset plate is a row back on the plate's edges.
-            if (_vanillaPanelBand.HasValue)
-                height = Mathf.Min(height, Mathf.Max(1f, bandTop - bandBottom));
-            // On the band plate the row sits centered in the plate's full-width rows, the way
-            // vanilla's COLLECTED box does; the band fill (the panel clone) covers the whole
-            // plate regardless of how tall the cells came out. Otherwise it grows downward
-            // from the top of the text band so the extra height is spent in the panel's
-            // lower margin and never reaches the player boxes the animator owns.
-            float centerY = _vanillaPanelBand.HasValue
-                ? (bandTop + bandBottom) * 0.5f
-                : bandTop - height * 0.5f;
+                ReportLayout.RowHeightMax,
+                blockCentered,
+                floorY,
+                footerLines);
+            float height = vertical.Height;
+            float centerY = vertical.CenterY;
             float centerX = horizontalPlacement.CenterX;
             float anchoredX = PerformanceReportCellLayout.AnchoredPositionForLocalCenter(
                 centerX, coordinateRoot.rect.width, coordinateRoot.pivot.x);
@@ -1381,15 +1798,74 @@ namespace Y4NGZCompany.Contracts._Shared
                 "[MoonContracts.ReportDiag] Placed quota report in vanilla bottom row: " +
                 $"collected={FormatBounds(collectedBounds)}, grade={FormatBounds(gradeBounds)}, lower={FormatBounds(lowerBounds)}, " +
                 $"fullPanel={(hasFullPanelBounds ? FormatBounds(panelBounds) : "<none>")} from {panelSource}, " +
+                $"block={blockSource} y={blockBottom:0.0}..{blockTop:0.0}, " +
                 $"viewport=({viewportMinX:0.0}..{viewportMaxX:0.0}), " +
-                $"heightForWidth={heightForWidth:0.0}, " +
+                $"heightForWidth={heightForWidth:0.0}, footerLines={footerLines} to y={vertical.FooterBottom:0.0}, " +
                 $"center=({centerX:0.0},{centerY:0.0}), size=({width:0.0},{height:0.0}), items={itemCount}, parentSize=({coordinateRoot.rect.width:0.0},{coordinateRoot.rect.height:0.0}), " +
                 $"canvas='{DescribeTransform(canvas)}'.");
             return true;
         }
 
         /// <summary>
-        /// #874 S6: the root canvas's screen rect, mapped into <paramref name="coordinateRoot"/>
+        /// The vanilla stat grid in <paramref name="coordinateRoot"/> units, read off the Image that draws the
+        /// endgameStatsBoxes sheet (EndgameStats/Lines): the grid's outer columns, the fourth player row's bottom edge
+        /// and the COLLECTED box rows under it (<see cref="ReportLayout.GridLeftPixel"/> and the rows beside it), each
+        /// a measured sheet pixel mapped through the Image's rect. A Simple Image stretches its sprite over its rect,
+        /// so a pixel lands at the same fraction of it, and the trimmed copy TrimVanillaOutlineSheet swaps in keeps
+        /// the sheet's width, its top rows and its scale. False when no Simple Image draws a sheet of the vanilla
+        /// width; the row then keeps the band-plate or text-band placement.
+        /// </summary>
+        private static bool TryGetVanillaGridPlacement(HUDManager hud, RectTransform coordinateRoot, out VanillaGridPlacement grid)
+        {
+            grid = default;
+            Image sheet = PerformanceReportSurfaceSprites.FindVanillaOutlineSheetImage(
+                FindVanillaBottomRowCleanupRoot(hud, coordinateRoot));
+            // The trimmed copy is shorter than the COLLECTED rows, which still map at the sheet's scale below its edge.
+            if (sheet == null
+                || sheet.sprite == null
+                || sheet.type != Image.Type.Simple
+                || !Mathf.Approximately(sheet.sprite.rect.width, ReportLayout.GridSheetWidthPixels)
+                || sheet.sprite.rect.height < 1f)
+            {
+                return false;
+            }
+
+            RectTransform rect = sheet.rectTransform;
+            Rect spriteRect = sheet.sprite.rect;
+            Rect local = rect.rect;
+            if (sheet.preserveAspect)
+                local = FitSpriteRect(local, spriteRect.size, rect.pivot);
+            if (local.width < 1f || local.height < 1f)
+                return false;
+
+            float left = PerformanceReportCellLayout.SheetColumnToLocalX(
+                ReportLayout.GridLeftPixel, spriteRect.width, local.xMin, local.width);
+            float right = PerformanceReportCellLayout.SheetColumnToLocalX(
+                ReportLayout.GridRightPixel, spriteRect.width, local.xMin, local.width);
+            float slotBottom = PerformanceReportCellLayout.SheetRowToLocalY(
+                ReportLayout.GridSlotBottomPixel, spriteRect.height, local.yMax, local.height);
+            float blockTop = PerformanceReportCellLayout.SheetRowToLocalY(
+                ReportLayout.GridBlockTopPixel, spriteRect.height, local.yMax, local.height);
+            float blockBottom = PerformanceReportCellLayout.SheetRowToLocalY(
+                ReportLayout.GridBlockBottomPixel, spriteRect.height, local.yMax, local.height);
+            LocalRectBounds upper = TransformLocalRect(rect, coordinateRoot, left, blockTop, right, slotBottom);
+            LocalRectBounds block = TransformLocalRect(rect, coordinateRoot, left, blockBottom, right, blockTop);
+            if (!IsReasonableBounds(block, coordinateRoot))
+                return false;
+
+            grid = new VanillaGridPlacement
+            {
+                MinX = block.MinX,
+                MaxX = block.MaxX,
+                SlotBottomY = upper.MaxY,
+                BlockTopY = block.MaxY,
+                BlockBottomY = block.MinY,
+            };
+            return true;
+        }
+
+        /// <summary>
+        /// The root canvas's screen rect, mapped into <paramref name="coordinateRoot"/>
         /// local units through the camera that renders it.
         /// </summary>
         private static bool TryGetViewportX(RectTransform coordinateRoot, out Canvas canvas, out float minX, out float maxX)
@@ -1425,11 +1901,11 @@ namespace Y4NGZCompany.Contracts._Shared
 
 
         /// <summary>
-        /// #747: the bounds the row sizes itself to. Preferred source is the vanilla panel
+        /// The bounds the row sizes itself to. Preferred source is the vanilla panel
         /// graphic itself - the thing the player actually sees - found by
         /// <see cref="FindVanillaPanelGraphic"/>. The BGBoxes/Lines container rects are the
-        /// fallback; on the live build they measured about 1.4x the drawn panel in both axes,
-        /// which is exactly the overhang this replaces.
+        /// fallback; they measure about 1.4x the drawn panel in both axes,
+        /// which is the overhang the panel graphic avoids.
         /// </summary>
         private static bool FindFullReportPanelBounds(
             HUDManager hud,
@@ -1483,7 +1959,7 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #747: the bounds of what the panel Image actually draws, mapped through its rect.
+        /// The bounds of what the panel Image actually draws, mapped through its rect.
         /// A Simple Image stretches its sprite's whole rect over its RectTransform (fitted
         /// when preserveAspect is set), so a drawn edge measured in sprite pixels lands at the
         /// same fraction of the rect - and follows the rect when More Company widens it. The
@@ -1590,7 +2066,7 @@ namespace Y4NGZCompany.Contracts._Shared
             return bounds;
         }
 
-        // #747: what qualifies as "the panel". A drawn (active, enabled, non-transparent)
+        // What qualifies as "the panel". A drawn (active, enabled, non-transparent)
         // non-text graphic under EndgameStats that spans the vanilla bottom boxes
         // horizontally and is at least this many bottom-box heights tall - which rules out
         // the title bar and the box outlines - and, among those, the smallest one, which
@@ -1610,20 +2086,28 @@ namespace Y4NGZCompany.Contracts._Shared
             Graphic[] graphics = cleanupRoot.GetComponentsInChildren<Graphic>(false);
 
             // The vanilla panel art is the sprite named endgameStatsBG (see
-            // docs/UI_PRESENTATION_GUIDELINES.md). When an Image draws it, that is the panel
+            // docs/ui-presentation/11-color-themes-and-performance.md). When an Image draws it, that is the panel
             // and no geometry needs guessing. The geometric pass below is for a build or a
             // HUD mod that renamed it.
+            // An enabled Image wins; a HUD theme drawing the report
+            // disables the panel Image, and the art it still holds is the panel the row measures.
+            Image disabledPanel = null;
             for (int i = 0; i < graphics.Length; i++)
             {
                 if (graphics[i] is Image image
-                    && image.enabled
                     && image.sprite != null
                     && image.sprite.name.IndexOf("endgameStatsBG", StringComparison.OrdinalIgnoreCase) >= 0
                     && !IsCustomReportTransform(image.transform))
                 {
-                    return image;
+                    if (image.enabled)
+                        return image;
+                    if (disabledPanel == null)
+                        disabledPanel = image;
                 }
             }
+
+            if (disabledPanel != null)
+                return disabledPanel;
 
             for (int i = 0; i < graphics.Length; i++)
             {
@@ -1664,7 +2148,7 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #747: one Debug dump of everything under EndgameStats - path, activity, bounds in
+        /// One Debug dump of everything under EndgameStats - path, activity, bounds in
         /// the report root's units, and for a graphic its type, color, sprite (with 9-slice
         /// border) and texture. This is the record the vanilla art lookups and the panel
         /// heuristic above are corrected against; nothing else in the repo describes the
@@ -1734,9 +2218,6 @@ namespace Y4NGZCompany.Contracts._Shared
 
             if (written >= MaxEntries)
                 builder.Append("\n... (truncated)");
-            // #1200: the walk skips everything under the row, the Your XP panel included, so
-            // its bounds are stated here in the same units.
-            AppendXpPanelDump(builder);
             ContractsBootstrap.Log?.LogDebug(builder.ToString());
         }
 
@@ -1779,18 +2260,6 @@ namespace Y4NGZCompany.Contracts._Shared
             lowerBounds.Encapsulate(collectedBounds);
             lowerBounds.Encapsulate(gradeBounds);
             return lowerBounds.HasAny;
-        }
-
-        private static void ApplyFallbackRowAnchors(RectTransform row)
-        {
-            if (row == null)
-                return;
-
-            row.anchorMin = RowAnchorMin;
-            row.anchorMax = RowAnchorMax;
-            row.pivot = new Vector2(0.5f, 0.5f);
-            row.offsetMin = Vector2.zero;
-            row.offsetMax = Vector2.zero;
         }
 
         private static void HideVanillaBottomRowBlock(HUDManager hud, RectTransform reportRoot)
@@ -2013,10 +2482,10 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #747 (Lawson, 2026-09-04): the hide pass ran once, and vanilla's endgame animator
-        /// activates the grade letter - and can activate the quota texts and other band
-        /// graphics - late in its own timeline, which undid the one-shot SetActive(false) and
-        /// drew a second grade over the GRADE cell. One component on the row re-asserts every
+        /// Vanilla's endgame animator activates the grade letter - and can activate the quota
+        /// texts and other band graphics - late in its own timeline, which would undo a one-shot
+        /// SetActive(false) and draw a second grade over the GRADE cell. One component on the
+        /// row re-asserts every
         /// hidden object, and the trimmed outline sheet, in LateUpdate - after the animator has
         /// written for the frame - for as long as the row exists. It dies with the row, and
         /// Restore has already re-activated and forgotten the objects before that.
@@ -2064,11 +2533,11 @@ namespace Y4NGZCompany.Contracts._Shared
 
         // The sheet and the panel must share their vertical edges to share pixel rows; a HUD
         // mod that moves one up or down without the other makes the cut land in the wrong
-        // place. Widths are free (#928): More Company stretches the panel and not the sheet.
+        // place. Widths are free: More Company stretches the panel and not the sheet.
         private const float OutlineSheetRectToleranceUnits = 2f;
 
         /// <summary>
-        /// #747: swaps the vanilla outline sheet for a copy cut off at the measured band's
+        /// Swaps the vanilla outline sheet for a copy cut off at the measured band's
         /// top edge and shrinks its rect from the bottom by the same amount, so the player
         /// boxes stay put and the baked COLLECTED box and GRADE label are gone. Needs the
         /// measured panel art; a sheet whose rect does not match the panel's is left alone
@@ -2126,12 +2595,12 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #928: why the outline sheet cannot be trimmed, or null when it can. The cut is
+        /// Why the outline sheet cannot be trimmed, or null when it can. The cut is
         /// vertical - it removes rows from the bottom of the sheet's own sprite and shrinks the
         /// sheet's own rect by the same fraction - so it depends on the sheet sharing the panel
         /// sprite's height and the panel's vertical edges, never on the sheet's width. More
-        /// Company scales `BGBoxes` 2.5x on X and leaves `Lines` at scale 1, which made the
-        /// former four-edge equality check bail and left the baked GRADE label showing through
+        /// Company scales `BGBoxes` 2.5x on X and leaves `Lines` at scale 1, so a four-edge
+        /// equality check would bail and leave the baked GRADE label showing through
         /// the row; the sheet only has to sit horizontally inside the panel.
         /// </summary>
         private static string DescribeOutlineSheetTrimBlocker(Image sheet, RectTransform coordinateRoot, out RectTransform sheetRect)
@@ -2216,8 +2685,8 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #556: the vanilla player boxes are outlined with a grungy, broken rule and ours
-        /// were clean 2px lines, which is what made the strip read as a different program's
+        /// The vanilla player boxes are outlined with a grungy, broken rule, and clean 2px lines
+        /// would make the strip read as a different program's
         /// UI. Preferred source is vanilla's own 9-sliced box sprite; where that cannot be
         /// found the four rules carry a seeded grain tile instead, which wears the same way
         /// without depending on an asset we cannot verify from outside the game.
@@ -2244,14 +2713,14 @@ namespace Y4NGZCompany.Contracts._Shared
                 // The cell already has its own fill behind this; the sprite contributes the
                 // outline only, so its centre is dropped rather than doubling the panel.
                 frame.fillCenter = false;
-                // #747: the 9-slice border is in sheet pixels, and Image draws it at canvas
+                // The 9-slice border is in sheet pixels, and Image draws it at canvas
                 // scale unless told otherwise - about 1.7x heavier than the sheet as vanilla
                 // stretches it. Draw it at the sheet's own pixels-per-unit instead.
                 frame.pixelsPerUnitMultiplier = PerformanceReportSurfaceSprites.VanillaBoxFramePixelsPerUnitMultiplier(rect);
                 return new List<Image> { frame };
             }
 
-            // #747: the fallback rules are as thick as vanilla's, measured from the sheet
+            // The fallback rules are as thick as vanilla's, measured from the sheet
             // (about 6 px at about 1.72 px per unit), not a fixed 2 units.
             float rule = PerformanceReportSurfaceSprites.VanillaRuleThicknessUnits();
             Sprite horizontalGrain = PerformanceReportSurfaceSprites.GetDistressSprite(true);
@@ -2282,34 +2751,22 @@ namespace Y4NGZCompany.Contracts._Shared
             var image = obj.AddComponent<Image>();
             image.raycastTarget = false;
             image.preserveAspect = true;
-            // #716 (audit E12): the arrow states the sign of the quota move, so it takes the
-            // sign convention's hue like every other value in the row rather than a literal
-            // white that no preset and no theme change could reach.
+            // The arrow states the sign of the quota move, so it takes the
+            // sign convention's hue like every other value in the row.
             image.color = DirectionArrowColor(pointsUp);
-            AssignFinalQuotaDirectionArrowSprite(obj, box);
+            image.sprite = pointsUp
+                ? LoadFinalQuotaArrowSprite(ref _finalQuotaIncreaseArrowSprite, FinalQuotaArrowUpIcon)
+                : LoadFinalQuotaArrowSprite(ref _finalQuotaDecreaseArrowSprite, FinalQuotaArrowDownIcon);
 
             obj.SetActive(false);
             return obj;
         }
 
-        private static void AssignFinalQuotaDirectionArrowSprite(GameObject directionArrow, ContractPerformanceReportBox box)
+        private static Sprite LoadFinalQuotaArrowSprite(ref Sprite cached, string icon)
         {
-            var image = directionArrow != null ? directionArrow.GetComponent<Image>() : null;
-            if (image == null)
-                return;
-
-            image.sprite = GetFinalQuotaDirectionArrowSprite(box);
-            image.enabled = image.sprite != null;
-        }
-
-        private static Sprite GetFinalQuotaDirectionArrowSprite(ContractPerformanceReportBox box)
-        {
-            if (box == null || !box.HasStartAmount || box.Amount == box.StartAmount)
-                return null;
-
-            return box.Amount > box.StartAmount
-                ? _finalQuotaIncreaseArrowSprite
-                : _finalQuotaDecreaseArrowSprite;
+            if (cached == null)
+                cached = EmbeddedSprites.Load("PerformanceReportIcons." + icon + ".png", icon, FilterMode.Bilinear);
+            return cached;
         }
 
         private static void SetFinalQuotaDirectionArrowActive(
@@ -2326,22 +2783,15 @@ namespace Y4NGZCompany.Contracts._Shared
                 && box.HasStartAmount
                 && box.Amount != box.StartAmount;
 
-            if (visible)
-            {
-                AssignFinalQuotaDirectionArrowSprite(visual.DirectionArrow, box);
-                var image = visual.DirectionArrow.GetComponent<Image>();
-                visible = image != null && image.sprite != null;
-            }
-
             visual.DirectionArrow.SetActive(visible);
         }
 
-        private static void CreateVanillaBottomRowScrubMask(RectTransform row, Graphic vanillaPanel)
+        private static void CreateVanillaBottomRowScrubMask(RectTransform row, Graphic vanillaPanel, int footerLines)
         {
             if (row == null)
                 return;
 
-            // #747: with the outline sheet trimmed there is nothing under the row but the
+            // With the outline sheet trimmed there is nothing under the row but the
             // vanilla band plate itself, which is the one fill that cannot fail to match it.
             // The plate is translucent, so even a 1:1 clone drawn over it doubles its alpha
             // and reads as a darker strip; the row draws no fill at all.
@@ -2359,7 +2809,8 @@ namespace Y4NGZCompany.Contracts._Shared
             var rect = obj.AddComponent<RectTransform>();
             rect.anchorMin = Vector2.zero;
             rect.anchorMax = Vector2.one;
-            rect.offsetMin = new Vector2(-4f, -2f);
+            // Down past the row's bottom over the footer strip, which shares the scrub (every line).
+            rect.offsetMin = new Vector2(-4f, -2f - PerformanceReportCellLayout.FooterReserveFor(ReportLayout.FooterReserve, footerLines));
             rect.offsetMax = new Vector2(4f, 2f);
 
             var image = obj.AddComponent<Image>();
@@ -2372,7 +2823,7 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #747: clones the vanilla panel graphic as the row's fill. The clone copies what
+        /// Clones the vanilla panel graphic as the row's fill. The clone copies what
         /// the source draws with (sprite or texture, image type, material) and then tracks the
         /// source's color every frame through <see cref="VanillaPanelCloneFollower"/>, so the
         /// endgame animator's fade-in and any theme retint of the panel reach the strip too.
@@ -2432,7 +2883,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>
         /// Keeps a panel clone's color equal to its source's. One component per report, one
-        /// color copy per frame, and it removes its own object if the source goes away.
+        /// color copy per frame, and it removes its own object if the source goes away. It
+        /// also draws only while its source does, so a HUD theme that hides the panel
+        /// hides the clone with it.
         /// </summary>
         private sealed class VanillaPanelCloneFollower : MonoBehaviour
         {
@@ -2458,6 +2911,38 @@ namespace Y4NGZCompany.Contracts._Shared
 
                 if (_target.color != _source.color)
                     _target.color = _source.color;
+                if (_target.enabled != _source.enabled)
+                    _target.enabled = _source.enabled;
+            }
+        }
+
+        // The CanvasGroup EndgameStats.anim fades the report body with: the one on vanilla's Text, the
+        // parent of the quota figures. Null when the quota label or the group is missing.
+        private static CanvasGroup FindVanillaReportBodyGroup(HUDManager hud)
+        {
+            TextMeshProUGUI quota = hud != null && hud.statsUIElements != null ? hud.statsUIElements.quotaNumerator : null;
+            return quota != null ? quota.GetComponentInParent<CanvasGroup>() : null;
+        }
+
+        /// <summary>
+        /// A row placed outside vanilla's report body copies the body's alpha onto its own CanvasGroup each
+        /// frame, so it still fades out with the panel. Stops copying once either group is gone.
+        /// </summary>
+        private sealed class ReportRowFadeFollower : MonoBehaviour
+        {
+            private CanvasGroup _source;
+            private CanvasGroup _target;
+
+            internal void Bind(CanvasGroup source, CanvasGroup target)
+            {
+                _source = source;
+                _target = target;
+            }
+
+            private void LateUpdate()
+            {
+                if (_source != null && _target != null && _target.alpha != _source.alpha)
+                    _target.alpha = _source.alpha;
             }
         }
 
@@ -2516,7 +3001,7 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #556: the CRT wash the scrub mask covered up, put back over the mask and under the
+        /// The CRT wash the scrub mask covered up, put back over the mask and under the
         /// cells. It is a child of the mask so it is guaranteed to sit above the opaque fill
         /// and below every cell without depending on sibling ordering elsewhere in the row.
         /// The tile is cached process-wide, so this costs one Image and no per-frame work.
@@ -2611,40 +3096,13 @@ namespace Y4NGZCompany.Contracts._Shared
             if (visual != null)
                 visual.TextRoot = obj;
 
-            // #554/#556: one anatomy for every cell - small heading, the primary value, and a
-            // qualifier at the primary's own weight. Nothing about the cell's role changes
-            // which band a string lands in, only what the strings are and whether the cell
-            // has a bottom band at all.
+            // Two bands in every cell - the heading above, the value below on one shared baseline - at
+            // fixed sizes, so all five cells read as one row of vanilla type: heading 11, value 14, the grade
+            // letter 1.6 times the value. Only a value may shrink, to fit a long word in its cell.
             bool isGrade = box.Kind == ReportPerformanceBoxKind.Grade;
-            bool isRevisedQuota = box.Kind == ReportPerformanceBoxKind.RevisedQuota;
-            string qualifier = ResolveQualifierText(box);
-            bool hasQualifier = !string.IsNullOrWhiteSpace(qualifier);
-            float primaryMaxX = isRevisedQuota
+            float primaryMaxX = box.Kind == ReportPerformanceBoxKind.RevisedQuota
                 ? ReportLayout.RevisedQuotaPrimaryMaxX
                 : 1f - ReportLayout.BandInsetX;
-            // #1204: the cell takes its size from the row, so the type takes its size from the
-            // cell. Without this a wide five-cell row carried the same 10pt heading a narrow
-            // six-cell one does and the bands read as fine print lost in the frame. The bands
-            // themselves are fractions of the cell, so they already follow it.
-            float cellHeight = (row != null ? row.rect.height : 0f) * (anchorMax.y - anchorMin.y);
-            float fontScale = ReportLayout.FontScaleForCellHeight(cellHeight);
-            float headingFontSize = ReportLayout.HeadingFontSize * fontScale;
-            float qualifierFontSize = ReportLayout.QualifierFontSize * fontScale;
-            float primaryFontSize = fontScale * (isGrade
-                ? ReportLayout.PrimaryFontSizeGrade
-                : isRevisedQuota
-                    ? ReportLayout.PrimaryFontSizeRevisedQuota
-                    : ReportLayout.PrimaryFontSize);
-            // Reserve enough vertical room above the common baseline for the actual font.
-            // This keeps the larger quota/grade from touching the heading on a short row.
-            if (template.font != null && rect.rect.height > 0f)
-            {
-                var face = template.font.faceInfo;
-                float ascentPerPoint = face.pointSize > 0f ? face.ascentLine * face.scale / face.pointSize : 0f;
-                if (ascentPerPoint > 0f)
-                    primaryFontSize = Mathf.Min(primaryFontSize,
-                        rect.rect.height * (ReportLayout.PrimaryMaxY - ReportLayout.PrimaryMinY) / ascentPerPoint);
-            }
 
             var headingText = CreateText(
                 rect,
@@ -2655,10 +3113,13 @@ namespace Y4NGZCompany.Contracts._Shared
                 ReportLayout.HeadingMinY,
                 1f - ReportLayout.BandInsetX,
                 ReportLayout.HeadingMaxY,
-                headingFontSize,
-                TextAlignmentOptions.Center);
+                ReportLayout.HeadingFontSize,
+                TextAlignmentOptions.Center,
+                autoSize: false);
             headingText.color = CellChromeColor;
 
+            // TMP's Baseline alignment puts the baseline at the centre of the text rect, so the rect is mirrored
+            // below PrimaryMinY and every value, the grade letter included, stands on the same line.
             var primaryText = CreateText(
                 rect,
                 template,
@@ -2668,105 +3129,61 @@ namespace Y4NGZCompany.Contracts._Shared
                 2f * ReportLayout.PrimaryMinY - ReportLayout.PrimaryMaxY,
                 primaryMaxX,
                 ReportLayout.PrimaryMaxY,
-                primaryFontSize,
-                TextAlignmentOptions.Baseline);
+                isGrade ? ReportLayout.GradeFontSize : ReportLayout.PrimaryFontSize,
+                TextAlignmentOptions.Baseline,
+                autoSize: true);
             RegisterPrimaryValue(primaryText, box);
 
-            // #556: no qualifier means no bottom band or dash placeholder. Every value
-            // keeps the same baseline regardless of whether it has a footer.
-            TextMeshProUGUI qualifierText = null;
-            if (hasQualifier)
+            animated?.Add(new AnimatedAmount(primaryText, box, visual));
+        }
+
+        /// <summary>
+        /// The footer lines (<see cref="ContractPerformanceReportData.FooterLines"/>), each centred under the
+        /// cells across the row's width, one text a line, stacked a FooterReserve apart from the row down
+        /// (<see cref="PerformanceReportCellLayout.FooterLineOffsets"/>; the first is the footer's base rect), and
+        /// built hidden: the sequence shows them together on the vanilla scrap line's beat. Empty, and nothing built,
+        /// when the report has no footer line; a blank line keeps its place and draws nothing.
+        /// </summary>
+        private static TextMeshProUGUI[] CreateReportFooter(RectTransform row, TextMeshProUGUI template, string[] footerLines)
+        {
+            if (row == null || template == null || footerLines == null || footerLines.Length == 0)
+                return Array.Empty<TextMeshProUGUI>();
+
+            var footers = new List<TextMeshProUGUI>(footerLines.Length);
+            for (int line = 0; line < footerLines.Length; line++)
             {
-                qualifierText = CreateText(
-                    rect,
+                if (string.IsNullOrWhiteSpace(footerLines[line]))
+                    continue;
+
+                TextMeshProUGUI footer = CreateText(
+                    row,
                     template,
-                    QualifierTextName,
-                    qualifier,
-                    ReportLayout.BandInsetX,
-                    ReportLayout.QualifierMinY,
-                    1f - ReportLayout.BandInsetX,
-                    ReportLayout.QualifierMaxY,
-                    qualifierFontSize,
-                    TextAlignmentOptions.Center);
-                qualifierText.color = NeutralValueColor;
-                if (box.QualifierCarriesValence)
-                    RegisterPrimaryValue(qualifierText, box);
+                    FooterTextName,
+                    footerLines[line],
+                    0f,
+                    0f,
+                    1f,
+                    0f,
+                    ReportLayout.FooterFontSize,
+                    TextAlignmentOptions.Center,
+                    autoSize: true);
+                PerformanceReportCellLayout.FooterLineOffsets(
+                    line, ReportLayout.FooterReserve, ReportLayout.FooterGap, out float bottom, out float top);
+                RectTransform rect = footer.rectTransform;
+                rect.pivot = new Vector2(0.5f, 1f);
+                rect.offsetMin = new Vector2(0f, bottom);
+                rect.offsetMax = new Vector2(0f, top);
+                footer.color = CellChromeColor;
+                footer.gameObject.SetActive(false);
+                footers.Add(footer);
             }
 
-            CreateCategoryConnector(row, template, box, index, boxes, visual);
-            animated?.Add(new AnimatedAmount(primaryText, box, visual, qualifierText));
+            return footers.ToArray();
         }
 
-        /// <summary>
-        /// Drops a chevron into the gap before this cell when the two cells either side of it
-        /// are consecutive steps of the same piece of quota math. The glyph belongs to the
-        /// cell that follows it, so it reveals on that cell's beat instead of appearing early.
-        /// </summary>
-        private static void CreateCategoryConnector(
-            RectTransform row,
-            TextMeshProUGUI template,
-            ContractPerformanceReportBox box,
-            int index,
-            IReadOnlyList<ContractPerformanceReportBox> boxes,
-            ReportCellVisual visual)
+        private static int FooterLineCount(ContractPerformanceReportData report)
         {
-            if (row == null || template == null || index <= 0)
-                return;
-
-            string glyph = GetConnectorGlyph(boxes, index - 1);
-            if (string.IsNullOrEmpty(glyph))
-                return;
-
-            GetConnectorAnchors(row, index - 1, boxes, out Vector2 anchorMin, out Vector2 anchorMax);
-            var connector = CreateText(
-                row,
-                template,
-                ConnectorNamePrefix + SanitizeObjectNameFragment(box.Heading),
-                glyph,
-                0f,
-                0f,
-                1f,
-                1f,
-                ReportLayout.ConnectorFontSize,
-                TextAlignmentOptions.Center);
-            connector.rectTransform.anchorMin = anchorMin;
-            connector.rectTransform.anchorMax = anchorMax;
-            connector.rectTransform.offsetMin = Vector2.zero;
-            connector.rectTransform.offsetMax = Vector2.zero;
-            connector.color = CellChromeColor;
-
-            if (visual != null)
-                visual.Connector = connector;
-        }
-
-        private static string ResolveQualifierText(ContractPerformanceReportBox box)
-        {
-            if (box == null)
-                return string.Empty;
-
-            if (!string.IsNullOrWhiteSpace(box.Qualifier))
-                return box.Qualifier;
-            if (!string.IsNullOrWhiteSpace(box.MiddleText))
-                return box.MiddleText;
-            return box.Detail ?? string.Empty;
-        }
-
-        /// <summary>
-        /// Puts the shared qualifier band back after the sequence's pre-pass blanked it, from
-        /// the same resolver the cell was built with. Reading <c>MiddleText</c> directly here
-        /// is what made a box that qualifies itself through
-        /// <see cref="ContractPerformanceReportBox.Qualifier"/> - SCRAP's "DELIVERED", the
-        /// exact-credit directive's - go permanently blank after one frame.
-        ///
-        /// #556: there is no dash placeholder any more. A cell with no qualifier never builds
-        /// a band to restore, so this only ever runs where there is real text to put back.
-        /// </summary>
-        private static void RestoreQualifierBand(AnimatedAmount item)
-        {
-            if (item.MiddleText == null)
-                return;
-
-            item.MiddleText.text = ResolveQualifierText(item.Box);
+            return report != null && report.FooterLines != null ? report.FooterLines.Length : 0;
         }
 
         private static string SanitizeObjectNameFragment(string value)
@@ -2777,8 +3194,7 @@ namespace Y4NGZCompany.Contracts._Shared
         /// <summary>
         /// Where cell <paramref name="index"/> goes inside the row. The geometry itself is
         /// <see cref="PerformanceReportCellLayout"/>, a pure function of the row rect and the
-        /// cell count: the cells always span the row, so a five-cell round fills the bottom
-        /// row exactly the way a six-cell one does (#1204).
+        /// cell count: equal cells that always span the row.
         /// </summary>
         private static void GetCompactCategoryAnchors(
             RectTransform row,
@@ -2792,77 +3208,10 @@ namespace Y4NGZCompany.Contracts._Shared
                 row != null ? row.rect.width : 1f,
                 row != null ? row.rect.height : 1f,
                 boxes != null ? boxes.Count : 0,
-                GetGradeCellIndex(boxes),
                 index);
 
             anchorMin = new Vector2(cell.MinX, cell.MinY);
             anchorMax = new Vector2(cell.MaxX, cell.MaxY);
-        }
-
-        /// <summary>
-        /// The gap between two neighbouring cells, which is where a connector glyph goes.
-        /// Reuses the cell solver rather than duplicating it, so a connector cannot drift
-        /// away from the cells it joins when the row is resized or auto-shrunk.
-        /// </summary>
-        private static void GetConnectorAnchors(
-            RectTransform row,
-            int leftIndex,
-            IReadOnlyList<ContractPerformanceReportBox> boxes,
-            out Vector2 anchorMin,
-            out Vector2 anchorMax)
-        {
-            GetCompactCategoryAnchors(row, leftIndex, boxes, out _, out Vector2 leftMax);
-            GetCompactCategoryAnchors(row, leftIndex + 1, boxes, out Vector2 rightMin, out _);
-
-            float minX = Mathf.Min(leftMax.x, rightMin.x) - ReportLayout.ConnectorBleedRowFraction;
-            float maxX = Mathf.Max(leftMax.x, rightMin.x) + ReportLayout.ConnectorBleedRowFraction;
-            anchorMin = new Vector2(Mathf.Clamp01(minX), ReportLayout.ConnectorMinY);
-            anchorMax = new Vector2(Mathf.Clamp01(maxX), ReportLayout.ConnectorMaxY);
-        }
-
-        /// <summary>
-        /// The glyph that joins cell <paramref name="leftIndex"/> to the one after it: the
-        /// result connector where a modifier step hands over to the revised quota, null
-        /// everywhere else (#747: modifier-to-modifier gaps carry no glyph).
-        /// </summary>
-        private static string GetConnectorGlyph(IReadOnlyList<ContractPerformanceReportBox> boxes, int leftIndex)
-        {
-            if (boxes == null || leftIndex < 0 || leftIndex + 1 >= boxes.Count)
-                return null;
-
-            ContractPerformanceReportBox left = boxes[leftIndex];
-            ContractPerformanceReportBox right = boxes[leftIndex + 1];
-            if (left == null || right == null || !IsQuotaModifierBox(left))
-                return null;
-
-            return right.Kind == ReportPerformanceBoxKind.RevisedQuota
-                ? ReportLayout.ConnectorResult
-                : null;
-        }
-
-        private static bool IsQuotaModifierBox(ContractPerformanceReportBox box)
-        {
-            return box != null
-                && (box.Kind == ReportPerformanceBoxKind.Impact || box.Kind == ReportPerformanceBoxKind.Amount);
-        }
-
-        /// <summary>
-        /// The GRADE cell's position in the row, or -1 when the round has none. It is the one
-        /// cell that is wider than its neighbours (<see cref="ReportLayout.GradeCellWidthMultiplier"/>),
-        /// so the solver only needs to know where it is.
-        /// </summary>
-        private static int GetGradeCellIndex(IReadOnlyList<ContractPerformanceReportBox> boxes)
-        {
-            if (boxes == null)
-                return -1;
-
-            for (int i = 0; i < boxes.Count; i++)
-            {
-                if (boxes[i] != null && boxes[i].Kind == ReportPerformanceBoxKind.Grade)
-                    return i;
-            }
-
-            return -1;
         }
 
         private static TextMeshProUGUI CreateText(
@@ -2875,7 +3224,8 @@ namespace Y4NGZCompany.Contracts._Shared
             float maxX,
             float maxY,
             float fontSize,
-            TextAlignmentOptions alignment)
+            TextAlignmentOptions alignment,
+            bool autoSize = true)
         {
             var obj = new GameObject(name);
             obj.transform.SetParent(parent, false);
@@ -2887,12 +3237,10 @@ namespace Y4NGZCompany.Contracts._Shared
 
             var text = obj.AddComponent<TextMeshProUGUI>();
             text.text = value ?? string.Empty;
-            text.font = template.font;
-            if (template.fontSharedMaterial != null)
-                text.fontSharedMaterial = template.fontSharedMaterial;
+            ApplyReportFont(text, template);
             text.fontStyle = FontStyles.Normal;
             text.fontSize = fontSize;
-            text.enableAutoSizing = true;
+            text.enableAutoSizing = autoSize;
             text.fontSizeMin = ReportLayout.TextAutoSizeMin;
             text.fontSizeMax = fontSize;
             text.alignment = alignment;
@@ -2904,879 +3252,539 @@ namespace Y4NGZCompany.Contracts._Shared
             return text;
         }
 
+        /// <summary>
+        /// The row draws in the game's distance-field 3270 face (<see cref="VanillaFonts.TryGetHud3270Sdf"/>),
+        /// the face vanilla's report labels use, with the font's own material unless the template already draws that
+        /// face; the template's font and material when the face cannot be found.
+        /// </summary>
+        private static void ApplyReportFont(TextMeshProUGUI text, TextMeshProUGUI template)
+        {
+            if (VanillaFonts.TryGetHud3270Sdf(out TMP_FontAsset sdf) && sdf != null && template.font != sdf)
+            {
+                text.font = sdf;
+                return;
+            }
+
+            text.font = template.font;
+            if (template.fontSharedMaterial != null)
+                text.fontSharedMaterial = template.fontSharedMaterial;
+        }
+
         internal static void BeginPerformanceReportDelay(HUDManager hud, string reason, string pendingDescription)
         {
-            bool alreadyArmed = _performanceReportDelayArmed || _reportSequenceActive;
-            ArmPerformanceReportXpDelay();
-            _reportSequenceActive = true;
-            _delayXpPopupUntilRealtime = Mathf.Max(
-                _delayXpPopupUntilRealtime,
-                Time.realtimeSinceStartup + PerformanceReportPendingDelaySeconds);
-            _delayDaysLeftUntilRealtime = Mathf.Max(
-                _delayDaysLeftUntilRealtime,
-                Time.realtimeSinceStartup + PerformanceReportPendingDelaySeconds + PostReportXpPopupBufferSeconds);
-            HoldRoundEndHudChrome(hud, PerformanceReportPendingDelaySeconds + PostReportXpPopupBufferSeconds);
+            bool alreadyOpen = XpHandoff.ReportOpen;
+            XpHandoff.OpenReport(Time.realtimeSinceStartup);
             SuppressControlTipLinesForReport(hud, true);
 
             string message =
-                "[MoonContracts.ReportDiag] Armed performance report XP/token delay: " +
-                $"reason='{reason ?? "unspecified"}', alreadyArmed={alreadyArmed}, " +
-                $"pendingHold={PerformanceReportPendingDelaySeconds:0.00}s, " +
-                $"failsafe={PerformanceReportDelayFailsafeSeconds:0.00}s, pending={pendingDescription ?? "<none>"}.";
-            // #716 (audit F5): Debug either way now - the report's single Info summary is
-            // emitted by TryApply, and this line's own reason/failsafe detail is diagnostic.
+                "[MoonContracts.ReportDiag] Opened the performance report XP/token hold: " +
+                $"reason='{reason ?? "unspecified"}', alreadyOpen={alreadyOpen}, " +
+                $"pending={pendingDescription ?? "<none>"}, {XpHandoff.FormatForLog()}.";
+            // Debug either way: the report's single Info summary is
+            // emitted by TryApply, and this line's own reason detail is diagnostic.
             ContractsBootstrap.Log?.LogDebug(message);
         }
 
         internal static void CancelPerformanceReportDelay(HUDManager hud, string reason)
         {
-            bool wasArmed = _performanceReportDelayArmed || _reportSequenceActive;
-            _performanceReportDelayArmed = false;
-            _reportSequenceActive = false;
-            _performanceReportDelayFailsafeUntilRealtime = 0f;
-            _performanceReportCloseObserved = false;
-            _performanceReportCloseObservedAtRealtime = 0f;
-            _performanceReportDelayFailsafeLogged = false;
-            if (!_xpPopupSequenceActive)
-            {
-                _delayXpPopupUntilRealtime = 0f;
-                _delayDaysLeftUntilRealtime = 0f;
-            }
-
+            if (ReferenceEquals(hud, HUDManager.Instance))
+                RoundEndTheme.ClearReportOverride();
+            bool wasOpen = XpHandoff.ReportOpen;
+            XpHandoff.CloseReport(Time.realtimeSinceStartup);
+            // Nothing pauses or seeks the endgame clip, so the re-show leaves it where it is and the
+            // level box makes its own entrance.
+            StartXpHandoff(hud);
             RestoreControlTipLinesAfterReportClose(hud);
-            if (wasArmed)
+            if (wasOpen)
             {
                 ContractsBootstrap.Log?.LogDebug(
                     "[MoonContracts.ReportDiag] Cancelled performance report XP/token delay: " +
-                    $"reason='{reason ?? "unspecified"}'.");
+                    $"reason='{reason ?? "unspecified"}', {XpHandoff.FormatForLog()}.");
             }
         }
 
+        /// <summary>
+        /// The report's sequence (<see cref="RunReportSequence"/>) over <paramref name="cells"/>, the
+        /// legacy row's or a themed prefab's, on this report's clock, with its sounds and XP hand-off.
+        /// </summary>
         /// <param name="preview">
-        /// #1203: the debug preview plays the same sequence but owns no round-end state. It
-        /// never arms the XP/token gate, never hides the control tips, and leaves the endgame
-        /// animator paused at the end so the panel holds until the preview is closed.
+        /// The debug preview plays the same sequence but owns no round-end state. It
+        /// never opens the XP hand-off and never hides the control tips.
         /// </param>
-        private static IEnumerator AnimateQuotaNumbers(HUDManager hud, List<AnimatedAmount> amounts, int visibleBoxCount, bool preview)
+        private static IEnumerator AnimateQuotaNumbers(HUDManager hud, IPerformanceReportCells cells, int visibleBoxCount, bool preview)
         {
-            float originalAnimatorSpeed = 1f;
-            bool animatorPaused = false;
-            AudioSource audioSource = GetOrCreatePerformanceReportAudioSource(hud);
-            int sequenceItemCount = amounts != null ? amounts.Count : 0;
-            int animatedValueCount = CountAnimatedReportValueCells(amounts);
-            bool staticHold = animatedValueCount == 0;
-            if (!preview)
+            float speed = ClampReportSpeed(ContractsBootstrap.ReportSpeed?.Value ?? DefaultReportSpeed);
+            if (EndgameStatsSpeed.Hold(hud != null ? hud.endgameStatsAnimator : null, speed, out float foundSpeed))
             {
-                ArmPerformanceReportXpDelay();
-                _reportSequenceActive = true;
-                SuppressControlTipLinesForReport(hud, true);
-            }
-            ContractsBootstrap.Log?.LogDebug(
-                "[MoonContracts.ReportDiag] Performance report sequence engaged: " +
-                $"boxes={visibleBoxCount}, sequenceItems={sequenceItemCount}, " +
-                $"animatedValues={animatedValueCount}, staticHold={staticHold}, preview={preview}.");
-
-            yield return LoadPerformanceReportAudio();
-            yield return LoadPerformanceReportImages();
-
-            for (int i = 0; i < sequenceItemCount; i++)
-            {
-                var item = amounts[i];
-                if (item.Text != null && item.Box != null)
-                    item.Text.text = FormatInitialAmount(item.Box);
-                // The qualifier band is blanked here so it reveals on its own cell's beat.
-                // Every branch of the sequence below has to put it back through
-                // RestoreQualifierBand, or a cell whose qualifier is not an impact string
-                // renders one frame and then stays blank for the rest of the report.
-                if (item.MiddleText != null)
-                    item.MiddleText.text = string.Empty;
+                ContractsBootstrap.Log?.LogDebug(
+                    $"[MoonContracts] Endgame stats animator held at speed {speed:0.00}, found {foundSpeed:0.00}.");
             }
 
-            yield return WaitForPerformanceReportIntro(hud);
-            animatorPaused = SetEndgameStatsAnimatorPaused(hud, true, ref originalAnimatorSpeed);
-            // #716 (audit E12): every beat and every tween in this sequence runs on unscaled
-            // time. The report is presentation over a game that has already ended, and the
-            // guidelines require unscaled time for presentation-only animation - on scaled
-            // time, opening the pause menu mid-report parked the ledger on whatever cell it
-            // had reached. The endgame animator and the vanilla XP audio keep their own
-            // clocks; nothing here touches either.
-            yield return new WaitForSecondsRealtime(ReportSequencePreAnimationHoldSeconds);
-
-            try
-            {
-                for (int i = 0; i < sequenceItemCount; i++)
-                {
-                    var item = amounts[i];
-                    if (item.Text == null || item.Box == null)
-                        continue;
-
-                    yield return RevealCell(item.Visual);
-                    SetCellActive(item.Visual, true);
-                    RestoreQualifierBand(item);
-                    if (item.Box.Kind == ReportPerformanceBoxKind.Grade)
-                    {
-                        yield return AnimateGradeLetter(item);
-                    }
-                    else if (item.Box.Kind == ReportPerformanceBoxKind.Impact)
-                    {
-                        yield return AnimateImpactBox(item, audioSource);
-                    }
-                    else if (ShouldAnimateNumeric(item.Box))
-                    {
-                        float duration = GetCountdownDuration(item.Box);
-                        PlayCountdown(audioSource);
-                        yield return AnimateNumericAmount(item, duration);
-                        StopCountdown(audioSource);
-                    }
-                    else
-                    {
-                        item.Text.text = FormatAmount(item.Box, GetTargetAmount(item.Box));
-                        yield return new WaitForSecondsRealtime(0.05f);
-                    }
-
-                    if (item.Box.IsFinalQuota)
-                        PlayFinalQuotaConfirm(audioSource, item.Box);
-                    else if (ShouldPlayConfirm(item.Box))
-                        PlayConfirm(audioSource);
-
-                    yield return FlashCellConfirm(item.Visual, item.Box.IsFinalQuota);
-                    SetCellActive(item.Visual, false);
-                    yield return new WaitForSecondsRealtime(ConfirmBeatSeconds);
-                }
-
-                yield return new WaitForSecondsRealtime(ReportSequencePostAnimationHoldSeconds);
-            }
-            finally
-            {
-                StopCountdown(audioSource);
-                if (!preview)
-                {
-                    SetEndgameStatsAnimatorPaused(hud, false, ref originalAnimatorSpeed, animatorPaused);
-                    _delayXpPopupUntilRealtime = Mathf.Max(
-                        _delayXpPopupUntilRealtime,
-                        Time.realtimeSinceStartup + ReportCloseXpBufferSeconds);
-                    _delayDaysLeftUntilRealtime = Mathf.Max(
-                        _delayDaysLeftUntilRealtime,
-                        Time.realtimeSinceStartup + ReportCloseXpBufferSeconds + PostReportXpPopupBufferSeconds);
-                    HoldRoundEndHudChrome(hud, ReportCloseXpBufferSeconds + PostReportXpPopupBufferSeconds);
-                    _reportSequenceActive = false;
-                    XpPopupGateSnapshot gate = GetXpPopupGateSnapshot(hud);
-                    ContractsBootstrap.Log?.LogDebug(
-                        "[MoonContracts.ReportDiag] Performance report sequence handing off to the existing XP window: " +
-                        gate.FormatForLog());
-                    RestoreControlTipLinesAfterReportClose(hud);
-                }
-            }
+            return RunReportSequence(
+                new ReportSequenceHost(hud, cells, visibleBoxCount, preview, speed), cells, preview,
+                new StockPlayerRows(hud.statsUIElements));
         }
 
-        private static int CountAnimatedReportValueCells(List<AnimatedAmount> amounts)
+        private static void ShowSettledAmounts(List<AnimatedAmount> amounts, TextMeshProUGUI[] footers)
         {
-            if (amounts == null)
-                return 0;
-
-            int count = 0;
             for (int i = 0; i < amounts.Count; i++)
             {
-                var box = amounts[i].Box;
-                if (box == null || box.Kind == ReportPerformanceBoxKind.Grade)
-                    continue;
+                AnimatedAmount item = amounts[i];
+                SetCellVisible(item.Visual, true);
+                ApplyCellAlpha(item.Visual, 1f);
+                SetCellActive(item.Visual, false);
+                if (item.Text != null)
+                    item.Text.text = FormatFinalAmount(item.Box);
+                if (item.Box != null)
+                    SetFinalQuotaDirectionArrowActive(item.Visual, item.Box,
+                        item.Box.IsFinalQuota && item.Box.HasStartAmount && item.Box.Amount != item.Box.StartAmount);
+            }
 
-                if (box.Kind == ReportPerformanceBoxKind.Impact)
-                {
-                    if (box.Animate && Mathf.Abs(box.ImpactPercent) > 0.001f)
-                        count++;
-                    continue;
-                }
+            ShowFooterTexts(footers);
+        }
 
-                if (ShouldAnimateNumeric(box))
+        // Every footer line at once, the one unit the footer beat shows.
+        private static void ShowFooterTexts(TextMeshProUGUI[] footers)
+        {
+            if (footers == null)
+                return;
+
+            for (int i = 0; i < footers.Length; i++)
+            {
+                if (footers[i] != null)
+                    footers[i].gameObject.SetActive(true);
+            }
+        }
+
+        private static int CountAnimatedReportValueCells(IPerformanceReportCells cells)
+        {
+            int count = 0;
+            for (int i = 0; i < cells.Count; i++)
+            {
+                if (ShouldAnimateNumeric(cells.Box(i)))
                     count++;
             }
 
             return count;
         }
 
-        private static IEnumerator WaitForPerformanceReportIntro(HUDManager hud)
-        {
-            float start = Time.realtimeSinceStartup;
-            while (Time.realtimeSinceStartup - start < ReportSequenceStartDelaySeconds)
-                yield return null;
+        // The endgame animator's stats triggers and the current report's epoch (EndgameStatsTriggerEpoch).
+        private static readonly EndgameStatsTriggerEpoch EndgameStatsEpoch = new EndgameStatsTriggerEpoch();
 
-            float waitUntil = Time.realtimeSinceStartup + 1.5f;
-            while (Time.realtimeSinceStartup < waitUntil && !IsPerformanceReportIntroVisible(hud))
-                yield return null;
+        /// <summary>
+        /// <see cref="MoonContractPenaltyAnimationPatch"/>'s postfix, for each trigger actually set on
+        /// <c>HUDManager.Instance.endgameStatsAnimator</c>: vanilla's displayStats or displayStatsChallenge
+        /// (StartOfRound.cs:3229/3233), or the preview's (<see cref="OpenPreviewPanel"/>), starts the clip a report
+        /// whose epoch has begun may follow.
+        /// </summary>
+        internal static void NoteEndgameStatsTrigger(string name)
+        {
+            if (string.Equals(name, VanillaEndgameStatsDisplayTriggerName, StringComparison.Ordinal)
+                || string.Equals(name, VanillaEndgameStatsDisplayChallengeTriggerName, StringComparison.Ordinal))
+            {
+                EndgameStatsEpoch.NoteTrigger(Time.frameCount);
+            }
         }
 
-        private static bool IsPerformanceReportIntroVisible(HUDManager hud)
+        /// <summary>
+        /// A report's epoch begins - the round's stats were filled (the FillEndGameStats postfix, before
+        /// the report is queued) or the preview is about to open the panel. Its clock ignores the endgame animator
+        /// until a stats trigger set after this reaches it. The stock rows an earlier report's sequence hid show again.
+        /// </summary>
+        internal static void BeginEndgameStatsEpoch()
         {
+            EndgameStatsEpoch.BeginEpoch();
+            ShowHiddenStockRows();
+        }
+
+        // Every stock row object a report sequence hid that still exists, shown again. A stopped sequence
+        // (StopCoroutine) never runs its finally, so every fill and Restore run this too.
+        private static void ShowHiddenStockRows()
+        {
+            for (int i = 0; i < HiddenStockRowObjects.Count; i++)
+            {
+                if (HiddenStockRowObjects[i] != null)
+                    HiddenStockRowObjects[i].SetActive(true);
+            }
+
+            HiddenStockRowObjects.Clear();
+        }
+
+        /// <summary>
+        /// This frame's reading of the endgame animator for the running report's clock. Before the report's
+        /// trigger has reached the animator its state is an earlier round's finished clip (or the preview's close
+        /// seek), and the epoch drops it.
+        /// </summary>
+        private static EndgameStatsReading ReadEndgameStatsForReport(HUDManager hud)
+        {
+            bool readable = TryGetEndgameStatsClipSeconds(hud, out float seconds);
+            return EndgameStatsEpoch.Read(
+                Time.frameCount, hud != null && hud.endgameStatsAnimator != null, readable, seconds);
+        }
+
+        /// <summary>
+        /// How far the endgame animator is into its stats clip, in the clip's own seconds at any animator speed
+        /// (<see cref="TryStockClipSeconds"/>), past the clip's end included; false while the animator is missing,
+        /// inactive, in a transition, in another state or at speed 0. Whose clip it is, this round's or an earlier one's,
+        /// it does not say.
+        /// </summary>
+        private static bool TryGetEndgameStatsClipSeconds(HUDManager hud, out float seconds)
+        {
+            seconds = 0f;
             Animator animator = hud != null ? hud.endgameStatsAnimator : null;
-            if (animator == null || !animator.isActiveAndEnabled)
-                return true;
+            if (animator == null || !animator.isActiveAndEnabled || animator.IsInTransition(0))
+                return false;
 
             AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-            return state.normalizedTime >= 0.12f;
-        }
+            if (!IsEndgameStatsState(state))
+                return false;
 
-        private static void ArmPerformanceReportXpDelay()
-        {
-            float now = Time.realtimeSinceStartup;
-            _performanceReportDelayArmed = true;
-            _performanceReportDelayFailsafeUntilRealtime = Mathf.Max(
-                _performanceReportDelayFailsafeUntilRealtime,
-                now + PerformanceReportDelayFailsafeSeconds);
-            _performanceReportCloseObserved = false;
-            _performanceReportCloseObservedAtRealtime = 0f;
-            _performanceReportDelayFailsafeLogged = false;
-        }
-
-        private static void ConsumePerformanceReportXpDelay()
-        {
-            _performanceReportDelayArmed = false;
-            _performanceReportDelayFailsafeUntilRealtime = 0f;
-            _performanceReportCloseObserved = false;
-            _performanceReportCloseObservedAtRealtime = 0f;
-            _performanceReportDelayFailsafeLogged = false;
-            _delayXpPopupUntilRealtime = 0f;
-        }
-
-        private static bool IsPerformanceReportDelayTimedOut(float now)
-        {
-            return _performanceReportDelayArmed
-                && _performanceReportDelayFailsafeUntilRealtime > 0f
-                && now >= _performanceReportDelayFailsafeUntilRealtime;
+            return TryStockClipSeconds(state.normalizedTime, state.length, animator.speed, out seconds);
         }
 
         internal static bool ShouldDelayDaysLeftPopup()
         {
-            float now = Time.realtimeSinceStartup;
-            return _reportSequenceActive
-                || _xpPopupSequenceActive
-                || (_performanceReportDelayArmed && !IsPerformanceReportDelayTimedOut(now))
-                || now < _delayXpPopupUntilRealtime
-                || now < _delayDaysLeftUntilRealtime;
+            return XpHandoff.OwnsScreen
+                || Time.realtimeSinceStartup < _delayDaysLeftUntilRealtime;
         }
 
+        // Vanilla's order is report, XP, fines, days left, so days left also waits out
+        // the XP meter and, only when this round's hand-off deferred and then fired the fines
+        // panel, that panel while it is still playing. A round without a report keeps vanilla's
+        // own timing: days left is never held for a fines panel the hand-off did not move.
         internal static bool ShouldDelayDaysLeftPopup(HUDManager hud)
         {
             return ShouldDelayDaysLeftPopup()
                 || IsXpMeterAnimating(hud)
-                || (_xpPopupSequenceActive && IsXpPopupVisible(hud))
+                || (XpHandoff.FiredDeferredPenalty && IsFinesPanelPlaying(hud))
                 || (hud != null && hud.displayingNewQuota);
         }
 
-        internal static bool ShouldDelayXpPopup(HUDManager hud)
-        {
-            return GetXpPopupGateSnapshot(hud).ShouldDelay;
-        }
-
-        // Resolved by Y4NGZUpgrades (ProgressionXpBarUi) via reflection: its
-        // XP/token coroutine parks on this before playing any audio or meter
-        // movement. Deliberately based on ReplayAllowed rather than
-        // ShouldDelay — BeginXpPopupSequence consumes the delay before the
-        // sanctioned replay runs, so the replay path never parks here, while a
-        // call that leaks in under the report holds until the report (plus
-        // close buffer) is done. The gate's own failsafe timeout bounds the
-        // hold.
+        /// <summary>
+        /// Resolved by Y4NGZUpgrades (ProgressionXpBarUi) via reflection - static, one
+        /// HUDManager parameter: its XP/token coroutine parks on this before playing any audio
+        /// or meter movement. True exactly from the report opening to the frame the XP hand-off
+        /// replays the queued call. Only that hand-off, a release for a level box that
+        /// cannot show, or a round reset drops it; no timer does.
+        /// </summary>
         internal static bool ShouldHoldXpPresentation(HUDManager hud)
         {
-            return !GetXpPopupGateSnapshot(hud).ReplayAllowed;
+            return XpHandoff.HoldsPresentation;
         }
 
-        internal static XpPopupGateSnapshot GetXpPopupGateSnapshot(HUDManager hud)
+        /// <summary>
+        /// Starts the one hand-off run for the report that just closed, on the plugin's
+        /// own host so a HUD torn down mid-way cannot take it along. A newer close replaces an
+        /// older run; nothing starts while the report is open or once the hold has dropped.
+        /// </summary>
+        private static void StartXpHandoff(HUDManager hud)
         {
-            float now = Time.realtimeSinceStartup;
-            RectTransform row = FindPerformanceReportRow();
-            bool rowPresent = row != null && row.gameObject != null;
-            bool rowActiveSelf = rowPresent && row.gameObject.activeSelf;
-            bool rowActiveInHierarchy = rowPresent && row.gameObject.activeInHierarchy;
+            if (XpHandoff.ReportOpen || !XpHandoff.HoldsPresentation)
+                return;
 
-            Animator animator = hud != null ? hud.endgameStatsAnimator : null;
-            bool animatorPresent = animator != null;
-            bool animatorActive = animatorPresent && animator.isActiveAndEnabled;
-            float animatorNormalizedTime = -1f;
-            bool animatorPastClosed = !animatorActive;
-            if (animatorActive)
+            MonoBehaviour host = Plugin.CoroutineHost;
+            if (host == null)
+                host = hud;
+            if (host == null)
             {
-                AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-                animatorNormalizedTime = state.normalizedTime;
-                animatorPastClosed = state.normalizedTime >= ReportClosedAnimatorNormalizedTime;
+                if (XpHandoff.ReleaseWithoutWindow("no coroutine host for the level box re-show", Time.realtimeSinceStartup))
+                    HandBackXpWindow(hud);
+                return;
             }
 
-            bool rowClosed = !rowPresent || !rowActiveInHierarchy;
-            bool chromeClosed = rowClosed || animatorPastClosed;
-            if (_performanceReportDelayArmed
-                && !_reportSequenceActive
-                && chromeClosed
-                && !_performanceReportCloseObserved)
-            {
-                _performanceReportCloseObserved = true;
-                _performanceReportCloseObservedAtRealtime = now;
-            }
-
-            bool closeBuffered = _performanceReportCloseObserved
-                && now - _performanceReportCloseObservedAtRealtime >= ReportCloseXpBufferSeconds;
-            bool timedOut = IsPerformanceReportDelayTimedOut(now);
-            if (timedOut && !_performanceReportDelayFailsafeLogged)
-            {
-                _performanceReportDelayFailsafeLogged = true;
-                ContractsBootstrap.Log?.LogWarning(
-                    "[MoonContracts.ReportDiag] Performance report XP/token delay failsafe expired; " +
-                    $"releasing gate after {PerformanceReportDelayFailsafeSeconds:0.00}s.");
-            }
-
-            bool reportGateActive = !timedOut
-                && (_reportSequenceActive
-                    || now < _delayXpPopupUntilRealtime
-                    || _performanceReportDelayArmed);
-            bool shouldDelay = _xpPopupSequenceActive || reportGateActive;
-            bool replayAllowed;
-            if (_reportSequenceActive)
-                replayAllowed = false;
-            else if (timedOut)
-                replayAllowed = true;
-            else if (_performanceReportDelayArmed)
-                replayAllowed = now >= _delayXpPopupUntilRealtime;
-            else
-                replayAllowed = now >= _delayXpPopupUntilRealtime;
-
-            return new XpPopupGateSnapshot
-            {
-                ShouldDelay = shouldDelay,
-                ReplayAllowed = replayAllowed,
-                Realtime = now,
-                ReportSequenceActive = _reportSequenceActive,
-                PerformanceReportDelayArmed = _performanceReportDelayArmed,
-                XpPopupSequenceActive = _xpPopupSequenceActive,
-                TimedOut = timedOut,
-                RemainingDelayWindowSeconds = Mathf.Max(0f, _delayXpPopupUntilRealtime - now),
-                RemainingFailsafeSeconds = _performanceReportDelayFailsafeUntilRealtime > 0f
-                    ? Mathf.Max(0f, _performanceReportDelayFailsafeUntilRealtime - now)
-                    : 0f,
-                ReportCloseObserved = _performanceReportCloseObserved,
-                ReportCloseBuffered = closeBuffered,
-                ReportChromeClosed = chromeClosed,
-                ReportRowPresent = rowPresent,
-                ReportRowActiveSelf = rowActiveSelf,
-                ReportRowActiveInHierarchy = rowActiveInHierarchy,
-                AnimatorPresent = animatorPresent,
-                AnimatorActive = animatorActive,
-                AnimatorNormalizedTime = animatorNormalizedTime,
-            };
+            int run = ++_xpHandoffRun;
+            host.StartCoroutine(RunXpHandoff(hud, run));
         }
 
-        internal static IEnumerator WaitForPerformanceReportXpReplayClear(HUDManager hud, string owner)
+        private enum XpHandoffPhase
         {
-            float start = Time.realtimeSinceStartup;
-            XpPopupGateSnapshot gate = GetXpPopupGateSnapshot(hud);
-            while (hud != null)
+            ReShow,
+            Hold,
+            Window,
+        }
+
+        /// <summary>
+        /// Re-show the level box once, hold until it is on screen and hand off in that
+        /// frame, then keep the window until the stats clip has played out. Every exit is a
+        /// fact about the box or the animator; a reset ends it by dropping the hold.
+        /// </summary>
+        private static IEnumerator RunXpHandoff(HUDManager hud, int run)
+        {
+            XpHandoffPhase phase = XpHandoffPhase.ReShow;
+            while (StepXpHandoff(hud, run, ref phase))
+                yield return null;
+        }
+
+        /// <summary>
+        /// One frame of <see cref="RunXpHandoff"/>; false once the run is over. An
+        /// exception from the Unity reads ends the run through the hold's own exits, so the
+        /// hold Y4NGZUpgrades reads never outlives its driver.
+        /// </summary>
+        private static bool StepXpHandoff(HUDManager hud, int run, ref XpHandoffPhase phase)
+        {
+            try
             {
-                gate = GetXpPopupGateSnapshot(hud);
-                if (gate.ReplayAllowed)
-                    break;
+                if (phase == XpHandoffPhase.ReShow)
+                {
+                    if (!ReShowLevelUpBox(hud, out string cannotShowReason))
+                    {
+                        if (XpHandoff.ReleaseWithoutWindow(cannotShowReason, Time.realtimeSinceStartup))
+                            HandBackXpWindow(hud);
+                        return false;
+                    }
+
+                    phase = XpHandoffPhase.Hold;
+                }
+
+                if (phase == XpHandoffPhase.Hold)
+                {
+                    if (run == _xpHandoffRun && XpHandoff.HoldsPresentation && !XpHandoff.ReportOpen)
+                    {
+                        float now = Time.realtimeSinceStartup;
+                        if (hud == null)
+                        {
+                            if (XpHandoff.ReleaseWithoutWindow("hud destroyed", now))
+                                HandBackXpWindow(hud);
+                            return false;
+                        }
+
+                        HoldRoundEndHudChrome(hud, 0.25f);
+                        if (!XpHandoff.Tick(IsXpPopupVisible(hud), now))
+                        {
+                            if (!IsEndgameStatsClipPlaying(hud, out string clipEndedReason))
+                            {
+                                if (XpHandoff.ReleaseWithoutWindow("level box never became visible; " + clipEndedReason, now))
+                                    HandBackXpWindow(hud);
+                                return false;
+                            }
+
+                            return true;
+                        }
+
+                        _delayDaysLeftUntilRealtime = Mathf.Max(
+                            _delayDaysLeftUntilRealtime,
+                            now + PostXpDaysLeftBufferSeconds);
+                    }
+
+                    // The hand-off frame (or a hold that ended some other way) moves on to the
+                    // window in this same frame.
+                    phase = XpHandoffPhase.Window;
+                }
+
+                if (run != _xpHandoffRun || !XpHandoff.OwnsScreen || XpHandoff.HoldsPresentation)
+                    return false;
+
+                string windowEndedReason = null;
+                if (hud == null)
+                    windowEndedReason = "hud destroyed";
+                else if (!IsEndgameStatsClipPlaying(hud, out string windowClipEndedReason))
+                    windowEndedReason = windowClipEndedReason;
+
+                if (windowEndedReason != null)
+                {
+                    if (XpHandoff.FinishWindow(windowEndedReason, Time.realtimeSinceStartup))
+                        HandBackXpWindow(hud);
+                    return false;
+                }
 
                 HoldRoundEndHudChrome(hud, 0.25f);
-                yield return null;
+                return true;
             }
-
-            gate = GetXpPopupGateSnapshot(hud);
-            ContractsBootstrap.Log?.LogDebug(
-                "[MoonContracts.ReportDiag] Delayed XP/token replay gate clear: " +
-                $"owner='{owner ?? "unspecified"}', elapsed={Time.realtimeSinceStartup - start:0.00}s, " +
-                gate.FormatForLog());
+            catch (Exception ex)
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    $"[MoonContracts.ReportDiag] XP handoff driver threw {ex.GetType().Name}: {ex.Message}; releasing the XP window.");
+                float now = Time.realtimeSinceStartup;
+                bool released = false;
+                if (XpHandoff.HoldsPresentation && !XpHandoff.ReportOpen)
+                    released = XpHandoff.ReleaseWithoutWindow("handoff driver threw " + ex.GetType().Name, now);
+                else if (XpHandoff.OwnsScreen && !XpHandoff.HoldsPresentation)
+                    released = XpHandoff.FinishWindow("handoff driver threw " + ex.GetType().Name, now);
+                if (released)
+                    HandBackXpWindow(hud);
+                return false;
+            }
         }
 
-        private static RectTransform FindPerformanceReportRow()
+        /// <summary>
+        /// The one thing Contracted does to the vanilla level box after the report: hand
+        /// back the level HUD the report suppressed, make sure the LevelUp hierarchy is active,
+        /// and let the endgame clip carry the box in. False, naming the fact, when the clip can
+        /// no longer show it - the single place that rule lives. The vanilla fines panel is
+        /// deferred under the report (<see cref="ReportXpHandoff.TryDeferPenalty"/>), so the
+        /// clip is normally still in its stats state here.
+        /// </summary>
+        private static bool ReShowLevelUpBox(HUDManager hud, out string cannotShowReason)
         {
-            // The row this assembly built is the row this assembly is looking for, so the
-            // scene walk is only ever a fallback for a row an earlier report left behind.
-            if (_activeReportRow != null)
+            if (hud == null)
             {
-                _cachedReportRow = _activeReportRow;
-                return _activeReportRow;
+                cannotShowReason = "hud destroyed before the level box re-show";
+                return false;
             }
 
-            if (_cachedReportRow != null)
-                return _cachedReportRow;
+            RestoreXpHudElementsBeforeReplay(hud);
+            SetLevelUpHierarchyActive(hud);
+            return AttachToEndgameStatsClip(hud, out cannotShowReason);
+        }
 
-            float now = Time.realtimeSinceStartup;
-            if (now < _reportRowLookupRetryAtRealtime)
-                return null;
+        /// <summary>
+        /// What the screen gets back once the XP window is over: the days-left buffer
+        /// that covers the frame the fines panel takes to start, a short chrome tail, the
+        /// control tips and the endgame stats animator's speed. Every caller has already fired any
+        /// deferred fines panel, whose trigger the animator takes on its next update, at the
+        /// speed given back here.
+        /// </summary>
+        private static void HandBackXpWindow(HUDManager hud)
+        {
+            _holdChromeForQueuedDaysLeft = ReleaseEndgameStatsSpeed("XP window handed back");
+            _delayDaysLeftUntilRealtime = Mathf.Max(
+                _delayDaysLeftUntilRealtime,
+                Time.realtimeSinceStartup + PostXpDaysLeftBufferSeconds);
+            HoldRoundEndHudChrome(hud, XpWindowCloseChromeHoldSeconds);
+            RestoreControlTipLinesAfterReportClose(hud);
+            // The XP box hands over; a theme drawing it comes to rest.
+            RoundEndTheme.EndXp();
+        }
 
-            _reportRowLookupRetryAtRealtime = now + RoundEndLookupRetrySeconds;
-            RectTransform[] rects = Resources.FindObjectsOfTypeAll<RectTransform>();
-            for (int i = 0; i < rects.Length; i++)
+        /// <summary>
+        /// Gives the endgame stats animator back the speed the report found on it; true when a hold
+        /// was released. A hold whose speed another writer changed since, or whose animator is gone,
+        /// is dropped with nothing written.
+        /// </summary>
+        internal static bool ReleaseEndgameStatsSpeed(string reason)
+        {
+            if (!EndgameStatsSpeed.Release(out bool gaveBack))
+                return false;
+
+            ContractsBootstrap.Log?.LogDebug(
+                $"[MoonContracts] Endgame stats animator released ({reason}): " +
+                (gaveBack ? "speed given back." : "left as found (another writer or animator gone)."));
+            return true;
+        }
+
+        // The level box can still appear, or is still on screen, only while the endgame
+        // animator plays its stats clip. EndgameStats holds its last frame once the clip ends,
+        // with the box faded out by the clip itself.
+        private static bool IsEndgameStatsClipPlaying(HUDManager hud, out string endedReason)
+        {
+            Animator animator = hud != null ? hud.endgameStatsAnimator : null;
+            if (animator == null || !animator.isActiveAndEnabled)
             {
-                RectTransform rect = rects[i];
-                if (rect != null && string.Equals(rect.name, RowName, StringComparison.Ordinal))
-                {
-                    _cachedReportRow = rect;
-                    return rect;
-                }
+                endedReason = "endgame animator missing or inactive";
+                return false;
             }
 
-            return null;
+            AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
+            if (!IsEndgameStatsState(state))
+            {
+                endedReason = $"endgame animator left the stats state: stateHash={state.fullPathHash}, normalized={state.normalizedTime:0.00}";
+                return false;
+            }
+
+            if (state.normalizedTime >= 1f)
+            {
+                endedReason = $"endgame stats clip finished: stateHash={state.fullPathHash}, normalized={state.normalizedTime:0.00}";
+                return false;
+            }
+
+            endedReason = null;
+            return true;
+        }
+
+        // The fines panel is the endgame animator's FinesUI state, which plays once.
+        private static bool IsFinesPanelPlaying(HUDManager hud)
+        {
+            Animator animator = hud != null ? hud.endgameStatsAnimator : null;
+            if (animator == null || !animator.isActiveAndEnabled)
+                return false;
+
+            AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
+            return state.shortNameHash == Animator.StringToHash(VanillaEndgameFinesStateName)
+                && state.normalizedTime < 1f;
         }
 
         /// <summary>
         /// Drops every held reference from the round-end lookups. Called wherever the
-        /// presentation ends, so the next round never reads a row or a level-up box that
-        /// belonged to the last one - a destroyed object would resolve to null on its own,
-        /// but one that merely got re-used would not.
+        /// presentation ends, so the next round never reads a level-up box that belonged to
+        /// the last one - a destroyed object would resolve to null on its own, but one that
+        /// merely got re-used would not.
         /// </summary>
         private static void ResetRoundEndLookupCaches()
         {
-            _cachedReportRow = null;
             _cachedLevelUpBox = null;
             CachedUpgradeTokenStrips.Clear();
-            _reportRowLookupRetryAtRealtime = 0f;
             _levelUpBoxLookupRetryAtRealtime = 0f;
             _upgradeTokenStripLookupRetryAtRealtime = 0f;
         }
 
-        internal static void BeginXpPopupSequence(HUDManager hud, string owner, object xpBreakdownLog)
+        /// <summary>
+        /// The round-end HUD chrome hold around the replayed days-left popup. <paramref name="holdChrome"/>
+        /// comes from <see cref="DaysLeftPopupReplayGate.Step"/>: true only when no takeover or reward screen
+        /// was seen and nothing held the popup after the report cleared (no monitor lease, no wait for
+        /// ship-ready). After such a hold the HUD is normally back on, so hiding it again would blink; a
+        /// battery warning that ends inside the report keeps the hold.
+        /// </summary>
+        internal static void HoldDaysLeftPopupSequence(HUDManager hud, bool holdChrome)
         {
-            BeginXpPopupSequence(hud, CreateXpPopupReplayPlan(hud, owner, xpBreakdownLog));
-        }
+            if (holdChrome)
+                HoldRoundEndHudChrome(hud, DaysLeftPopupHudChromeHoldSeconds);
 
-        internal static void BeginXpPopupSequence(
-            HUDManager hud,
-            string owner,
-            bool isDead,
-            bool mostProfitable,
-            bool allPlayersDead)
-        {
-            BeginXpPopupSequence(hud, CreateVanillaXpPopupReplayPlan(hud, owner, isDead, mostProfitable, allPlayersDead));
-        }
-
-        private static void BeginXpPopupSequence(HUDManager hud, XpPopupReplayPlan plan)
-        {
-            _xpPopupSequenceActive = true;
-            ConsumePerformanceReportXpDelay();
-            _xpPopupReplayPlan = plan ?? CreateFallbackXpPopupReplayPlan("unknown");
-            PrepareXpPopupWindowForContinuation(hud);
-            ContinueEndgameStatsAnimatorIntoXpEntrance(hud, _xpPopupReplayPlan);
-            float chromeHold = _xpPopupReplayPlan.EntranceSeconds
-                + _xpPopupReplayPlan.HoldSeconds
-                + XpPopupExitFailsafeSeconds
-                + 0.5f;
-            HoldRoundEndHudChrome(hud, chromeHold);
-            ContractsBootstrap.Log?.LogDebug(
-                "[MoonContracts.ReportDiag] XP/token presentation attached to the existing endgame pass: " +
-                _xpPopupReplayPlan.FormatForLog());
-        }
-
-        internal static IEnumerator WaitForXpPopupEntrance(HUDManager hud)
-        {
-            XpPopupReplayPlan plan = _xpPopupReplayPlan ?? CreateFallbackXpPopupReplayPlan("unknown");
-            float start = Time.realtimeSinceStartup;
-            float visibleSince = -1f;
-            float timeout = Mathf.Max(
-                XpPopupEntranceVisibilityTimeoutSeconds,
-                plan.EntranceSeconds + 0.75f);
-
-            while (hud != null && Time.realtimeSinceStartup - start < timeout)
-            {
-                if (!plan.AnimatorStarted)
-                    break;
-
-                Animator animator = hud.endgameStatsAnimator;
-                if (animator == null || !animator.isActiveAndEnabled)
-                    break;
-
-                AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-                if (state.fullPathHash != plan.AnimatorStateHash && state.shortNameHash != plan.AnimatorShortStateHash)
-                    break;
-
-                if (IsXpPopupVisible(hud))
-                {
-                    if (visibleSince < 0f)
-                        visibleSince = Time.realtimeSinceStartup;
-                    if (Time.realtimeSinceStartup - visibleSince >= plan.EntranceSeconds)
-                    {
-                        plan.EntranceReady = true;
-                        break;
-                    }
-                }
-                else
-                {
-                    visibleSince = -1f;
-                }
-
-                if (state.normalizedTime >= ReportCloseAnimatorNormalizedTime)
-                    break;
-
-                HoldRoundEndHudChrome(hud, 0.25f);
-                yield return null;
-            }
-
-            PauseXpPopupAnimatorAtValueStart(hud, plan);
-
-            // Freeze first, then run our own entrance so the box actually animates in
-            // rather than popping at whatever frame the held clip was parked on.
-            if (plan.EntranceReady)
-                yield return FadeXpPopup(hud, 0f, 1f);
-            else
-                SetXpPopupFadeAlpha(_xpPopupFadeGroup, 1f);
-        }
-
-        internal static bool IsXpPopupEntranceReady(HUDManager hud)
-        {
-            return _xpPopupReplayPlan != null
-                && _xpPopupReplayPlan.EntranceReady
-                && IsXpPopupVisible(hud);
-        }
-
-        internal static IEnumerator WaitForXpPopupSequence(
-            HUDManager hud,
-            Func<bool> externalPresentationActive = null)
-        {
-            XpPopupReplayPlan plan = _xpPopupReplayPlan ?? CreateFallbackXpPopupReplayPlan("unknown");
-            float start = Time.realtimeSinceStartup;
-            float failsafeSeconds = Mathf.Max(
-                plan.HoldSeconds + XpPopupReplayFailsafeExtraSeconds,
-                XpPopupMinimumHoldSeconds + XpPopupReplayFailsafeExtraSeconds);
-            bool timedOut = false;
-
-            yield return null;
-
-            while (hud != null)
-            {
-                float elapsed = Time.realtimeSinceStartup - start;
-                bool externalActive = false;
-                if (externalPresentationActive != null)
-                {
-                    try
-                    {
-                        externalActive = externalPresentationActive();
-                    }
-                    catch
-                    {
-                        externalActive = false;
-                    }
-                }
-
-                if (elapsed >= plan.HoldSeconds && !externalActive)
-                    break;
-
-                if (elapsed >= failsafeSeconds)
-                {
-                    timedOut = true;
-                    break;
-                }
-
-                HoldRoundEndHudChrome(hud, 0.25f);
-                yield return null;
-            }
-
-            ContractsBootstrap.Log?.LogDebug(
-                "[MoonContracts.ReportDiag] Delayed XP/token UI wait finished: " +
-                $"elapsed={Time.realtimeSinceStartup - start:0.00}s, hold={plan.HoldSeconds:0.00}s, " +
-                $"failsafe={failsafeSeconds:0.00}s, timedOut={timedOut}.");
-        }
-
-        internal static IEnumerator EndXpPopupSequence(HUDManager hud)
-        {
-            XpPopupReplayPlan plan = _xpPopupReplayPlan ?? CreateFallbackXpPopupReplayPlan("unknown");
-            yield return FadeXpPopup(hud, _xpPopupFadeGroup != null ? _xpPopupFadeGroup.alpha : 1f, 0f);
-            yield return PlayXpPopupExitAnimator(hud, plan);
-            ReleaseXpPopupWindowAfterReplay(hud);
-            _xpPopupSequenceActive = false;
-            _xpPopupReplayPlan = null;
-            _delayDaysLeftUntilRealtime = Mathf.Max(
-                _delayDaysLeftUntilRealtime,
-                Time.realtimeSinceStartup + PostXpDaysLeftBufferSeconds);
-            HoldRoundEndHudChrome(hud, 0.75f);
             RestoreControlTipLinesAfterReportClose(hud);
         }
 
-        internal static void HoldDaysLeftPopupSequence(HUDManager hud)
+        /// <summary>
+        /// One frame of a days-left popup queued after a slowed report. While the report's own gates
+        /// still delay it (the XP window, its post-window buffer, or a fines panel the hand-off
+        /// deferred and fired), the HUD chrome stays hidden, so it does not come back between the XP
+        /// window and the popup. Nothing after a report at the stock speed.
+        /// </summary>
+        internal static void HoldChromeWhileDaysLeftQueued(HUDManager hud)
         {
-            HoldRoundEndHudChrome(hud, DaysLeftPopupHudChromeHoldSeconds);
-            RestoreControlTipLinesAfterReportClose(hud);
-        }
-
-        private static XpPopupReplayPlan CreateXpPopupReplayPlan(HUDManager hud, string owner, object xpBreakdownLog)
-        {
-            int awardedTotal = ReadIntMember(xpBreakdownLog, "AwardedTotal", 0);
-            int oldXp = ReadIntMember(xpBreakdownLog, "OldXp", 0);
-            int newXp = ReadIntMember(xpBreakdownLog, "NewXp", oldXp);
-            int ranksGained = Mathf.Max(0, ReadIntMember(xpBreakdownLog, "RanksGained", 0));
-            int currencyGranted = Mathf.Max(0, ReadIntMember(xpBreakdownLog, "CurrencyGranted", 0));
-            int gain = Mathf.Max(0, awardedTotal);
-            if (gain == 0 && newXp > oldXp)
-                gain = newXp - oldXp;
-
-            float valueSeconds = Mathf.Clamp(gain / 120f, XpPopupMinimumHoldSeconds, XpPopupValueDurationMaximumSeconds);
-            int beatCount = Mathf.Max(ranksGained, currencyGranted > 0 ? 1 : 0);
-            float beatSeconds = beatCount * XpPopupRankOrMarksBeatSeconds;
-            float holdSeconds = valueSeconds + beatSeconds + XpPopupAudioTailSeconds;
-            string timingSource = xpBreakdownLog != null
-                ? $"y4ngz awarded={awardedTotal}, oldXp={oldXp}, newXp={newXp}, gain={gain}, ranks={ranksGained}, currency={currencyGranted}, value={valueSeconds:0.00}s, beats={beatSeconds:0.00}s, tail={XpPopupAudioTailSeconds:0.00}s"
-                : $"fallback-y4ngz noLog value={valueSeconds:0.00}s, tail={XpPopupAudioTailSeconds:0.00}s";
-
-            return CreateBaseXpPopupReplayPlan(owner, holdSeconds, timingSource);
-        }
-
-        private static XpPopupReplayPlan CreateVanillaXpPopupReplayPlan(
-            HUDManager hud,
-            string owner,
-            bool isDead,
-            bool mostProfitable,
-            bool allPlayersDead)
-        {
-            int gain = isDead ? -3 : 10;
-            if (mostProfitable)
-                gain += 15;
-            if (allPlayersDead)
-                gain -= 5;
-
-            float scrapRatio = 1f;
-            if (gain > 0 && RoundManager.Instance != null)
+            if (_holdChromeForQueuedDaysLeft
+                && (ShouldDelayDaysLeftPopup() || (XpHandoff.FiredDeferredPenalty && IsFinesPanelPlaying(hud))))
             {
-                float totalScrap = Mathf.Max(1f, RoundManager.Instance.totalScrapValueInLevel);
-                scrapRatio = Mathf.Clamp01(RoundManager.Instance.scrapCollectedInLevel / totalScrap);
-                gain = (int)(gain * scrapRatio);
+                HoldRoundEndHudChrome(hud, 0.25f);
             }
-
-            int oldXp = hud != null ? Mathf.Max(0, hud.localPlayerXP) : 0;
-            int targetXp = Mathf.Max(oldXp + gain, 0);
-            int levelTransitions = CountVanillaLevelTransitions(hud, oldXp, targetXp, gain);
-            float valueSeconds = gain == 0
-                ? XpPopupMinimumHoldSeconds
-                : Mathf.Min(5f, Mathf.Abs(gain) / 15f + levelTransitions * XpPopupRankOrMarksBeatSeconds);
-            valueSeconds = Mathf.Max(XpPopupMinimumHoldSeconds, valueSeconds);
-            float holdSeconds = Mathf.Max(
-                valueSeconds + XpPopupAudioTailSeconds,
-                XpPopupVanillaPostPlayerLevelHoldSeconds);
-            string timingSource =
-                $"vanilla gain={gain}, oldXp={oldXp}, targetXp={targetXp}, scrapRatio={scrapRatio:0.00}, " +
-                $"levelTransitions={levelTransitions}, value={valueSeconds:0.00}s, tail={XpPopupAudioTailSeconds:0.00}s, vanillaPostHold={XpPopupVanillaPostPlayerLevelHoldSeconds:0.00}s, " +
-                $"isDead={isDead}, mostProfitable={mostProfitable}, allPlayersDead={allPlayersDead}";
-
-            return CreateBaseXpPopupReplayPlan(owner, holdSeconds, timingSource);
         }
 
-        private static XpPopupReplayPlan CreateFallbackXpPopupReplayPlan(string owner)
+        /// <summary>The queued days-left popup replayed or was dropped; its chrome hold ends.</summary>
+        internal static void EndChromeHoldForQueuedDaysLeft() => _holdChromeForQueuedDaysLeft = false;
+
+        /// <summary>
+        /// Attaches the level box to the endgame clip already playing; the report never pauses or seeks the clip, so
+        /// the clip carries the box in at its own entrance. False, naming the animator fact, when the clip is not in
+        /// its stats state or has already played out.
+        /// </summary>
+        private static bool AttachToEndgameStatsClip(HUDManager hud, out string cannotAttachReason)
         {
-            return CreateBaseXpPopupReplayPlan(
-                owner,
-                XpPopupMinimumHoldSeconds + XpPopupAudioTailSeconds,
-                $"fallback value={XpPopupMinimumHoldSeconds:0.00}s, tail={XpPopupAudioTailSeconds:0.00}s");
-        }
-
-        private static XpPopupReplayPlan CreateBaseXpPopupReplayPlan(string owner, float holdSeconds, string timingSource)
-        {
-            return new XpPopupReplayPlan
-            {
-                Owner = string.IsNullOrWhiteSpace(owner) ? "unspecified" : owner,
-                HoldSeconds = Mathf.Max(XpPopupMinimumHoldSeconds, holdSeconds),
-                TimingSource = timingSource ?? string.Empty,
-                EntranceSeconds = XpPopupVanillaEntranceLeadSeconds,
-                AnimatorStateName = StartOfRound.Instance != null && StartOfRound.Instance.isChallengeFile
-                    ? VanillaEndgameStatsChallengeStateName
-                    : VanillaEndgameStatsStateName,
-                AnimatorTriggerName = StartOfRound.Instance != null && StartOfRound.Instance.isChallengeFile
-                    ? VanillaEndgameStatsDisplayChallengeTriggerName
-                    : VanillaEndgameStatsDisplayTriggerName,
-                LevelAnimatorStateDescription = $"LevelUp/New State + {VanillaLevelUpShakeTriggerName} trigger",
-            };
-        }
-
-        private static int ReadIntMember(object instance, string name, int fallback)
-        {
-            if (instance == null || string.IsNullOrWhiteSpace(name))
-                return fallback;
-
-            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            Type type = instance.GetType();
-            try
-            {
-                FieldInfo field = type.GetField(name, Flags);
-                if (field != null)
-                {
-                    object value = field.GetValue(instance);
-                    if (value is int intValue)
-                        return intValue;
-                }
-
-                PropertyInfo property = type.GetProperty(name, Flags);
-                if (property != null && property.GetIndexParameters().Length == 0)
-                {
-                    object value = property.GetValue(instance, null);
-                    if (value is int intValue)
-                        return intValue;
-                }
-            }
-            catch
-            {
-            }
-
-            return fallback;
-        }
-
-        private static int CountVanillaLevelTransitions(HUDManager hud, int oldXp, int targetXp, int gain)
-        {
-            if (hud == null || hud.playerLevels == null || hud.playerLevels.Length == 0 || gain == 0)
-                return 0;
-
-            int level = Mathf.Clamp(hud.localPlayerLevel, 0, hud.playerLevels.Length - 1);
-            int transitions = 0;
-            if (gain > 0)
-            {
-                while (level + 1 < hud.playerLevels.Length && targetXp >= hud.playerLevels[level].XPMax)
-                {
-                    transitions++;
-                    level++;
-                }
-            }
-            else
-            {
-                while (level - 1 >= 0 && targetXp < hud.playerLevels[level].XPMin)
-                {
-                    transitions++;
-                    level--;
-                }
-            }
-
-            return transitions;
-        }
-
-        private static void ContinueEndgameStatsAnimatorIntoXpEntrance(HUDManager hud, XpPopupReplayPlan plan)
-        {
-            if (hud == null || plan == null)
-                return;
-
             Animator animator = hud.endgameStatsAnimator;
             if (animator == null || !animator.isActiveAndEnabled)
             {
-                plan.AnimatorDescription = "endgameStatsAnimator=<missing/inactive>";
-                return;
+                cannotAttachReason = "endgame animator missing or inactive at report close";
+                return false;
             }
 
-            int expectedStateHash = ResolveAnimatorStateHash(animator, plan.AnimatorStateName);
             AnimatorStateInfo currentState = animator.GetCurrentAnimatorStateInfo(0);
-            int expectedShortStateHash = Animator.StringToHash(plan.AnimatorStateName);
-            bool isExpectedState = expectedStateHash != 0
-                && (currentState.fullPathHash == expectedStateHash
-                    || currentState.shortNameHash == expectedShortStateHash);
-            if (!isExpectedState || currentState.normalizedTime >= ReportCloseAnimatorNormalizedTime)
+            if (!IsEndgameStatsState(currentState) || currentState.normalizedTime >= 1f)
             {
-                plan.AnimatorDescription =
-                    $"endgameStatsAnimator could not attach to active state='{plan.AnimatorStateName}', " +
-                    $"currentHash={currentState.fullPathHash}, currentNormalized={currentState.normalizedTime:0.00}";
-                return;
+                cannotAttachReason =
+                    "endgame animator not playing the stats clip at report close: " +
+                    $"stateHash={currentState.fullPathHash}, normalized={currentState.normalizedTime:0.00}";
+                return false;
             }
 
-            plan.AnimatorStateHash = currentState.fullPathHash;
-            plan.AnimatorShortStateHash = currentState.shortNameHash;
-            plan.AnimatorOriginalSpeed = animator.speed;
-            if (plan.AnimatorOriginalSpeed <= 0f)
-                plan.AnimatorOriginalSpeed = 1f;
-
-            SetLevelUpHierarchyActive(hud);
-            animator.speed = plan.AnimatorOriginalSpeed;
-            plan.AnimatorStateLength = Mathf.Max(0.01f, currentState.length);
-            float entranceStartSeconds = Mathf.Max(0f, XpPopupVanillaSetPlayerLevelSeconds - XpPopupVanillaEntranceLeadSeconds);
-            plan.EntranceStartNormalized = Mathf.Clamp01(entranceStartSeconds / plan.AnimatorStateLength);
-            plan.ValueStartNormalized = Mathf.Clamp01(XpPopupVanillaSetPlayerLevelSeconds / plan.AnimatorStateLength);
-            if (plan.ValueStartNormalized >= ReportCloseAnimatorNormalizedTime)
-                plan.ValueStartNormalized = Mathf.Max(plan.EntranceStartNormalized, ReportCloseAnimatorNormalizedTime - 0.05f);
-
-            float currentNormalizedTime = Mathf.Clamp01(currentState.normalizedTime);
-            bool advancedToEntrance = currentNormalizedTime < plan.EntranceStartNormalized;
-            if (advancedToEntrance)
-            {
-                animator.Play(plan.AnimatorStateHash, 0, plan.EntranceStartNormalized);
-                animator.Update(0f);
-            }
-
-            plan.AnimatorStarted = true;
-            plan.AnimatorDescription =
-                $"endgameStatsAnimator single-pass continuation state='{plan.AnimatorStateName}', " +
-                $"stateLength={plan.AnimatorStateLength:0.00}s, entranceStart={plan.EntranceStartNormalized:0.00}, " +
-                $"valueStart={plan.ValueStartNormalized:0.00}, attachedAt={currentNormalizedTime:0.00}, " +
-                $"advancedToEntrance={advancedToEntrance}, exitTarget={ReportClosedAnimatorNormalizedTime:0.00}; " +
-                $"playerLevelBoxAnimator='{plan.LevelAnimatorStateDescription}'";
-        }
-
-        private static int ResolveAnimatorStateHash(Animator animator, string stateName)
-        {
-            if (animator == null || string.IsNullOrWhiteSpace(stateName))
-                return 0;
-
-            int fullPathHash = Animator.StringToHash("Base Layer." + stateName);
-            if (animator.HasState(0, fullPathHash))
-                return fullPathHash;
-
-            int shortHash = Animator.StringToHash(stateName);
-            return animator.HasState(0, shortHash) ? shortHash : 0;
-        }
-
-        private static void PauseXpPopupAnimatorAtValueStart(HUDManager hud, XpPopupReplayPlan plan)
-        {
-            if (hud == null || plan == null || !plan.AnimatorStarted || !plan.EntranceReady)
-                return;
-
-            Animator animator = hud.endgameStatsAnimator;
-            if (animator == null)
-                return;
-
-            AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-            if (state.fullPathHash == plan.AnimatorStateHash || state.shortNameHash == plan.AnimatorShortStateHash)
-                plan.ValueStartNormalized = Mathf.Clamp01(state.normalizedTime);
-
-            _xpEndgameStatsAnimatorOriginalSpeed = plan.AnimatorOriginalSpeed;
-            if (!_xpEndgameStatsAnimatorPaused)
-                _xpEndgameStatsAnimatorPaused = SetEndgameStatsAnimatorPaused(hud, true, ref _xpEndgameStatsAnimatorOriginalSpeed);
-            plan.AnimatorPausedForHold = _xpEndgameStatsAnimatorPaused;
-        }
-
-        private static IEnumerator PlayXpPopupExitAnimator(HUDManager hud, XpPopupReplayPlan plan)
-        {
-            if (hud == null || plan == null || !plan.AnimatorStarted)
-                yield break;
-
-            Animator animator = hud.endgameStatsAnimator;
-            if (animator == null || !animator.isActiveAndEnabled)
-                yield break;
-
-            SetEndgameStatsAnimatorPaused(hud, false, ref _xpEndgameStatsAnimatorOriginalSpeed, _xpEndgameStatsAnimatorPaused);
-            _xpEndgameStatsAnimatorPaused = false;
-            animator.speed = plan.AnimatorOriginalSpeed <= 0f ? 1f : plan.AnimatorOriginalSpeed;
-
-            float start = Time.realtimeSinceStartup;
-            bool reachedNaturalClose = false;
-            while (hud != null && Time.realtimeSinceStartup - start < XpPopupExitFailsafeSeconds)
-            {
-                AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-                if ((state.fullPathHash == plan.AnimatorStateHash || state.shortNameHash == plan.AnimatorShortStateHash)
-                    && state.normalizedTime >= ReportClosedAnimatorNormalizedTime)
-                {
-                    reachedNaturalClose = true;
-                    break;
-                }
-
-                HoldRoundEndHudChrome(hud, 0.25f);
-                yield return null;
-            }
-
-            if (!reachedNaturalClose)
-            {
-                ContractsBootstrap.Log?.LogWarning(
-                    "[MoonContracts.ReportDiag] Endgame XP window did not reach its natural close before the exit wait elapsed; " +
-                    "leaving the animator running without seeking or replaying it.");
-            }
+            ContractsBootstrap.Log?.LogDebug(
+                "[MoonContracts.ReportDiag] XP handoff re-showed the level box on the running endgame clip: " +
+                $"stateHash={currentState.fullPathHash}, stateLength={currentState.length:0.00}s, " +
+                $"attachedAt={Mathf.Clamp01(currentState.normalizedTime):0.00}.");
+            cannotAttachReason = null;
+            return true;
         }
 
         private static bool IsXpMeterAnimating(HUDManager hud)
         {
             return (hud?.LevellingAudio != null && hud.LevellingAudio.isPlaying)
                 || IsUpgradeTokenStripVisible();
-        }
-
-        private static bool IsXpPopupReplayActive(HUDManager hud)
-        {
-            return IsXpMeterAnimating(hud)
-                || IsXpPopupVisible(hud);
         }
 
         private static bool IsXpPopupVisible(HUDManager hud)
@@ -3818,10 +3826,6 @@ namespace Y4NGZCompany.Contracts._Shared
                 {
                     CanvasGroup group = groups[i];
                     if (group == null || !group.isActiveAndEnabled)
-                        continue;
-
-                    // Our own entrance/exit fade must not read as "the window closed".
-                    if (group == _xpPopupFadeGroup)
                         continue;
 
                     effectiveAlpha *= group.alpha;
@@ -3869,8 +3873,8 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static RectTransform FindVisibleVanillaLevelUpBox(HUDManager hud)
         {
-            // #716 (audit B12): IsXpPopupVisible calls this every frame of the XP window, and
-            // this used to be a GameObject.Find backed by a walk of every loaded GameObject.
+            // IsXpPopupVisible calls this every frame of the XP window, and a GameObject.Find
+            // backed by a walk of every loaded GameObject would be too costly per frame.
             // The box is a fixed part of the endgame canvas, so one resolve holds for the
             // life of the scene.
             if (_cachedLevelUpBox != null)
@@ -3952,11 +3956,12 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static bool IsUpgradeTokenStripVisible()
         {
-            // #716 (audit B12): reached every frame from IsXpMeterAnimating, which the XP gate
-            // polls. The three strips are Y4NGZUpgrades objects with fixed names, so the
-            // answer is an activeInHierarchy read on cached references. Only a negative
-            // re-scans - a strip created after the last scan is picked up within the retry
-            // interval - so the walk runs at most twice a second instead of once a frame.
+            // A15-F4: skip scanning entirely when Y4NGZUpgrades is absent, trust already-cached
+            // live strip references (inactive != missing), and scan only the HUD hierarchy instead
+            // of global Resources.FindObjectsOfTypeAll<RectTransform>().
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("com.y4ngz.upgrades"))
+                return false;
+
             for (int i = CachedUpgradeTokenStrips.Count - 1; i >= 0; i--)
             {
                 RectTransform cached = CachedUpgradeTokenStrips[i];
@@ -3970,15 +3975,21 @@ namespace Y4NGZCompany.Contracts._Shared
                     return true;
             }
 
+            if (CachedUpgradeTokenStrips.Count > 0)
+                return false;
+
             float now = Time.realtimeSinceStartup;
             if (now < _upgradeTokenStripLookupRetryAtRealtime)
                 return false;
 
             _upgradeTokenStripLookupRetryAtRealtime = now + RoundEndLookupRetrySeconds;
-            CachedUpgradeTokenStrips.Clear();
+            Transform hudRoot = HUDManager.Instance?.HUDContainer?.transform
+                ?? HUDManager.Instance?.endgameStatsAnimator?.transform;
+            if (hudRoot == null)
+                return false;
 
             bool visible = false;
-            RectTransform[] rects = Resources.FindObjectsOfTypeAll<RectTransform>();
+            RectTransform[] rects = hudRoot.GetComponentsInChildren<RectTransform>(includeInactive: true);
             for (int i = 0; i < rects.Length; i++)
             {
                 RectTransform rect = rects[i];
@@ -4020,8 +4031,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static bool ShouldSuppressRoundEndHudChrome()
         {
-            return _reportSequenceActive
-                || _xpPopupSequenceActive
+            return XpHandoff.OwnsScreen
                 || Time.realtimeSinceStartup < _suppressRoundEndHudChromeUntilRealtime;
         }
 
@@ -4029,10 +4039,9 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             SuppressRoundEndHudChromeObjects(hud);
 
-            // #451: the handle alone is not proof of life. The keep-alive used to
-            // run on HUDManager, so a scene transition destroyed it mid-flight
-            // while _tooltipRestoreCoroutine stayed non-null — after which this
-            // early-returned forever and the chrome never came back. The running
+            // The handle alone is not proof of life. A keep-alive destroyed mid-flight (a scene
+            // transition on the HUDManager fallback host) leaves _tooltipRestoreCoroutine non-null,
+            // and this would early-return forever with the chrome never coming back. The running
             // flag is cleared by the coroutine's own finally, including when it is
             // disposed by a StopCoroutine or a destroyed host.
             if (_tooltipRestoreRunning)
@@ -4097,12 +4106,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
                 yield return new WaitForSecondsRealtime(0.15f);
                 if (!ShouldSuppressRoundEndHudChrome())
-                {
                     RestoreSuppressedControlTipLines();
-                    // Failsafe: if the XP sequence died mid-fade the level box would stay
-                    // invisible for the rest of the session. Nothing holds it now, so undo.
-                    RestoreXpPopupFadeGroup();
-                }
             }
             finally
             {
@@ -4114,34 +4118,33 @@ namespace Y4NGZCompany.Contracts._Shared
         /// <summary>
         /// Unwind everything the round-end presentation holds, whatever state it
         /// believes it is in. Reached when an outcome is discarded unrendered or a
-        /// new round starts (#451): those are exactly the paths where no sequence
+        /// new round starts: those are exactly the paths where no sequence
         /// is left alive to release its own claims, and a pinned
         /// <see cref="IsRoundEndPresentationActive"/> would hide the gameplay HUD
         /// for the rest of the session.
         /// </summary>
         internal static void ForceRestoreRoundEndHudSuppression(string reason)
         {
-            int canvasGroups = SuppressedReportHudCanvasGroups.Count;
-            int tooltips = SuppressedReportTooltips.Count;
-            bool hadFlags = _reportSequenceActive
-                || _performanceReportDelayArmed
-                || _xpPopupSequenceActive
-                || Time.realtimeSinceStartup < _suppressRoundEndHudChromeUntilRealtime
-                || _xpPopupFadeGroup != null;
+            // The report's speed and the days-left chrome hold go back even when nothing else is held.
+            ReleaseEndgameStatsSpeed(reason);
+            _holdChromeForQueuedDaysLeft = false;
+            int canvasGroups = ReportHudHold.GroupCount;
+            int tooltips = ReportHudHold.ObjectCount;
+            bool hadFlags = XpHandoff.OwnsScreen
+                || Time.realtimeSinceStartup < _suppressRoundEndHudChromeUntilRealtime;
 
-            if (canvasGroups == 0 && tooltips == 0 && !hadFlags
+            // A fade-in the report started outlives its claims, so it alone is reason enough.
+            if (canvasGroups == 0 && tooltips == 0 && !hadFlags && !ReportHudHold.HasFadesIn
                 && _tooltipRestoreCoroutine == null && !_tooltipRestoreRunning)
                 return;
 
-            bool reportSequenceActive = _reportSequenceActive;
-            bool delayArmed = _performanceReportDelayArmed;
-            bool xpPopupActive = _xpPopupSequenceActive;
+            bool reportOpen = XpHandoff.ReportOpen;
+            bool xpHold = XpHandoff.HoldsPresentation;
+            bool xpWindow = XpHandoff.OwnsScreen;
 
             // Clear the gates first: the keep-alive loops on them, so it must be
             // able to see the release before it is asked to stop.
-            _reportSequenceActive = false;
-            _performanceReportDelayArmed = false;
-            _xpPopupSequenceActive = false;
+            XpHandoff.Reset(reason);
             _suppressRoundEndHudChromeUntilRealtime = 0f;
 
             if (_tooltipRestoreCoroutine != null)
@@ -4153,7 +4156,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 }
                 catch (Exception ex)
                 {
-                    // #716 (audit G5): swallowed on purpose - this is the failsafe, and a host
+                    // Swallowed on purpose - this is the failsafe, and a host
                     // that cannot stop its own coroutine must not stop the HUD being handed
                     // back. Named once at Debug so it is at least provable from a log.
                     if (!_keepAliveStopFailureLogged)
@@ -4170,21 +4173,50 @@ namespace Y4NGZCompany.Contracts._Shared
 
             _tooltipRestoreRunning = false;
 
-            RestoreSuppressedControlTipLines();
-            RestoreXpPopupFadeGroup();
+            // Instant on purpose. A round reset must leave no report holder and no fade of
+            // the report's running, out or in, so the HUD is back this frame.
+            int fadesLanded = ReportHudHold.ForceRestore();
             ResetRoundEndLookupCaches();
 
             ContractsBootstrap.Log?.LogWarning(
                 $"[MoonContracts.ReportDiag] Force-restored round-end HUD suppression ({reason}): " +
-                $"canvasGroups={canvasGroups}, tooltipObjects={tooltips}, " +
-                $"reportSequenceActive={reportSequenceActive}, performanceReportDelayArmed={delayArmed}, " +
-                $"xpPopupSequenceActive={xpPopupActive}, " +
+                $"canvasGroups={canvasGroups}, tooltipObjects={tooltips}, fadesLanded={fadesLanded}, " +
+                $"reportOpen={reportOpen}, xpHold={xpHold}, xpWindow={xpWindow}, " +
                 $"registryRemaining: groups={HudSuppressionRegistry.SuppressedGroupCount}, " +
                 $"objects={HudSuppressionRegistry.SuppressedObjectCount}.");
         }
 
+        internal static void ResetSessionState(string reason)
+        {
+            ForceRestoreRoundEndHudSuppression(reason);
+            _delayDaysLeftUntilRealtime = 0f;
+            _suppressRoundEndHudChromeUntilRealtime = 0f;
+            _holdChromeForQueuedDaysLeft = false;
+            _foreignPlayerNotes = null;
+            _foreignPlayerNotesHud = null;
+            _companyNoteBlocks = null;
+            ClearRoundEndNotes();
+            HiddenVanillaBottomRowObjects.Clear();
+            HiddenStockRowObjects.Clear();
+            ReassertedVanillaBottomRowObjects.Clear();
+            _activeReportRow = null;
+            _activeReportTitle = null;
+            _vanillaPanelGraphic = null;
+            _trimmedOutlineSheet = null;
+            _trimmedOutlineSheetOriginalSprite = null;
+            _trimmedOutlineSheetSprite = null;
+            ResetRoundEndLookupCaches();
+        }
+
         private static void SuppressRoundEndHudChromeObjects(HUDManager hud)
         {
+            // The player may keep the HUD on screen for the report. Off, nothing is
+            // claimed, and a key turned off mid-report hands back what the report already holds.
+            if (!ReportHudHold.SetEnabled(
+                    ContractReportHudSetting.HidesHud,
+                    HudTransitionFade.Seconds))
+                return;
+
             TextMeshProUGUI[] lines = hud != null ? hud.controlTipLines : null;
             if (lines != null)
             {
@@ -4244,10 +4276,12 @@ namespace Y4NGZCompany.Contracts._Shared
             SuppressCanvasGroup(element.canvasGroup, element);
         }
 
+        // Hidden while the report is open and outside the XP window; never inside it,
+        // where the re-shown level box needs the level HUD the report had suppressed.
         private static bool ShouldSuppressPlayerInfoDuringRoundEndHudChrome()
         {
-            return _reportSequenceActive
-                || (!_xpPopupSequenceActive && Time.realtimeSinceStartup < _suppressRoundEndHudChromeUntilRealtime);
+            return XpHandoff.ReportOpen
+                || (!XpHandoff.OwnsScreen && Time.realtimeSinceStartup < _suppressRoundEndHudChromeUntilRealtime);
         }
 
         private static void RestoreXpHudElementsBeforeReplay(HUDManager hud)
@@ -4263,105 +4297,6 @@ namespace Y4NGZCompany.Contracts._Shared
             RectTransform levelUpBox = FindVanillaLevelUpBox(hud);
             if (levelUpBox != null && levelUpBox.gameObject != null)
                 levelUpBox.gameObject.SetActive(true);
-        }
-
-        private static void PrepareXpPopupWindowForContinuation(HUDManager hud)
-        {
-            if (hud == null)
-                return;
-
-            RestoreXpHudElementsBeforeReplay(hud);
-            SetLevelUpHierarchyActive(hud);
-            CanvasGroup fadeGroup = EnsureXpPopupFadeGroup(hud);
-            SetXpPopupFadeAlpha(fadeGroup, 0f);
-        }
-
-        private static void ReleaseXpPopupWindowAfterReplay(HUDManager hud)
-        {
-            SetEndgameStatsAnimatorPaused(hud, false, ref _xpEndgameStatsAnimatorOriginalSpeed, _xpEndgameStatsAnimatorPaused);
-            _xpEndgameStatsAnimatorPaused = false;
-            RestoreXpPopupFadeGroup();
-            if (hud != null && hud.LevellingAudio != null && hud.LevellingAudio.isPlaying)
-                hud.LevellingAudio.Stop();
-        }
-
-        private static CanvasGroup EnsureXpPopupFadeGroup(HUDManager hud)
-        {
-            RectTransform levelUpBox = FindVanillaLevelUpBox(hud);
-            if (levelUpBox == null || levelUpBox.gameObject == null)
-                return null;
-
-            if (_xpPopupFadeGroup != null && _xpPopupFadeGroup.gameObject == levelUpBox.gameObject)
-                return _xpPopupFadeGroup;
-
-            // A different box than last time - never leave the old one faded out.
-            RestoreXpPopupFadeGroup();
-
-            CanvasGroup group = levelUpBox.GetComponent<CanvasGroup>();
-            if (group == null)
-            {
-                group = levelUpBox.gameObject.AddComponent<CanvasGroup>();
-                _xpPopupFadeGroupRestoreAlpha = 1f;
-            }
-            else if (HudSuppressionRegistry.TryGetSnapshotAlpha(group, out float suppressedAlpha))
-            {
-                // The monitor takeover is hiding this very group, so the live
-                // alpha is its zero, not the scene's. Borrow the registry's
-                // first-observer snapshot instead (#451).
-                _xpPopupFadeGroupRestoreAlpha = suppressedAlpha;
-            }
-            else
-            {
-                // Borrowed, not ours: hand back exactly what the scene had.
-                _xpPopupFadeGroupRestoreAlpha = group.alpha;
-            }
-
-            _xpPopupFadeGroup = group;
-            return group;
-        }
-
-        private static void RestoreXpPopupFadeGroup()
-        {
-            if (_xpPopupFadeGroup == null)
-                return;
-
-            SetXpPopupFadeAlpha(_xpPopupFadeGroup, _xpPopupFadeGroupRestoreAlpha);
-            _xpPopupFadeGroup = null;
-            _xpPopupFadeGroupRestoreAlpha = 1f;
-        }
-
-        /// <summary>
-        /// The XP box fade is an animation this file owns outright, but the same
-        /// CanvasGroup can also be under monitor-takeover suppression. Writing
-        /// through that would un-hide the box mid-takeover and desynchronise the
-        /// registry's snapshot, so the registry wins while it holds the group and
-        /// hands back the right value itself on release (#451).
-        /// </summary>
-        private static void SetXpPopupFadeAlpha(CanvasGroup group, float alpha)
-        {
-            if (group == null || HudSuppressionRegistry.IsSuppressed(group))
-                return;
-
-            group.alpha = alpha;
-        }
-
-        private static IEnumerator FadeXpPopup(HUDManager hud, float from, float to)
-        {
-            CanvasGroup group = _xpPopupFadeGroup;
-            if (group == null)
-                yield break;
-
-            SetXpPopupFadeAlpha(group, from);
-            float start = Time.realtimeSinceStartup;
-            while (group != null && Time.realtimeSinceStartup - start < XpPopupOwnedFadeSeconds)
-            {
-                float t = Mathf.Clamp01((Time.realtimeSinceStartup - start) / XpPopupOwnedFadeSeconds);
-                SetXpPopupFadeAlpha(group, Mathf.Lerp(from, to, t * t * (3f - 2f * t)));
-                HoldRoundEndHudChrome(hud, 0.25f);
-                yield return null;
-            }
-
-            SetXpPopupFadeAlpha(group, to);
         }
 
         private static void SetLevelUpHierarchyActive(HUDManager hud)
@@ -4391,53 +4326,22 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static void SuppressCanvasGroup(CanvasGroup canvasGroup, HUDElement element = null)
         {
-            if (canvasGroup == null)
-                return;
-
-            // #716 (audit B12): SuppressRoundEndHudChromeObjects re-asserts about twenty of
-            // these every frame for the length of the report, and each assert was a registry
-            // lookup plus four component writes. The re-assert exists for the frames where
-            // vanilla writes an element's target alpha back, so it is kept - but only as a
-            // write when something actually moved. The first claim always goes through,
-            // because that is the call the registry captures the pre-suppression snapshot and
-            // the HUDElement half from.
-            if (!SuppressedReportHudCanvasGroups.Contains(canvasGroup))
-            {
-                SuppressedReportHudCanvasGroups.Add(canvasGroup);
-            }
-            else if (canvasGroup.alpha <= 0f
-                && !canvasGroup.interactable
-                && !canvasGroup.blocksRaycasts
-                && (element == null || element.targetAlpha <= 0f))
-            {
-                return;
-            }
-
-            HudSuppressionRegistry.Suppress(canvasGroup, HudSuppressionHolders.RoundEndReport, element);
+            // Fades out with the shared HUD transition; the hold keeps its write-on-change.
+            ReportHudHold.ClaimGroup(canvasGroup, element, HudTransitionFade.Seconds);
         }
 
+        // The XP replay's release fades in too. The only report claim it hands back is the
+        // PlayerInfo element's group (the level box's parent groups are not among the report's claims,
+        // so releasing them does nothing), and the XP entrance writes the endgame clip, the meter fill
+        // and the level texts, never that group's alpha; HUDManager's lerp follows the fade's target.
         private static void RestoreSuppressedCanvasGroup(CanvasGroup canvasGroup)
         {
-            if (canvasGroup == null)
-                return;
-
-            SuppressedReportHudCanvasGroups.Remove(canvasGroup);
-            HudSuppressionRegistry.Release(canvasGroup, HudSuppressionHolders.RoundEndReport);
+            ReportHudHold.ReleaseGroup(canvasGroup, HudTransitionFade.Seconds);
         }
 
         private static void TrySuppressControlTipObject(GameObject obj)
         {
-            if (obj == null)
-                return;
-
-            // Same write-on-change rule as SuppressCanvasGroup above: an object we already
-            // claimed and that is still inactive needs no SetActive(false) this frame.
-            if (!SuppressedReportTooltips.Contains(obj))
-                SuppressedReportTooltips.Add(obj);
-            else if (!obj.activeSelf)
-                return;
-
-            HudSuppressionRegistry.SuppressObject(obj, HudSuppressionHolders.RoundEndReport);
+            ReportHudHold.ClaimObject(obj);
         }
 
         private static void RestoreControlTipLinesAfterReportClose(HUDManager hud)
@@ -4457,296 +4361,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static void RestoreSuppressedControlTipLines()
         {
-            // Release by holder, not by list: anything the takeover still holds
-            // stays hidden until it releases too, and the original state is
-            // written back exactly once, by whoever releases last (#451).
-            HudSuppressionRegistry.ReleaseAll(HudSuppressionHolders.RoundEndReport);
-            HudSuppressionRegistry.ReleaseAllObjects(HudSuppressionHolders.RoundEndReport);
-            SuppressedReportHudCanvasGroups.Clear();
-            SuppressedReportTooltips.Clear();
-        }
-
-        private static int GetSettlingAmount(int target, float progress)
-        {
-            return GetSettlingAmount(0, Mathf.Abs(target), progress);
-        }
-
-        private static int GetSettlingAmount(int start, int target, float progress)
-        {
-            if (start == target)
-                return target;
-
-            float eased = 1f - Mathf.Pow(1f - Mathf.Clamp01(progress), 3f);
-            return Mathf.RoundToInt(Mathf.Lerp(start, target, eased));
-        }
-
-        private static string FormatInitialAmount(ContractPerformanceReportBox box)
-        {
-            if (box == null)
-                return string.Empty;
-
-            if (box.Kind == ReportPerformanceBoxKind.Grade)
-                return string.Empty;
-
-            if (box.Kind == ReportPerformanceBoxKind.Impact)
-                return string.IsNullOrWhiteSpace(box.ValueOverride) ? FormatImpactPercent(box, 0f) : box.ValueOverride;
-
-            if (!string.IsNullOrWhiteSpace(box.ValueOverride))
-                return box.ValueOverride;
-
-            if (box.HasStartAmount)
-                return FormatAmount(box, box.StartAmount);
-
-            if (box.Animate)
-                return FormatAmount(box, 0);
-
-            return FormatAmount(box, box.Amount);
-        }
-
-        private static string FormatAmount(ContractPerformanceReportBox box, int amount)
-        {
-            if (box == null)
-                return string.Empty;
-
-            if (box.Kind == ReportPerformanceBoxKind.Grade)
-                return string.IsNullOrWhiteSpace(box.ValueOverride) ? "-----" : box.ValueOverride;
-
-            // #747: an impact cell with nothing to report states a plain figure instead of a
-            // signed zero percent - CASUALTIES over "0", not over "+0%".
-            if (box.Kind == ReportPerformanceBoxKind.Impact)
-                return string.IsNullOrWhiteSpace(box.ValueOverride) ? FormatImpactPercent(box, amount) : box.ValueOverride;
-
-            int value = Mathf.Max(0, amount);
-            if (box.Kind == ReportPerformanceBoxKind.Collected)
-            {
-                if (string.IsNullOrWhiteSpace(box.SecondaryValue))
-                    return value.ToString();
-
-                return $"{value}/{box.SecondaryValue}";
-            }
-
-            // #747: a bare figure. The report font's currency glyph draws as a block even
-            // though the font reports it present, and the revised quota's direction is the
-            // arrow beside it, so neither a sign nor a currency mark is written.
-            return value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        private static bool ShouldAnimateNumeric(ContractPerformanceReportBox box)
-        {
-            if (box == null || box.Kind == ReportPerformanceBoxKind.Grade)
-                return false;
-
-            if (box.Kind == ReportPerformanceBoxKind.Impact)
-                return false;
-
-            if (box.Kind == ReportPerformanceBoxKind.RevisedQuota)
-                return box.HasStartAmount && box.StartAmount != box.Amount;
-
-            return box.Animate
-                && string.IsNullOrWhiteSpace(box.ValueOverride)
-                && Mathf.Abs(box.Amount) > 0;
-        }
-
-        private static bool ShouldPlayConfirm(ContractPerformanceReportBox box)
-        {
-            return box != null
-                && (box.Animate
-                    || box.PlayConfirmWhenStatic
-                    || box.Kind == ReportPerformanceBoxKind.Grade);
-        }
-
-        private static int GetStartAmount(ContractPerformanceReportBox box)
-        {
-            if (box == null)
-                return 0;
-
-            return box.HasStartAmount ? Mathf.Max(0, box.StartAmount) : 0;
-        }
-
-        private static int GetTargetAmount(ContractPerformanceReportBox box)
-        {
-            if (box == null)
-                return 0;
-
-            if (box.Kind == ReportPerformanceBoxKind.Impact)
-                return Mathf.RoundToInt(Mathf.Abs(box.ImpactPercent));
-
-            return Mathf.Max(0, box.Amount);
-        }
-
-        /// <summary>
-        /// A percent here always reads as the effect on the quota: "+15%" means the quota
-        /// rose, which is a penalty; "-15%" means it fell, which is a benefit. #556: no cell
-        /// names the moved thing inline any more - the heading above already does, and the
-        /// bottom band states the fact behind the figure.
-        /// </summary>
-        private static string FormatImpactPercent(ContractPerformanceReportBox box, float percent)
-        {
-            float value = Mathf.Max(0f, percent);
-            string sign = FigureGlyph(box != null && box.IsIncrease ? "+" : "-");
-            if (value <= 0.001f)
-                return box != null && box.ShowSignAtZero ? sign + "0%" : "0%";
-
-            string formatted = Mathf.Approximately(value, Mathf.Round(value))
-                ? Mathf.RoundToInt(value).ToString(System.Globalization.CultureInfo.InvariantCulture)
-                : value.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
-            return $"{sign}{formatted}%";
-        }
-
-        private static float GetCountdownDuration(ContractPerformanceReportBox box)
-        {
-            float clipLength = _countdownClip != null && _countdownClip.length > 0.05f
-                ? _countdownClip.length
-                : 1.433f;
-            if (box == null)
-                return Mathf.Min(clipLength, 0.5f);
-
-            if (box.Kind == ReportPerformanceBoxKind.Impact)
-            {
-                float percent = Mathf.Abs(box.ImpactPercent);
-                if (percent <= 0.001f)
-                    return 0f;
-                if (percent < 10f)
-                    return Mathf.Min(clipLength, 0.5f);
-                if (percent < 25f)
-                    return Mathf.Min(clipLength, 0.75f);
-                return Mathf.Min(clipLength, 1.0f);
-            }
-
-            int span = Mathf.Abs(GetTargetAmount(box) - GetStartAmount(box));
-            if (box.IsFinalQuota)
-                return clipLength;
-
-            if (span <= 0)
-                return 0f;
-            if (span < 10)
-                return Mathf.Min(clipLength, 0.5f);
-            if (span < 100)
-                return Mathf.Min(clipLength, 0.75f);
-            if (span < 1000)
-                return Mathf.Min(clipLength, 1.0f);
-
-            return clipLength;
-        }
-
-        private static IEnumerator AnimateNumericAmount(AnimatedAmount item, float duration)
-        {
-            if (item.Text == null || item.Box == null)
-                yield break;
-
-            int start = GetStartAmount(item.Box);
-            int target = GetTargetAmount(item.Box);
-            int direction = Math.Sign(target - start);
-            bool showFinalQuotaDirection = item.Box.IsFinalQuota
-                && item.Box.HasStartAmount
-                && item.Box.Amount != item.Box.StartAmount;
-            SetFinalQuotaDirectionArrowActive(item.Visual, item.Box, showFinalQuotaDirection);
-            if (duration <= 0.01f)
-            {
-                item.Text.text = FormatAmount(item.Box, target);
-                SetActiveScanlineProgress(item.Visual, 1f, direction);
-                yield break;
-            }
-
-            float elapsed = 0f;
-            while (elapsed < duration && item.Text != null)
-            {
-                float progress = Mathf.Clamp01(elapsed / duration);
-                item.Text.text = FormatAmount(item.Box, GetSettlingAmount(start, target, progress));
-                SetActiveScanlineProgress(item.Visual, progress, direction);
-                elapsed += Time.unscaledDeltaTime;
-                yield return null;
-            }
-
-            if (item.Text != null)
-                item.Text.text = FormatAmount(item.Box, target);
-            SetActiveScanlineProgress(item.Visual, 1f, direction);
-        }
-
-        private static IEnumerator AnimateImpactBox(AnimatedAmount item, AudioSource audioSource)
-        {
-            if (item.Text == null || item.Box == null)
-                yield break;
-
-            RestoreQualifierBand(item);
-            if (!string.IsNullOrWhiteSpace(item.Box.ValueOverride))
-            {
-                item.Text.text = item.Box.ValueOverride;
-                yield break;
-            }
-
-            yield return new WaitForSecondsRealtime(0.18f);
-
-            float targetPercent = Mathf.Abs(item.Box.ImpactPercent);
-            float duration = GetCountdownDuration(item.Box);
-            if (duration <= 0.01f || targetPercent <= 0.001f)
-            {
-                item.Text.text = FormatImpactPercent(item.Box, targetPercent);
-                SetActiveScanlineProgress(item.Visual, 1f);
-                yield break;
-            }
-
-            PlayCountdown(audioSource);
-            float elapsed = 0f;
-            while (elapsed < duration && item.Text != null)
-            {
-                float progress = Mathf.Clamp01(elapsed / duration);
-                float eased = 1f - Mathf.Pow(1f - progress, 3f);
-                item.Text.text = FormatImpactPercent(item.Box, Mathf.Lerp(0f, targetPercent, eased));
-                SetActiveScanlineProgress(item.Visual, progress);
-                elapsed += Time.unscaledDeltaTime;
-                yield return null;
-            }
-
-            StopCountdown(audioSource);
-            if (item.Text != null)
-                item.Text.text = FormatImpactPercent(item.Box, targetPercent);
-            SetActiveScanlineProgress(item.Visual, 1f);
-        }
-
-        private static IEnumerator AnimateGradeLetter(AnimatedAmount item)
-        {
-            if (item.Text == null || item.Box == null)
-                yield break;
-
-            // #716 (audit E12): the grade cell is a bare letter (guidelines, "The LGU_ report
-            // row"), so a missing grade is one glyph wide like every grade that resolves - a
-            // five-dash rule read as a redacted field rather than as "no grade".
-            string finalGrade = string.IsNullOrWhiteSpace(item.Box.ValueOverride)
-                ? "-"
-                : item.Box.ValueOverride.Trim();
-            string[] flicker = { "F", "D", "C", "B", "A", "S" };
-            float elapsed = 0f;
-            const float duration = 0.48f;
-            while (elapsed < duration && item.Text != null)
-            {
-                int index = Mathf.Clamp(Mathf.FloorToInt((elapsed / duration) * flicker.Length), 0, flicker.Length - 1);
-                item.Text.text = flicker[index];
-                elapsed += Time.unscaledDeltaTime;
-                yield return null;
-            }
-
-            if (item.Text != null)
-                item.Text.text = finalGrade;
-        }
-
-        private static IEnumerator FlashCellConfirm(ReportCellVisual visual, bool strong)
-        {
-            if (visual == null)
-                yield break;
-
-            float duration = strong ? 0.28f : 0.16f;
-            float elapsed = 0f;
-            while (elapsed < duration)
-            {
-                float pulse = 1f - Mathf.Clamp01(elapsed / duration);
-                Color border = Color.Lerp(NeutralColor, ActiveColor, pulse);
-                ApplyBorderColor(visual, border);
-                if (visual.Fill != null)
-                visual.Fill.color = new Color(ActiveColor.r, ActiveColor.g, ActiveColor.b, strong ? 0.20f * pulse : 0.12f * pulse);
-                elapsed += Time.unscaledDeltaTime;
-                yield return null;
-            }
+            ReportHudHold.ReleaseAll(HudTransitionFade.Seconds);
         }
 
         private static void SetCellActive(ReportCellVisual visual, bool active)
@@ -4772,31 +4387,10 @@ namespace Y4NGZCompany.Contracts._Shared
                 visual.Rect.gameObject.SetActive(visible);
             if (visual.TextRoot != null)
                 visual.TextRoot.SetActive(visible);
-            if (visual.Connector != null)
-                visual.Connector.gameObject.SetActive(visible);
             if (visual.DirectionArrow != null)
                 visual.DirectionArrow.SetActive(false);
             if (visible)
                 ApplyCellAlpha(visual, 0f);
-        }
-
-        private static IEnumerator RevealCell(ReportCellVisual visual)
-        {
-            if (visual == null)
-                yield break;
-
-            SetCellVisible(visual, true);
-            const float duration = 0.14f;
-            float elapsed = 0f;
-            while (elapsed < duration)
-            {
-                float progress = Mathf.Clamp01(elapsed / duration);
-                ApplyCellAlpha(visual, progress);
-                elapsed += Time.unscaledDeltaTime;
-                yield return null;
-            }
-
-            ApplyCellAlpha(visual, 1f);
         }
 
         private static void ApplyCellAlpha(ReportCellVisual visual, float alpha)
@@ -4837,13 +4431,6 @@ namespace Y4NGZCompany.Contracts._Shared
                     texts[i].color = color;
                 }
             }
-
-            if (visual.Connector != null)
-            {
-                Color color = visual.Connector.color;
-                color.a = CellChromeColor.a * alpha;
-                visual.Connector.color = color;
-            }
         }
 
         private static void SetActiveScanlineProgress(ReportCellVisual visual, float progress, int direction = 1)
@@ -4874,216 +4461,6 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
-        private static bool SetEndgameStatsAnimatorPaused(
-            HUDManager hud,
-            bool paused,
-            ref float originalSpeed,
-            bool restoreAllowed = true)
-        {
-            Animator animator = hud != null ? hud.endgameStatsAnimator : null;
-            if (animator == null)
-                return false;
-
-            if (paused)
-            {
-                originalSpeed = animator.speed;
-                animator.speed = 0f;
-                return true;
-            }
-
-            if (restoreAllowed)
-                animator.speed = originalSpeed;
-            return false;
-        }
-
-        private static AudioSource GetOrCreatePerformanceReportAudioSource(HUDManager hud)
-        {
-            if (hud == null)
-                return null;
-
-            const string AudioSourceName = "LGU_PerformanceReportAudio";
-            Transform existing = hud.transform.Find(AudioSourceName);
-            if (existing != null && existing.TryGetComponent(out AudioSource existingSource))
-                return existingSource;
-
-            var obj = new GameObject(AudioSourceName);
-            obj.transform.SetParent(hud.transform, false);
-            var source = obj.AddComponent<AudioSource>();
-            source.playOnAwake = false;
-            source.loop = false;
-            source.spatialBlend = 0f;
-            source.volume = PerformanceReportAudioVolume;
-            return source;
-        }
-
-        private static IEnumerator LoadPerformanceReportAudio()
-        {
-            if (_audioLoadAttempted)
-                yield break;
-
-            _audioLoadAttempted = true;
-            yield return LoadPerformanceReportClip(CountdownClipFileName, AudioType.WAV, clip => _countdownClip = clip);
-            yield return LoadPerformanceReportClip(CountdownConfirmClipFileName, AudioType.MPEG, clip => _countdownConfirmClip = clip);
-            yield return LoadPerformanceReportClip(FinalQuotaConfirmClipFileName, AudioType.MPEG, clip => _finalQuotaConfirmClip = clip);
-            yield return LoadPerformanceReportClip(FinalQuotaDecreaseClipFileName, AudioType.MPEG, clip => _finalQuotaDecreaseClip = clip);
-            yield return LoadPerformanceReportClip(FinalQuotaIncreaseClipFileName, AudioType.MPEG, clip => _finalQuotaIncreaseClip = clip);
-        }
-
-        private static IEnumerator LoadPerformanceReportImages()
-        {
-            if (_imageLoadAttempted)
-                yield break;
-
-            _imageLoadAttempted = true;
-            yield return LoadPerformanceReportImageSprite(FinalQuotaIncreaseArrowFileName, sprite => _finalQuotaIncreaseArrowSprite = sprite);
-            yield return LoadPerformanceReportImageSprite(FinalQuotaDecreaseArrowFileName, sprite => _finalQuotaDecreaseArrowSprite = sprite);
-        }
-
-        private static IEnumerator LoadPerformanceReportClip(string fileName, AudioType audioType, Action<AudioClip> assign)
-        {
-            string path = ResolvePerformanceReportAudioPath(fileName);
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Performance report audio missing: {fileName}");
-                yield break;
-            }
-
-            using (UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, audioType))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Failed loading performance report audio '{path}': {request.error}");
-                    yield break;
-                }
-
-                AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
-                if (clip != null)
-                    clip.name = $"LGU_PerformanceReport_{Path.GetFileNameWithoutExtension(fileName)}";
-                assign?.Invoke(clip);
-            }
-        }
-
-        private static string ResolvePerformanceReportAudioPath(string fileName)
-        {
-            string assemblyDir = Path.GetDirectoryName(typeof(ContractsBootstrap).Assembly.Location) ?? string.Empty;
-            string[] candidates =
-            {
-                Path.Combine(assemblyDir, "ContractAudio", PerformanceReportAudioFolderName, fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", "ContractAudio", PerformanceReportAudioFolderName, fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZUpgrades", "ContractAudio", PerformanceReportAudioFolderName, fileName),
-                Path.Combine(Paths.PluginPath, "ContractAudio", PerformanceReportAudioFolderName, fileName),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ContractAudio", PerformanceReportAudioFolderName, fileName)
-            };
-
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                if (File.Exists(candidates[i]))
-                    return candidates[i];
-            }
-
-            return null;
-        }
-
-        private static IEnumerator LoadPerformanceReportImageSprite(string fileName, Action<Sprite> assign)
-        {
-            string path = ResolvePerformanceReportImagePath(fileName);
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Performance report image missing: {fileName}");
-                yield break;
-            }
-
-            using (UnityWebRequest request = UnityWebRequestTexture.GetTexture(new Uri(path).AbsoluteUri))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Failed loading performance report image '{path}': {request.error}");
-                    yield break;
-                }
-
-                Texture2D texture = DownloadHandlerTexture.GetContent(request);
-                if (texture == null)
-                    yield break;
-
-                texture.name = $"LGU_PerformanceReport_{Path.GetFileNameWithoutExtension(fileName)}";
-                texture.wrapMode = TextureWrapMode.Clamp;
-                texture.filterMode = FilterMode.Point;
-
-                var sprite = Sprite.Create(
-                    texture,
-                    new Rect(0f, 0f, texture.width, texture.height),
-                    new Vector2(0.5f, 0.5f),
-                    100f);
-                sprite.name = texture.name;
-                assign?.Invoke(sprite);
-            }
-        }
-
-        private static string ResolvePerformanceReportImagePath(string fileName)
-        {
-            string assemblyDir = Path.GetDirectoryName(typeof(ContractsBootstrap).Assembly.Location) ?? string.Empty;
-            string[] candidates =
-            {
-                Path.Combine(assemblyDir, "ContractImages", PerformanceReportImageFolderName, fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", "ContractImages", PerformanceReportImageFolderName, fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZUpgrades", "ContractImages", PerformanceReportImageFolderName, fileName),
-                Path.Combine(Paths.PluginPath, "ContractImages", PerformanceReportImageFolderName, fileName),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ContractImages", PerformanceReportImageFolderName, fileName)
-            };
-
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                if (File.Exists(candidates[i]))
-                    return candidates[i];
-            }
-
-            return null;
-        }
-
-        private static void PlayCountdown(AudioSource source)
-        {
-            if (source == null || _countdownClip == null)
-                return;
-
-            source.clip = _countdownClip;
-            source.Play();
-        }
-
-        private static void StopCountdown(AudioSource source)
-        {
-            if (source == null || source.clip != _countdownClip)
-                return;
-
-            source.Stop();
-            source.clip = null;
-        }
-
-        private static void PlayConfirm(AudioSource source)
-        {
-            if (source != null && _countdownConfirmClip != null)
-                source.PlayOneShot(_countdownConfirmClip, PerformanceReportConfirmVolumeScale);
-        }
-
-        private static void PlayFinalQuotaConfirm(AudioSource source, ContractPerformanceReportBox box)
-        {
-            if (source == null)
-                return;
-
-            AudioClip clip = _finalQuotaConfirmClip;
-            if (box != null && box.HasStartAmount)
-            {
-                if (box.Amount < box.StartAmount && _finalQuotaDecreaseClip != null)
-                    clip = _finalQuotaDecreaseClip;
-                else if (box.Amount > box.StartAmount && _finalQuotaIncreaseClip != null)
-                    clip = _finalQuotaIncreaseClip;
-            }
-
-            if (clip != null)
-                source.PlayOneShot(clip, PerformanceReportConfirmVolumeScale);
-        }
-
         private static TextMeshProUGUI FindTitleText(HUDManager hud)
         {
             if (hud == null)
@@ -5109,11 +4486,11 @@ namespace Y4NGZCompany.Contracts._Shared
             return null;
         }
 
-        // #747: the glyphs the row's figures need beyond letters and digits. The vanilla
-        // report font does not carry all of them - "+$240" rendered as a fallback-font plus
-        // and a missing-glyph box - so the template is the first vanilla report text whose
-        // own font (no fallbacks) has every one, and any glyph still missing is dropped
-        // from the figure rather than drawn by a font the panel never uses.
+        // The glyphs a figure may need beyond letters and digits. The vanilla report
+        // font does not carry all of them - "+$240" rendered as a fallback-font plus and a
+        // missing-glyph box - so the fallback template (the row draws in the 3270 face when it
+        // is found) is the first vanilla report text whose own font (no fallbacks) has every
+        // one. The last chosen font is kept only to log a change of template once.
         private const string ReportFigureGlyphs = "$+-%/";
         private static TMP_FontAsset _reportGlyphFont;
 
@@ -5179,23 +4556,6 @@ namespace Y4NGZCompany.Contracts._Shared
             }
 
             return missing.ToString();
-        }
-
-        /// <summary>A figure with every glyph the report font cannot draw removed.</summary>
-        private static string FigureGlyph(string glyph)
-        {
-            if (string.IsNullOrEmpty(glyph) || _reportGlyphFont == null)
-                return glyph;
-
-            var kept = new StringBuilder(glyph.Length);
-            for (int i = 0; i < glyph.Length; i++)
-            {
-                char c = glyph[i];
-                if (ReportFigureGlyphs.IndexOf(c) < 0 || _reportGlyphFont.HasCharacter(c, false, false))
-                    kept.Append(c);
-            }
-
-            return kept.ToString();
         }
 
         private static RectTransform FindCanvasRoot(HUDManager hud, TextMeshProUGUI titleText)
@@ -5294,27 +4654,6 @@ namespace Y4NGZCompany.Contracts._Shared
                 && rect.rect.height > 10f;
         }
 
-        private static void EncapsulateTextArray(TextMeshProUGUI[] texts, RectTransform canvasRoot, ref LocalRectBounds bounds)
-        {
-            if (texts == null)
-                return;
-
-            for (int i = 0; i < texts.Length; i++)
-                TryEncapsulateRect(FindUsefulParentRect(texts[i], canvasRoot), canvasRoot, ref bounds);
-        }
-
-        private static void EncapsulateImageArray(Image[] images, RectTransform canvasRoot, ref LocalRectBounds bounds)
-        {
-            if (images == null)
-                return;
-
-            for (int i = 0; i < images.Length; i++)
-            {
-                if (images[i] != null)
-                    TryEncapsulateRect(images[i].rectTransform, canvasRoot, ref bounds);
-            }
-        }
-
         private static bool TryEncapsulateRect(RectTransform rect, RectTransform canvasRoot, ref LocalRectBounds bounds)
         {
             if (rect == null || canvasRoot == null)
@@ -5369,12 +4708,6 @@ namespace Y4NGZCompany.Contracts._Shared
             return null;
         }
 
-        private static void ClearChildren(RectTransform parent)
-        {
-            for (int i = parent.childCount - 1; i >= 0; i--)
-                UnityEngine.Object.Destroy(parent.GetChild(i).gameObject);
-        }
-
         private static void DestroyChild(RectTransform parent, string childName)
         {
             if (parent == null || string.IsNullOrWhiteSpace(childName))
@@ -5391,8 +4724,8 @@ namespace Y4NGZCompany.Contracts._Shared
                 return false;
 
             string value = text.Trim();
-            // #749: the live format is "<CONTRACT> \u00B7 SUCCESSFUL/FAILURE" - subject first,
-            // so it is a suffix match. The #716 FULFILLED/VOIDED suffixes and the status-first
+            // The live format is "<CONTRACT> \u00B7 SUCCESSFUL/FAILURE" - subject first,
+            // so it is a suffix match. The FULFILLED/VOIDED suffixes and the status-first
             // prefixes before them stay recognized: Restore has to hand back a title written
             // by an older build of this assembly that a save/session carried across.
             return value.EndsWith(" \u00B7 SUCCESSFUL", StringComparison.OrdinalIgnoreCase)
@@ -5418,17 +4751,10 @@ namespace Y4NGZCompany.Contracts._Shared
             return $"'{value}' at '{DescribeTransform(text.transform)}'";
         }
 
+        // The ledger row and every Y4NGZ_ subtree, a HUD theme's round-end frame included.
         private static bool IsCustomReportTransform(Transform transform)
         {
-            for (Transform current = transform; current != null; current = current.parent)
-            {
-                if (string.Equals(current.name, RowName, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return PerformanceReportCustomSubtree.Contains(transform);
         }
 
         private static string SanitizeLogText(string value)
@@ -5475,15 +4801,11 @@ namespace Y4NGZCompany.Contracts._Shared
             if (!bounds.HasAny || canvasRoot == null)
                 return false;
 
-            float canvasWidth = Mathf.Max(1f, canvasRoot.rect.width);
-            float canvasHeight = Mathf.Max(1f, canvasRoot.rect.height);
-            float width = bounds.MaxX - bounds.MinX;
-            float height = bounds.MaxY - bounds.MinY;
-            float maxSpan = Mathf.Max(4096f, Mathf.Max(canvasWidth, canvasHeight) * 8f);
-            return width > 1f
-                && height > 1f
-                && width <= maxSpan
-                && height <= maxSpan;
+            Rect root = canvasRoot.rect;
+            return ReportLayout.IsReasonableSpan(
+                bounds.MaxX - bounds.MinX,
+                bounds.MaxY - bounds.MinY,
+                ReportLayout.MaxReasonableSpan(root.width, root.height));
         }
 
         private struct LocalRectBounds
@@ -5533,109 +4855,20 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
-        internal struct XpPopupGateSnapshot
-        {
-            internal bool ShouldDelay;
-            internal bool ReplayAllowed;
-            internal float Realtime;
-            internal bool ReportSequenceActive;
-            internal bool PerformanceReportDelayArmed;
-            internal bool XpPopupSequenceActive;
-            internal bool TimedOut;
-            internal float RemainingDelayWindowSeconds;
-            internal float RemainingFailsafeSeconds;
-            internal bool ReportCloseObserved;
-            internal bool ReportCloseBuffered;
-            internal bool ReportChromeClosed;
-            internal bool ReportRowPresent;
-            internal bool ReportRowActiveSelf;
-            internal bool ReportRowActiveInHierarchy;
-            internal bool AnimatorPresent;
-            internal bool AnimatorActive;
-            internal float AnimatorNormalizedTime;
-
-            internal string FormatForLog()
-            {
-                return $"shouldDelay={ShouldDelay}, replayAllowed={ReplayAllowed}, " +
-                    $"reportSequenceActive={ReportSequenceActive}, delayArmed={PerformanceReportDelayArmed}, " +
-                    $"xpSequenceActive={XpPopupSequenceActive}, remainingDelay={RemainingDelayWindowSeconds:0.00}s, " +
-                    $"failsafeRemaining={RemainingFailsafeSeconds:0.00}s, realtime={Realtime:0.00}, " +
-                    $"timedOut={TimedOut}, closeObserved={ReportCloseObserved}, closeBuffered={ReportCloseBuffered}, " +
-                    $"chromeClosed={ReportChromeClosed}, rowPresent={ReportRowPresent}, " +
-                    $"rowActiveSelf={ReportRowActiveSelf}, rowActiveInHierarchy={ReportRowActiveInHierarchy}, " +
-                    $"animatorPresent={AnimatorPresent}, animatorActive={AnimatorActive}, " +
-                    $"animatorNormalized={AnimatorNormalizedTime:0.00}";
-            }
-        }
-
-        private sealed class XpPopupReplayPlan
-        {
-            internal string Owner;
-            internal float HoldSeconds;
-            internal float EntranceSeconds;
-            internal string TimingSource;
-            internal string AnimatorStateName;
-            internal string AnimatorTriggerName;
-            internal string AnimatorDescription;
-            internal string LevelAnimatorStateDescription;
-            internal int AnimatorStateHash;
-            internal int AnimatorShortStateHash;
-            internal float AnimatorStateLength;
-            internal float AnimatorOriginalSpeed = 1f;
-            internal float EntranceStartNormalized;
-            internal float ValueStartNormalized;
-            internal bool AnimatorStarted;
-            internal bool EntranceReady;
-            internal bool AnimatorPausedForHold;
-
-            internal string FormatForLog()
-            {
-                string animator = string.IsNullOrWhiteSpace(AnimatorDescription)
-                    ? $"endgameStatsAnimator trigger='{AnimatorTriggerName}', state='{AnimatorStateName}', playerLevelBoxAnimator='{LevelAnimatorStateDescription}'"
-                    : AnimatorDescription;
-                return $"owner='{Owner}', hold={HoldSeconds:0.00}s, entrance={EntranceSeconds:0.00}s, " +
-                    $"timing=({TimingSource}), animator=({animator}), pausedForHold={AnimatorPausedForHold}.";
-            }
-        }
-
-        /// <summary>
-        /// Everything <see cref="ApplyPlayerNotes"/> overwrites on one vanilla note label.
-        /// </summary>
-        private sealed class NoteLabelState
-        {
-            internal Vector2 OffsetMin;
-            internal Vector2 OffsetMax;
-            internal bool HasRect;
-            internal bool RichText;
-            internal bool WordWrapping;
-            internal TextOverflowModes OverflowMode;
-            internal TextAlignmentOptions Alignment;
-            internal bool AutoSizing;
-            internal float FontSizeMin;
-            internal float FontSizeMax;
-            internal float FontSize;
-            internal float LineSpacing;
-            internal Vector4 Margin;
-            internal Color Color;
-        }
-
         private readonly struct AnimatedAmount
         {
             internal readonly TextMeshProUGUI Text;
             internal readonly ContractPerformanceReportBox Box;
             internal readonly ReportCellVisual Visual;
-            internal readonly TextMeshProUGUI MiddleText;
 
             internal AnimatedAmount(
                 TextMeshProUGUI text,
                 ContractPerformanceReportBox box,
-                ReportCellVisual visual,
-                TextMeshProUGUI middleText = null)
+                ReportCellVisual visual)
             {
                 Text = text;
                 Box = box;
                 Visual = visual;
-                MiddleText = middleText;
             }
         }
 
@@ -5647,9 +4880,6 @@ namespace Y4NGZCompany.Contracts._Shared
             internal readonly Image Sweep;
             internal readonly GameObject DirectionArrow;
             internal GameObject TextRoot;
-            // The connector that precedes this cell. It belongs to the cell it points at so
-            // it reveals and fades on that cell's beat rather than sitting there alone.
-            internal TMP_Text Connector;
 
             internal ReportCellVisual(RectTransform rect, Image fill, List<Image> borders, Image sweep, GameObject directionArrow = null)
             {
@@ -5658,6 +4888,293 @@ namespace Y4NGZCompany.Contracts._Shared
                 Borders = borders;
                 Sweep = sweep;
                 DirectionArrow = directionArrow;
+            }
+        }
+
+        // The legacy row's cells under the report sequence; Text and Image writes only.
+        private sealed class LegacyReportCells : IPerformanceReportCells
+        {
+            private readonly List<AnimatedAmount> _amounts;
+            private readonly TextMeshProUGUI[] _footers;
+
+            internal LegacyReportCells(List<AnimatedAmount> amounts, TextMeshProUGUI[] footers)
+            {
+                _amounts = amounts;
+                _footers = footers;
+            }
+
+            public int Count => _amounts != null ? _amounts.Count : 0;
+
+            public ContractPerformanceReportBox Box(int index) => _amounts[index].Box;
+
+            public void Begin()
+            {
+            }
+
+            public void Prepare(int index, string value)
+            {
+                AnimatedAmount item = _amounts[index];
+                if (item.Text != null && value != null)
+                    item.Text.text = value;
+            }
+
+            public bool Reveal(int index)
+            {
+                ReportCellVisual visual = _amounts[index].Visual;
+                if (visual == null)
+                    return false;
+
+                SetCellVisible(visual, true);
+                return true;
+            }
+
+            public void Fade(int index, float alpha) => ApplyCellAlpha(_amounts[index].Visual, alpha);
+
+            public void Activate(int index) => SetCellActive(_amounts[index].Visual, true);
+
+            public void SetValue(int index, string value)
+            {
+                TextMeshProUGUI text = _amounts[index].Text;
+                if (text != null)
+                    text.text = value;
+            }
+
+            public void Scan(int index, float progress, int direction) =>
+                SetActiveScanlineProgress(_amounts[index].Visual, progress, direction);
+
+            public void ShowDirection(int index, bool shown)
+            {
+                AnimatedAmount item = _amounts[index];
+                SetFinalQuotaDirectionArrowActive(item.Visual, item.Box, shown);
+            }
+
+            public bool Confirm(int index, bool strong) => _amounts[index].Visual != null;
+
+            public void Flash(int index, float pulse, bool strong)
+            {
+                ReportCellVisual visual = _amounts[index].Visual;
+                ApplyBorderColor(visual, Color.Lerp(NeutralColor, ActiveColor, pulse));
+                if (visual.Fill != null)
+                    visual.Fill.color = new Color(ActiveColor.r, ActiveColor.g, ActiveColor.b, strong ? 0.20f * pulse : 0.12f * pulse);
+            }
+
+            public void Deactivate(int index) => SetCellActive(_amounts[index].Visual, false);
+
+            public void ShowFooter() => ShowFooterTexts(_footers);
+
+            public void End()
+            {
+            }
+        }
+
+        // The report cues' pre-amplified copies at [Contract HUD Audio] Report Cue Boost, kept for the
+        // process: one per vanilla clip, built at its first boosted cue and reused by every later one.
+        private static readonly PerformanceReportCueBoostCache<AudioClip> ReportCueBoosts =
+            new PerformanceReportCueBoostCache<AudioClip>(
+                BuildBoostedReportCue,
+                WarnUnboostableReportCue,
+                clip => clip != null,
+                copy =>
+                {
+                    if (copy != null)
+                        UnityEngine.Object.Destroy(copy);
+                });
+
+        // A copy of clip with its samples boosted (PerformanceReportAudioPolicy.ApplyBoost), or null when its
+        // samples cannot be read: GetData reads PCM only from a DecompressOnLoad clip whose data is loaded. Vanilla's
+        // four report clips are DecompressOnLoad and preloaded.
+        private static AudioClip BuildBoostedReportCue(AudioClip clip, float boost)
+        {
+            if (clip.loadType != AudioClipLoadType.DecompressOnLoad || clip.loadState != AudioDataLoadState.Loaded)
+                return null;
+
+            AudioClip copy = null;
+            try
+            {
+                var data = new float[clip.samples * clip.channels];
+                if (!clip.GetData(data, 0))
+                    return null;
+
+                PerformanceReportAudioPolicy.ApplyBoost(data, boost);
+                copy = AudioClip.Create(
+                    clip.name + " (report boost x" + boost.ToString("0.##", CultureInfo.InvariantCulture) + ")",
+                    clip.samples, clip.channels, clip.frequency, false);
+                if (copy.SetData(data, 0))
+                    return copy;
+
+                UnityEngine.Object.Destroy(copy);
+                return null;
+            }
+            catch (Exception e)
+            {
+                // Only a failed build gets here, so at most once per clip per boost (the cache reports it unboostable).
+                if (copy != null)
+                    UnityEngine.Object.Destroy(copy);
+                ContractsBootstrap.Log?.LogWarning($"[Contracted] report cue {clip.name} boost build threw {e.GetType().Name}: {e.Message}");
+                return null;
+            }
+        }
+
+        private static void WarnUnboostableReportCue(AudioClip clip)
+        {
+            string line = $"[Contracted] report cue {clip.name} cannot be boosted: loadType={clip.loadType}";
+            if (clip.loadType == AudioClipLoadType.DecompressOnLoad)
+                line += $", loadState={clip.loadState}";
+            ContractsBootstrap.Log?.LogWarning(line);
+        }
+
+        // The game side of one report's sequence on hud: the report's speed, the realtime and the endgame animator
+        // reading its report clock runs on, the vanilla sounds, the XP hold and hand-off, and the control tips.
+        private sealed class ReportSequenceHost : IPerformanceReportSequenceHost
+        {
+            private readonly HUDManager _hud;
+            private readonly IPerformanceReportCells _cells;
+            private readonly int _visibleBoxCount;
+            private readonly bool _preview;
+
+            internal ReportSequenceHost(HUDManager hud, IPerformanceReportCells cells, int visibleBoxCount, bool preview, float speed)
+            {
+                _hud = hud;
+                _cells = cells;
+                _visibleBoxCount = visibleBoxCount;
+                _preview = preview;
+                Speed = speed;
+            }
+
+            public bool GroupedSummary => _cells is PerformanceReportPrefabCells
+                && RoundEndTheme.HasPrefabView
+                && HudThemePackages.Active?.Theme is HudTheme.Hairline or HudTheme.Immersive;
+
+            public float UnscaledDeltaTime => Time.unscaledDeltaTime;
+
+            public float Realtime => Time.realtimeSinceStartup;
+
+            public float Speed { get; }
+
+            public EndgameStatsReading ReadEndgameStats() => ReadEndgameStatsForReport(_hud);
+
+            public void OpenReport()
+            {
+                XpHandoff.OpenReport(Time.realtimeSinceStartup);
+                SuppressControlTipLinesForReport(_hud, true);
+            }
+
+            public void Engaged()
+            {
+                ContractsBootstrap.Log?.LogDebug(
+                    "[MoonContracts.ReportDiag] Performance report sequence engaged: " +
+                    $"boxes={_visibleBoxCount}, sequenceItems={_cells.Count}, " +
+                    $"animatedValues={CountAnimatedReportValueCells(_cells)}, preview={_preview}.");
+            }
+
+            /// <summary>
+            /// One vanilla HUDManager clip on <c>HUDManager.UIAudio</c>, the source vanilla plays them on,
+            /// at <see cref="PerformanceReportAudioPolicy"/>'s gain under the <c>[Contract HUD Audio]</c> keys. Not
+            /// through ContractHudAudio: its HUD-visible gate would mute the report while vanilla hides the HUD, and
+            /// its cooldown would drop a count's settle cue right after the cell's reveal. Above a
+            /// <c>Report Cue Boost</c> of 1 the clip is its cached pre-amplified copy (<see cref="ReportCueBoosts"/>).
+            /// </summary>
+            public void Play(PerformanceReportCue cue)
+            {
+                float volume = PerformanceReportAudioPolicy.EffectiveVolume(
+                    PerformanceReportAudioPolicy.Gain(cue),
+                    ContractsBootstrap.ContractHudAudioEnabled != null && ContractsBootstrap.ContractHudAudioEnabled.Value,
+                    ContractsBootstrap.ContractHudAudioVolume != null ? ContractsBootstrap.ContractHudAudioVolume.Value : 0f);
+                if (!(volume > 0f) || _hud == null || _hud.UIAudio == null)
+                    return;
+
+                AudioClip clip = ResolveReportClip(_hud, PerformanceReportAudioPolicy.Clip(cue));
+                if (clip == null)
+                    return;
+
+                float boost = PerformanceReportAudioPolicy.ClampReportCueBoost(
+                    ContractsBootstrap.ContractHudAudioReportCueBoost != null
+                        ? ContractsBootstrap.ContractHudAudioReportCueBoost.Value
+                        : PerformanceReportAudioPolicy.MinReportCueBoost);
+                _hud.UIAudio.PlayOneShot(ReportCueBoosts.Resolve(clip, boost), volume);
+            }
+
+            public void HandOff()
+            {
+                XpHandoff.CloseReport(Time.realtimeSinceStartup);
+                ContractsBootstrap.Log?.LogDebug(
+                    "[MoonContracts.ReportDiag] Performance report sequence handing off to the existing XP window: " +
+                    XpHandoff.FormatForLog() + ".");
+                StartXpHandoff(_hud);
+                RestoreControlTipLinesAfterReportClose(_hud);
+            }
+
+            // Another mod may replace or shorten the clip arrays: a missing index plays nothing.
+            private static AudioClip ResolveReportClip(HUDManager hud, PerformanceReportClip clip) => clip switch
+            {
+                PerformanceReportClip.ComputerBeep4 => hud.dialogueBleeps?.ElementAtOrDefault(3),
+                PerformanceReportClip.TipsHUD2 => hud.tipsSFX?.ElementAtOrDefault(1),
+                PerformanceReportClip.LevelUp => hud.levelIncreaseSFX,
+                PerformanceReportClip.LevelDown => hud.levelDecreaseSFX,
+                _ => null,
+            };
+        }
+
+        // The stock panel's on-screen player rows past vanilla's four, MoreCompany's slots 4-7, under a report sequence:
+        // a row's Symbol and Notes objects hide together and show together. Slots 8 and up MoreCompany parks off
+        // screen; they are never touched.
+        private sealed class StockPlayerRows : IPerformanceReportStockRows
+        {
+            // The player rows EndgameStats.anim reveals, and the on-screen rows MoreCompany clones.
+            private const int AnimatedSlots = 4;
+            private const int OnScreenSlots = 8;
+            private readonly EndOfGameStatUIElements _stats;
+
+            internal StockPlayerRows(EndOfGameStatUIElements stats)
+            {
+                _stats = stats;
+            }
+
+            public int Count
+            {
+                get
+                {
+                    if (_stats == null || _stats.playerStates == null || _stats.playerNotesText == null)
+                        return 0;
+                    int slots = Math.Min(Math.Min(_stats.playerStates.Length, _stats.playerNotesText.Length), OnScreenSlots);
+                    return Math.Max(0, slots - AnimatedSlots);
+                }
+            }
+
+            public void HideAll()
+            {
+                for (int slot = AnimatedSlots, end = AnimatedSlots + Count; slot < end; slot++)
+                {
+                    Hide(_stats.playerStates[slot]);
+                    Hide(_stats.playerNotesText[slot]);
+                }
+            }
+
+            public void Show(int index)
+            {
+                if (index < 0 || index >= Count)
+                    return;
+
+                ShowHidden(_stats.playerStates[AnimatedSlots + index]);
+                ShowHidden(_stats.playerNotesText[AnimatedSlots + index]);
+            }
+
+            public void ShowAll() => ShowHiddenStockRows();
+
+            // Only an object that shows now is hidden and recorded, so showing never reveals what was hidden before.
+            private static void Hide(Component part)
+            {
+                if (part == null || !part.gameObject.activeSelf)
+                    return;
+
+                part.gameObject.SetActive(false);
+                HiddenStockRowObjects.Add(part.gameObject);
+            }
+
+            private static void ShowHidden(Component part)
+            {
+                if (part != null && HiddenStockRowObjects.Remove(part.gameObject))
+                    part.gameObject.SetActive(true);
             }
         }
     }

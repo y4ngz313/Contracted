@@ -3,7 +3,7 @@ using System.Collections.Generic;
 namespace Y4NGZCompany.Contracts.ShadowRaid
 {
     /// <summary>
-    /// #949 S11H U1: the kinds of Shadow Raid object whose lifetime is one round. The value is
+    /// The kinds of Shadow Raid object whose lifetime is one round. The value is
     /// never written to the wire or to a save; it exists so a purge can say what it removed.
     /// </summary>
     internal enum ShadowRaidObjectKind
@@ -12,10 +12,11 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         Crate = 1,
         Drive = 2,
         Drill = 3,
+        HoardingBug = 4,
     }
 
     /// <summary>
-    /// #949 S11H U1: what the round that just ended left behind, grouped so the caller can
+    /// What the round that just ended left behind, grouped so the caller can
     /// despawn it and report it by kind.
     /// </summary>
     internal readonly struct ShadowRaidStaleRoundObjects
@@ -26,53 +27,37 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private readonly List<ulong> _crates;
         private readonly List<ulong> _drives;
         private readonly List<ulong> _drills;
+        private readonly List<ulong> _hoardingBugs;
 
         internal ShadowRaidStaleRoundObjects(
             List<ulong> containers,
             List<ulong> crates,
             List<ulong> drives,
-            List<ulong> drills)
+            List<ulong> drills,
+            List<ulong> hoardingBugs)
         {
             _containers = containers;
             _crates = crates;
             _drives = drives;
             _drills = drills;
+            _hoardingBugs = hoardingBugs;
         }
 
         internal IReadOnlyList<ulong> Containers => _containers ?? None;
         internal IReadOnlyList<ulong> Crates => _crates ?? None;
         internal IReadOnlyList<ulong> Drives => _drives ?? None;
         internal IReadOnlyList<ulong> Drills => _drills ?? None;
+        internal IReadOnlyList<ulong> HoardingBugs => _hoardingBugs ?? None;
 
-        internal int Count => Containers.Count + Crates.Count + Drives.Count + Drills.Count;
-
-        internal IReadOnlyList<ulong> ByKind(ShadowRaidObjectKind kind)
-        {
-            switch (kind)
-            {
-                case ShadowRaidObjectKind.Crate:
-                    return Crates;
-                case ShadowRaidObjectKind.Drive:
-                    return Drives;
-                case ShadowRaidObjectKind.Drill:
-                    return Drills;
-                default:
-                    return Containers;
-            }
-        }
+        internal int Count => Containers.Count + Crates.Count + Drives.Count + Drills.Count + HoardingBugs.Count;
     }
 
     /// <summary>
-    /// #949 S11H U1: the round a Shadow Raid object belongs to.
+    /// The round a Shadow Raid object belongs to.
     ///
-    /// <para>Before this, nothing asked the question. ShadowRaidContract.ResetRunState dropped
-    /// its SpawnedObjects list without despawning anything and BreachContainerController left
-    /// its static registry only in OnDestroy, so an object spawned on one moon was still a
-    /// live, spawned, active instance on the next one. On 2026-09-10 Test 3 an Assurance
-    /// container and its crate survived into March, the March reward stage found the orphan as
-    /// the only live container, put the drive inside it and latched itself done; March's own
-    /// containers never received a cache and the squad walked at a point in rock 42 m outside
-    /// its own dungeon.</para>
+    /// <para>Every spawned object is stamped with its round, so an object spawned on one moon
+    /// never reads as a live, spawned, active instance on the next. Without the stamp a
+    /// reward stage could find another round's container and put the drive inside it.</para>
     ///
     /// <para>The token is a plain integer that starts at 1 and only ever goes up. Deliberately
     /// not a level name or a scene handle: a session that lands the same moon twice is two
@@ -170,6 +155,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             List<ulong> crates = null;
             List<ulong> drives = null;
             List<ulong> drills = null;
+            List<ulong> hoardingBugs = null;
             List<ulong> removed = null;
 
             foreach (KeyValuePair<ulong, RoundStamp> entry in Stamps)
@@ -188,6 +174,9 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                     case ShadowRaidObjectKind.Drill:
                         (drills ?? (drills = new List<ulong>())).Add(entry.Key);
                         break;
+                    case ShadowRaidObjectKind.HoardingBug:
+                        (hoardingBugs ?? (hoardingBugs = new List<ulong>())).Add(entry.Key);
+                        break;
                     default:
                         (containers ?? (containers = new List<ulong>())).Add(entry.Key);
                         break;
@@ -202,18 +191,16 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                     Stamps.Remove(removed[i]);
             }
 
-            return new ShadowRaidStaleRoundObjects(containers, crates, drives, drills);
+            return new ShadowRaidStaleRoundObjects(containers, crates, drives, drills, hoardingBugs);
         }
 
         /// <summary>
         /// The containers the reward stage may configure a cache into: this round's own
         /// placement result, in placement order, filtered to what is still live.
         ///
-        /// <para>The substitution this unit makes is here. The reward stage used to read the
-        /// global container snapshot, so a round that placed nothing still had a candidate as
-        /// long as any container anywhere was spawned. An empty placement result now yields an
-        /// empty candidate set, which is the only answer that cannot put this round's cache in
-        /// another round's container.</para>
+        /// <para>An empty placement result yields an empty candidate set, even while a
+        /// container from elsewhere is spawned. That is the only answer that cannot put this
+        /// round's cache in another round's container.</para>
         /// </summary>
         internal static List<ulong> RewardCandidates(
             IReadOnlyList<ulong> placementThisRound,

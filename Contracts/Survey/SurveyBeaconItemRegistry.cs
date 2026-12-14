@@ -1,23 +1,19 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
-using Unity.Netcode;
-using Unity.Netcode.Components;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Contracts.Survey
 {
     /// <summary>
     /// Builds the Survey Beacon item prefab around the bundled <c>SurveyBeacon</c> visual and
-    /// registers it as a network prefab and DawnLib item (#759). Mirrors
-    /// <see cref="ShadowRaid.BreachHardDriveItemRegistry"/>. When the visual is missing from
-    /// <c>lgucontracts.bundle</c> nothing registers and the survey spawn falls back to the
-    /// vanilla Radar Booster path it used before the beacon existed.
+    /// registers it as a network prefab and DawnLib item. Mirrors
+    /// <see cref="ShadowRaid.BreachHardDriveItemRegistry"/>. When the visual, or its
+    /// <c>Screen_Arrow</c> child, is missing from <c>lgucontracts.bundle</c> nothing registers,
+    /// start-up logs one Error, and the survey spawn delivers no beacon.
     /// </summary>
     internal static class SurveyBeaconItemRegistry
     {
@@ -27,9 +23,11 @@ namespace Y4NGZCompany.Contracts.Survey
         internal const string VisualName = "SurveyBeaconVisual";
         internal const string PickupProxyName = "Pickup";
         internal const string ScreenArrowName = "Screen_Arrow";
+        /// <summary>The vanilla item whose drop sound (DropMetalBox) the beacon plays when it lands.</summary>
+        private const string DropSoundDonorItemName = "Extension ladder";
 
         /// <summary>
-        /// The v2 beacon (#807) closes to 0.476 x 0.50 x 0.227 m including the mast stub;
+        /// The beacon closes to 0.476 x 0.50 x 0.227 m including the mast stub;
         /// anything far past that is a unit slip.
         /// </summary>
         private const float MaximumVisualDimension = 0.65f;
@@ -37,7 +35,8 @@ namespace Y4NGZCompany.Contracts.Survey
         private const float MinimumPickupHeight = 0.25f;
         private const float MinimumPickupDepth = 0.18f;
         /// <summary>Body bottom in the item frame; the origin is the body centre.</summary>
-        internal const float BodyBottomLocalY = -0.15f;
+        internal const float BodyBottomLocalY = -0.15f * InstrumentScale;
+        internal const float InstrumentScale = 0.60f;
 
         private static bool _registrationAttempted;
 
@@ -55,11 +54,15 @@ namespace Y4NGZCompany.Contracts.Survey
             _registrationAttempted = true;
 
             GameObject visualPrefab = ContractAssetLoader.SurveyBeaconVisualPrefab;
-            if (visualPrefab == null)
+            if (visualPrefab == null || FindChildByName(visualPrefab.transform, ScreenArrowName) == null)
             {
-                ContractsBootstrap.Log?.LogWarning(
-                    "[MoonContracts.Survey] SurveyBeacon visual was not found in lgucontracts.bundle; " +
-                    "survey drops will use the vanilla Radar Booster fallback.");
+                if (LogGate.Once("Contracted.Survey.BeaconPrefabMissing", LogScope.Session))
+                {
+                    ContractsBootstrap.Log?.LogError(
+                        "[MoonContracts.Survey] SurveyBeacon prefab with a Screen_Arrow child is not in lgucontracts.bundle; " +
+                        "the Survey Beacon item is not registered and the Survey contract cannot deliver beacons; " +
+                        "reinstall Contracted so lgucontracts.bundle matches the DLL.");
+                }
                 return false;
             }
 
@@ -81,7 +84,10 @@ namespace Y4NGZCompany.Contracts.Survey
             }
             catch (Exception e)
             {
-                ContractsBootstrap.Log?.LogError($"[MoonContracts.Survey] Failed to register the Survey Beacon item prefab: {e}");
+                ContractsBootstrap.Log?.LogError(
+                    $"[MoonContracts.Survey] Failed to register the Survey Beacon item prefab: {e}; " +
+                    "the Survey Beacon item is not registered and the Survey contract cannot deliver beacons; " +
+                    "check the exception and that lgucontracts.bundle matches the DLL.");
                 if (Prefab != null)
                     UnityEngine.Object.DestroyImmediate(Prefab);
                 Prefab = null;
@@ -100,24 +106,61 @@ namespace Y4NGZCompany.Contracts.Survey
             return itemProperties != null && itemProperties.spawnPrefab != null;
         }
 
+        /// <summary>
+        /// Gives the beacon item the donor item's drop sound, read from the game's item list, so
+        /// vanilla plays it through the beacon's root audio source when it lands. Returns at once
+        /// once the sound is set. A miss leaves the beacon silent on landing and logs once a session.
+        /// </summary>
+        internal static void EnsureDropSound()
+        {
+            Item beacon = ItemProperties;
+            if (beacon == null)
+                return;
+
+            StartOfRound start = StartOfRound.Instance;
+            List<Item> items = start != null && start.allItemsList != null ? start.allItemsList.itemsList : null;
+            if (items != null)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    Item item = items[i];
+                    if (item == null)
+                        continue;
+
+                    if (string.Equals(item.itemName, DropSoundDonorItemName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (beacon.dropSFX == null && item.dropSFX != null)
+                            beacon.dropSFX = item.dropSFX;
+                        if (beacon.grabSFX == null && item.grabSFX != null)
+                            beacon.grabSFX = item.grabSFX;
+                        if (beacon.pocketSFX == null && item.pocketSFX != null)
+                            beacon.pocketSFX = item.pocketSFX;
+                    }
+                }
+            }
+
+            if (beacon.dropSFX != null)
+                return;
+
+            if (LogGate.Once("Contracted.Survey.dropSoundDonorMissing", LogScope.Session))
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    $"[MoonContracts.Survey] No item named '{DropSoundDonorItemName}' with a drop sound is in the game's item list; " +
+                    "the Survey Beacon lands without a drop sound; check that no mod removed or renamed that vanilla item.");
+            }
+        }
+
         private static GameObject BuildItemPrefab(GameObject visualPrefab)
         {
             GameObject root = ContractAssetLoader.CreateHiddenPrefabRoot(PrefabName);
-            SetTagSafe(root, "PhysicsProp");
-            root.layer = ResolvePropsLayer();
+            ContractItemPrefabBuilder.MarkAsProp(root);
 
-            NetworkObject networkObject = root.AddComponent<NetworkObject>();
-            networkObject.SynchronizeTransform = true;
-            networkObject.SceneMigrationSynchronization = true;
-            networkObject.SpawnWithObservers = true;
-            networkObject.DontDestroyWithOwner = true;
-            networkObject.AutoObjectParentSync = true;
-            AssignStableNetworkHash(networkObject);
+            ContractItemPrefabBuilder.AddNetworkObject(root, "Survey", PrefabName);
 
-            // #773: vanilla items carry no Rigidbody; GrabbableObject moves them to the floor
-            // itself and then stops. A simulated body kept falling after that, and its collider
-            // is told by GrabbableObject.Start to ignore the Room layer, so the beacon sank
-            // through the floor and the grab ray met the room first. Kinematic keeps the
+            // Vanilla items carry no Rigidbody; GrabbableObject moves them to the floor
+            // itself and then stops. A simulated body would keep falling after that, and its collider
+            // is told by GrabbableObject.Start to ignore the Room layer, so the beacon would sink
+            // through the floor and the grab ray would meet the room first. Kinematic keeps the
             // propBody field satisfied without simulating.
             Rigidbody body = root.AddComponent<Rigidbody>();
             body.isKinematic = true;
@@ -134,14 +177,16 @@ namespace Y4NGZCompany.Contracts.Survey
             prop.rotateObject = false;
             prop.propBody = body;
             prop.originalScale = Vector3.one;
-            prop.customGrabTooltip = "Grab survey beacon : [LMB]";
+            InteractPrompt.Set(prop, "Grab survey beacon");
+            // Every peer's copy carries the guidance and deploy behaviour.
+            root.AddComponent<SurveyDroneItem>();
 
             GameObject visual = UnityEngine.Object.Instantiate(visualPrefab, root.transform, false);
             visual.name = VisualName;
             visual.transform.localPosition = Vector3.zero;
             visual.transform.localRotation = Quaternion.identity;
-            visual.transform.localScale = Vector3.one;
-            StripRuntimeComponents(visual);
+            visual.transform.localScale = Vector3.one * InstrumentScale;
+            ContractItemPrefabBuilder.StripRuntimeComponents(visual);
             OrientScreenForward(visual.transform);
             ClampVisualScale(root.transform, visual);
 
@@ -159,15 +204,13 @@ namespace Y4NGZCompany.Contracts.Survey
             item.name = "LGU Survey Beacon Item";
             item.itemName = ItemName;
             item.spawnPositionTypes = new List<ItemGroup>();
-            // #807: toolbox-sized, carried in front of the chest with both hands. Light, so the
-            // survey stays a movement contract.
-            item.twoHanded = true;
-            item.twoHandedAnimation = true;
-            item.grabAnim = "HoldForward";
-            item.disableHandsOnWall = true;
+            item.twoHanded = false;
+            item.twoHandedAnimation = false;
+            item.grabAnim = string.Empty;
+            item.disableHandsOnWall = false;
             item.canBeGrabbedBeforeGameStart = true;
             item.disallowUtilitySlot = true;
-            item.weight = 1.10f;
+            item.weight = 1f;
             item.itemSpawnsOnGround = true;
             item.isConductiveMetal = true;
             item.isScrap = false;
@@ -184,16 +227,18 @@ namespace Y4NGZCompany.Contracts.Survey
             item.syncUseFunction = true;
             item.syncDiscardFunction = true;
             item.toolTips = Array.Empty<string>();
+            item.meshVariants ??= Array.Empty<Mesh>();
+            item.materialVariants ??= Array.Empty<Material>();
+            item.clinkAudios ??= Array.Empty<AudioClip>();
             // The prefab origin is the body centre and the box stands on its base, so the floor
             // offset is half the body height plus a hair. It rests upright.
             item.verticalOffset = -BodyBottomLocalY + 0.005f;
             item.floorYOffset = 0;
-            item.allowDroppingAheadOfPlayer = true;
+            // Drop under the meter, where the ready signal samples the floor.
+            item.allowDroppingAheadOfPlayer = false;
             item.restingRotation = Vector3.zero;
-            // SurveyBeaconCarryPose solves the flat carry from both animated wrists after
-            // vanilla updates the hand socket. These offsets are optional tuning deltas.
-            item.rotationOffset = SurveyHeldPoseTuning.DefaultRotationOffset;
-            item.positionOffset = SurveyHeldPoseTuning.DefaultPositionOffset;
+            item.rotationOffset = Vector3.zero;
+            item.positionOffset = Vector3.zero;
             item.meshOffset = false;
             item.canBeInspected = false;
             return item;
@@ -243,14 +288,7 @@ namespace Y4NGZCompany.Contracts.Survey
 
         private static BoxCollider CreatePickupCollider(GameObject root, GameObject visual)
         {
-            foreach (Collider existing in root.GetComponentsInChildren<Collider>(true))
-            {
-                if (existing != null)
-                    UnityEngine.Object.DestroyImmediate(existing);
-            }
-
-            BoxCollider collider = root.AddComponent<BoxCollider>();
-            collider.isTrigger = false;
+            BoxCollider collider = ContractItemPrefabBuilder.ReplaceCollidersWithPickupBox(root);
 
             // The authored Pickup box is the grab volume. It is a helper mesh, so hide it once its
             // bounds are read; the arrow/ring/legs stay.
@@ -258,9 +296,9 @@ namespace Y4NGZCompany.Contracts.Survey
             bool sized = false;
             if (proxy != null)
             {
-                // #773: sized from mesh data, not renderer bounds. The prefab is parked under an
-                // inactive holder while it is built and renderer bounds are empty there, which
-                // produced a zero-size grab box nobody could hover.
+                // Sized from mesh data, not renderer bounds. The prefab is parked under an
+                // inactive holder while it is built and renderer bounds are empty there, so they
+                // would give a zero-size grab box nobody could hover.
                 if (TryGetLocalRendererBounds(root.transform, proxy.gameObject, out Bounds proxyBounds)
                     && proxyBounds.size.x > 0.02f && proxyBounds.size.y > 0.02f && proxyBounds.size.z > 0.02f)
                 {
@@ -287,34 +325,21 @@ namespace Y4NGZCompany.Contracts.Survey
                 collider.size = new Vector3(MinimumPickupWidth, MinimumPickupDepth, MinimumPickupHeight);
             }
 
-            collider.gameObject.layer = ResolvePropsLayer();
-            SetTagSafe(collider.gameObject, "PhysicsProp");
+            ContractItemPrefabBuilder.MarkAsProp(collider.gameObject);
             return collider;
         }
 
         private static void SetupScanNode(GameObject root, BoxCollider pickupCollider)
         {
-            var scanObject = new GameObject("ScanNode");
-            scanObject.transform.SetParent(root.transform, false);
-            scanObject.layer = ResolveLayer("ScanNode", 22);
-            scanObject.transform.localPosition = pickupCollider != null
-                ? pickupCollider.center + Vector3.up * 0.05f
-                : new Vector3(0f, 0.1f, 0f);
-
-            BoxCollider scanCollider = scanObject.AddComponent<BoxCollider>();
-            scanCollider.isTrigger = true;
-            scanCollider.size = pickupCollider != null
-                ? pickupCollider.size + new Vector3(0.08f, 0.08f, 0.08f)
-                : new Vector3(0.3f, 0.3f, 0.3f);
-
-            ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = ItemName;
-            scanNode.subText = "Company survey equipment";
-            scanNode.maxRange = 24;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 0;
-            scanNode.creatureScanID = -1;
+            ScanNodeProperties scanNode = ContractItemPrefabBuilder.AddPickupScanNode(
+                root,
+                pickupCollider,
+                upOffset: 0.05f,
+                fallbackPosition: new Vector3(0f, 0.1f, 0f),
+                sizePad: 0.08f,
+                fallbackSize: new Vector3(0.3f, 0.3f, 0.3f),
+                headerText: ItemName,
+                subText: "Company survey equipment");
             scanNode.scrapValue = 0;
         }
 
@@ -339,7 +364,7 @@ namespace Y4NGZCompany.Contracts.Survey
         /// <summary>
         /// Bounds of every mesh under <paramref name="source"/> in <paramref name="root"/>'s local
         /// frame, read from the shared mesh so an inactive hierarchy measures the same as an
-        /// active one (#773).
+        /// active one.
         /// </summary>
         private static bool TryGetLocalRendererBounds(Transform root, GameObject source, out Bounds bounds)
         {
@@ -386,82 +411,6 @@ namespace Y4NGZCompany.Contracts.Survey
             }
 
             return initialized;
-        }
-
-        private static void StripRuntimeComponents(GameObject root)
-        {
-            if (root == null)
-                return;
-
-            Component[] components = root.GetComponentsInChildren<Component>(true);
-            for (int i = 0; i < components.Length; i++)
-            {
-                Component component = components[i];
-                if (component == null || component is Transform || component is Renderer || component is MeshFilter)
-                    continue;
-
-                if (component is NetworkObject
-                    || component is NetworkBehaviour
-                    || component is NetworkTransform
-                    || component is Rigidbody
-                    || component is Collider
-                    || component is AudioSource
-                    || component is ScanNodeProperties)
-                {
-                    UnityEngine.Object.DestroyImmediate(component);
-                }
-            }
-        }
-
-        private static int ResolvePropsLayer()
-        {
-            return ResolveLayer("Props", ResolveLayer("InteractableObject", 6));
-        }
-
-        private static int ResolveLayer(string name, int fallback)
-        {
-            int layer = LayerMask.NameToLayer(name);
-            return layer >= 0 ? layer : fallback;
-        }
-
-        private static void SetTagSafe(GameObject obj, string tag)
-        {
-            if (obj == null)
-                return;
-
-            try
-            {
-                obj.tag = tag;
-            }
-            catch
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Survey] Tag '{tag}' was not available for {obj.name}.");
-            }
-        }
-
-        private static void AssignStableNetworkHash(NetworkObject networkObject)
-        {
-            if (networkObject == null)
-                return;
-
-            try
-            {
-                uint hash;
-                using (MD5 md5 = MD5.Create())
-                {
-                    byte[] bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(ContractsBootstrap.PLUGIN_GUID + ".Survey." + PrefabName));
-                    hash = BitConverter.ToUInt32(bytes, 0);
-                }
-
-                FieldInfo field = typeof(NetworkObject).GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                    ?? typeof(NetworkObject).GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (field != null)
-                    field.SetValue(networkObject, hash);
-            }
-            catch (Exception e)
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Survey] Failed to assign the Survey Beacon NetworkObject hash: {e.Message}");
-            }
         }
     }
 }

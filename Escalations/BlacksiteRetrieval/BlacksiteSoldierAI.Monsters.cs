@@ -4,6 +4,22 @@ using UnityEngine.AI;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
+    /// <summary>Y4NGZMonsters#346: where a modded predator's hold on a soldier stands. Wire format (appended only).</summary>
+    internal enum BlacksitePredatorHoldStage : byte { None, Held, Consumed }
+
+    /// <summary>
+    /// Y4NGZMonsters#346: a registered modded predator's hold on this soldier (<see cref="BlacksiteMonsterPrey"/>):
+    /// the captor's NetworkObjectId and the stage. Written by the host only; every peer presents it.
+    /// </summary>
+    internal struct BlacksitePredatorHold : INetworkSerializable, System.IEquatable<BlacksitePredatorHold>
+    {
+        internal ulong CaptorId;
+        internal BlacksitePredatorHoldStage Stage;
+        internal BlacksitePredatorHold(ulong captorId, BlacksitePredatorHoldStage stage) { CaptorId = captorId; Stage = stage; }
+        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter { serializer.SerializeValue(ref CaptorId); serializer.SerializeValue(ref Stage); }
+        public bool Equals(BlacksitePredatorHold other) => CaptorId == other.CaptorId && Stage == other.Stage;
+    }
+
     public sealed partial class BlacksiteSoldierAI
     {
         private bool _monsterCaptured, _monsterConsumed;
@@ -18,6 +34,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private Vector3 _evadeGoal;
         private float _evadeFrom;
         internal bool MonsterVisionBlocked => _monsterCaptured || _spawnState.Value.IsStunned;
+        // Y4NGZMonsters#346: the predator hold. The host writes it (BlacksiteMonsterPrey); every peer presents
+        // it on change and in OnNetworkSpawn after the spawn state, so a late joiner sees it too. Consumed
+        // lasts until despawn. _presentedPredatorHold is what this peer last presented.
+        private readonly NetworkVariable<BlacksitePredatorHold> _predatorHold = new NetworkVariable<BlacksitePredatorHold>();
+        private bool _predatorHoldSubscribed;
+        private BlacksitePredatorHold _presentedPredatorHold;
+        // Every peer: the predator's last placement of the held body (PoseHeld), re-placed by this member's own frame.
+        private bool _hasPredatorPose;
+        private Vector3 _predatorPosePosition;
+        private Quaternion _predatorPoseRotation = Quaternion.identity;
+        /// <summary>Y4NGZMonsters#346: a modded predator holds this member and has not consumed him. Replicated; every peer.</summary>
+        internal bool PredatorHeld => _predatorHold.Value.Stage == BlacksitePredatorHoldStage.Held;
+        /// <summary>Y4NGZMonsters#346: <see cref="PredatorHeld"/> by the captor with this NetworkObjectId. Every peer.</summary>
+        internal bool PredatorHeldBy(ulong captorId) => PredatorHeld && _predatorHold.Value.CaptorId == captorId;
         // #1305 E4: this member is facing a Gaze row (a Coil-Head) the squad elected it to watch - SoldierReaction's Watch.
         internal bool IsWatchingMonster => _watchingMonster && _monsterReaction != null
             && !_monsterReaction.isEnemyDead && _monsterReaction.isActiveAndEnabled;
@@ -64,7 +94,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             {
                 _interactionCoordinator?.Interrupt("monster capture");
                 _combatController?.TickServer(disabled: true);
-                DropCarriedDriveServer("monster capture");
+                DropCarriedDriveServer(BlacksiteReleaseCause.HolderLost, "monster capture");
             }
             Navigator.BeginMonsterCapture();
             // #874 S2.2: a carried body is where the monster puts it, not a wall players collide
@@ -74,16 +104,159 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal void EndMonsterCapture()
         {
             if (!_monsterCaptured) return;
+            // #1788 W4-S1: before Navigator.EndMonsterCapture below moves him, so _heldStillResume reseats the sample clock after that move.
+            ReleaseHeldStill("capture-end");
             _monsterCaptured = false; inSpecialAnimation = false;
             // #1262 P4: a consumed body stays where the monster left it, hidden; the floor cast is for a living release.
             if (!_monsterConsumed) Navigator.EndMonsterCapture();
             ApplyLifecyclePresentation("monster capture released");
+        }
+        // #1788 W4-S1: a Masked holds this member (MaskedVsSoldiers presents the hold on every peer). Vanilla's
+        // converted victim stands rigid facing the Masked, so from the one settle below nothing writes his animator
+        // (UpdateAnimation, the equipment selector and TryTrigger all read HeldStill) until the hold no longer names
+        // that Masked or the host frees him (EndMonsterCapture). _heldStillResume reseats the sample clock once on the
+        // first ordinary frame, after any move the release made, so the rescue shows no run burst.
+        private bool _heldStill, _heldStillResume;
+        /// <summary>#1788 W4-S1, every peer: a Masked's presentation holds this member still - settled, no animator writer runs until it ends.</summary>
+        internal bool HeldStill => _heldStill && _monsterCaptured && !isEnemyDead && !ReplicatedDead && !IsConverted;
+        /// <summary>
+        /// #1788 W4-S1, every peer, every presentation frame of a Masked's hold (MaskedVsSoldiers.Present and
+        /// TickPresentation). Idempotent: the first call while he is captured, alive and not converted settles
+        /// his animator once (<see cref="SettleHeldStill"/>); the rest are one bool test.
+        /// </summary>
+        internal void PresentHeldStill()
+        {
+            if (_heldStill || !_monsterCaptured || isEnemyDead || ReplicatedDead || IsConverted) return;
+            _heldStill = true;
+            if (_animator != null) SettleHeldStill();
+            if (BlacksiteDiagnostics.AllowLine())
+                BlacksiteDiagnostics.Log("Masked", $"event=hold-still member={MemberIndex} weapon={(UsesBaton ? "baton" : "rifle")} state=StandingPatrol host={IsServerAuthority()}");
+        }
+        /// <summary>#1788 W4-S1, every peer: the hold ended (the Masked's presentation or the capture). The ordinary writer resumes next frame.</summary>
+        internal void ReleaseHeldStill(string reason)
+        {
+            if (!_heldStill) return;
+            _heldStill = false;
+            _heldStillResume = true;
+            if (BlacksiteDiagnostics.AllowLine())
+                BlacksiteDiagnostics.Log("Masked", $"event=hold-end member={MemberIndex} reason={reason}");
+        }
+        // The standing rest idle, once: the locomotion, turn and pose parameters the ordinary writer damps are
+        // zeroed undamped (Stance 0 is the unaimed, unaware, unstunned standing value, ResolveServerAnimationStance),
+        // gestures and the hit flinch are cleared, the hands are handed back from any cargo (a captured member's hand
+        // owner is Incapacitated, so Carrying goes false and the Carry layer snaps to 0), the aim overlay drops to 0 at
+        // once and the rifle loadout crossfades to StandingPatrol (the baton's selector does, UpdateEquipmentPresentation).
+        // Direct writes: TryTrigger is held-still guarded.
+        private void SettleHeldStill()
+        {
+            TrySetFloat(SpeedHash, 0f); TrySetFloat(MoveXHash, 0f); TrySetFloat(MoveZHash, 0f);
+            TrySetFloat(MoveSpeedHash, 0f); TrySetFloat(PlanarVelocityXHash, 0f); TrySetFloat(PlanarVelocityYHash, 0f);
+            TrySetFloat(TurnRateHash, 0f); TrySetFloat(TurnAngleHash, 0f);
+            TrySetBool(AimingHash, false); TrySetBool(HandsUnavailableHash, false);
+            TrySetBool(CrouchedHash, false); TrySetBool(ClimbingHash, false);
+            TrySetInteger(StanceHash, 0);
+            TryResetTrigger(HitHash); TryResetTrigger(FireHash); TryResetTrigger(ReloadHash);
+            TryResetTrigger(RadioHash); TryResetTrigger(SignalHash);
+            // The carry writer and DriveAimPose's hand state are both skipped while held, so refresh them once here.
+            UpdateCarryAnimation();
+            if (_aimPose != null)
+            {
+                _aimPose.SetHandState(CurrentHandOwner != BlacksiteHandOwner.Weapon, CarryClipHeld);
+                _aimPose.Drive(false, false, default, 0f, snap: true);
+            }
+            if (!UsesBaton && _animator.isInitialized && HasAnimatorState(StandingPatrolStateHash)
+                && !(_animator.GetCurrentAnimatorStateInfo(0).shortNameHash == StandingPatrolStateHash && !_animator.IsInTransition(0)))
+                _animator.CrossFadeInFixedTime(StandingPatrolStateHash, .2f, 0);
+            ReseatAnimationClock();
+            // Host: no in-place turn survives into the hold or out of it (PublishTurnAngleServer's reference is the
+            // facing request it reads, and the sample yaw ReseatAnimationClock reseats).
+            if (IsServerAuthority())
+            {
+                if (_turnAngle.Value != 0f) _turnAngle.Value = 0f;
+                _facingYawFrame = int.MinValue; _facingYawError = 0f;
+            }
+        }
+        // The writer's bookkeeping at rest, so neither the hold's frames nor the first frame after it sample a
+        // velocity, a yaw rate or a stale still clock from the pinning.
+        private void ReseatAnimationClock()
+        {
+            _lastPosition = transform.position;
+            _lastAnimationSampleTime = Time.time;
+            _lastAnimationYaw = transform.eulerAngles.y;
+            _smoothedPlanarVelocity = Vector3.zero;
+            _strollRawMoveX = _strollRawMoveZ = 0f;
+            _currentMoveSpeed = _normalizedMoveSpeed = 0f;
+            _unpresentedAnimationSeconds = 0f;
+            _stationarySince = Time.time;
+            _idleVariantStillSince = -1f;
         }
         internal void HideConsumedSoldier()
         {
             _monsterConsumed = true;
             EnableEnemyMesh(false, overrideDoNotSet: true, tamperWithMeshes: true);
             ApplyLifecyclePresentation("consumed");
+        }
+        /// <summary>
+        /// Y4NGZMonsters#346, every peer: the one owner of this peer's capture presentation. Two transports
+        /// claim it - a vanilla capture record on this peer (fed in event order by SyncVanillaMonsterClientRpc)
+        /// and the predator hold this peer presented (the NetworkVariable) - and a client can receive them in
+        /// either order, so neither begins or ends the capture itself. Each changes its own claim and calls
+        /// this: <see cref="BeginMonsterCapture"/> on the first claim, <see cref="EndMonsterCapture"/> when
+        /// the last one goes. Idempotent.
+        /// </summary>
+        internal void RefreshMonsterCapturePresentation()
+        {
+            bool claimed = _presentedPredatorHold.Stage == BlacksitePredatorHoldStage.Held || BlacksiteVanillaMonsters.HasCaptureRecord(this);
+            if (claimed && !_monsterCaptured) BeginMonsterCapture();
+            else if (!claimed && _monsterCaptured) EndMonsterCapture();
+        }
+        /// <summary>
+        /// Y4NGZMonsters#346, host: writes the predator hold and presents it here on this frame (the
+        /// change callback presents the same value again, which is a no-op). A despawning member is left alone.
+        /// </summary>
+        internal void SetPredatorHoldServer(ulong captorId, BlacksitePredatorHoldStage stage)
+        {
+            if (!IsServerAuthority() || NetworkObject == null || !NetworkObject.IsSpawned) return;
+            _predatorHold.Value = new BlacksitePredatorHold(captorId, stage);
+            ApplyPredatorHold(_predatorHold.Value);
+        }
+        private void OnPredatorHoldChanged(BlacksitePredatorHold previous, BlacksitePredatorHold current) => ApplyPredatorHold(current);
+        /// <summary>
+        /// Y4NGZMonsters#346, every peer: presents the replicated hold with the vanilla capture's own
+        /// presentation through <see cref="RefreshMonsterCapturePresentation"/>. Held claims the capture; None
+        /// or Consumed drops the claim, which ends it (a living member back on his floor and navmesh, a corpse
+        /// dropped and left visible) unless a vanilla capture record on this peer still names him. Consumed
+        /// hides the body first (<see cref="HideConsumedSoldier"/>), so that end never restores floor or navmesh.
+        /// Idempotent.
+        /// </summary>
+        private void ApplyPredatorHold(BlacksitePredatorHold hold)
+        {
+            BlacksitePredatorHold previous = _presentedPredatorHold;
+            if (previous.Equals(hold)) return;
+            _presentedPredatorHold = hold;
+            _hasPredatorPose = false;
+            if (hold.Stage == BlacksitePredatorHoldStage.Consumed) HideConsumedSoldier();
+            RefreshMonsterCapturePresentation();
+            if (BlacksiteDiagnostics.Enabled)
+                BlacksiteDiagnostics.Log("Monster", $"predator hold member={MemberIndex}, captor={hold.CaptorId}, stage={previous.Stage}->{hold.Stage}, dead={isEnemyDead || ReplicatedDead}.");
+        }
+        /// <summary>Y4NGZMonsters#346, every peer: the predator places the held body (BlacksiteMonsterPrey.PoseHeld).</summary>
+        internal void PosePredatorHold(Vector3 position, Quaternion rotation)
+        {
+            _predatorPosePosition = position;
+            _predatorPoseRotation = rotation;
+            _hasPredatorPose = true;
+            Navigator.PoseMonsterCapture(position, rotation, alignHead: false);
+        }
+        /// <summary>
+        /// Y4NGZMonsters#346, every peer, every frame beside <c>BlacksiteVanillaMonsters.PoseCapture</c>: the
+        /// predator's last placement again, after vanilla's client position chase in base.Update - which
+        /// runs again for a held corpse, because vanilla KillEnemy clears inSpecialAnimation - so nothing
+        /// in this member's frame moves the body off the predator before it places it anew.
+        /// </summary>
+        private void ReapplyPredatorPose()
+        {
+            if (_hasPredatorPose && PredatorHeld) Navigator.PoseMonsterCapture(_predatorPosePosition, _predatorPoseRotation, alignHead: false);
         }
         internal void ApplySpiderWebSlow() => _webSlowUntil = Time.time + .3f;
         private void EmitFootstepNoise()

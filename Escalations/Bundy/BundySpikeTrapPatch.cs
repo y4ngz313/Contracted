@@ -5,13 +5,11 @@ using Y4NGZCompany.Escalations.Bundy.AI;
 namespace Y4NGZCompany.Escalations.Bundy
 {
     /// <summary>
-    /// #318 -- spike roof traps used to delete Bundy. SpikeRoofTrap.OnTriggerStay calls
-    /// KillEnemyOnOwnerClient on any enemy whose type has canDie, and Bundy sets canDie so the ship
-    /// turret and the shotgun register on him. Vanilla KillEnemy then sets isEnemyDead, disables the
-    /// agent and drives animator parameters his controller does not have (Dead, KillEnemy), so the
-    /// result was a frozen walking corpse rather than a death -- and OnTriggerStay kept refiring it.
-    /// He has no death representation yet, so the slam is converted into damage plus a forced
-    /// knockdown instead (BundyAIBase.OnSpikeTrapSlam).
+    /// SpikeRoofTrap.OnTriggerStay calls KillEnemyOnOwnerClient on any enemy whose type has canDie,
+    /// every physics frame of the overlap, and Bundy sets canDie so the ship turret and the shotgun
+    /// register on him. His KillEnemy turns a kill into a bare knockdown; this patch turns the slam
+    /// into a registered hit plus the forced knockdown instead, one per slam per trap
+    /// (BundyAIBase.OnSpikeTrapSlam).
     /// </summary>
     [HarmonyPatch]
     internal static class BundySpikeTrapPatch

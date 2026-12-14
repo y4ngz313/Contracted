@@ -9,11 +9,7 @@ namespace Y4NGZCompany.Escalations.Bundy
     // so the runtime code and its .Value call sites are unchanged.
     public class BundyConfig
     {
-        public FixedSetting<int> ChainsawSpawnWeight;
         public FixedSetting<bool> DebugLogs;
-        public FixedSetting<bool> RuntimePerformanceTiming;
-        public FixedSetting<float> RuntimePerformanceReportSeconds;
-        public FixedSetting<float> RuntimePerformanceSlowCallMilliseconds;
         // Job 1: verbosity axis + per-workstream category reopeners, both under the DebugLogs master.
         public FixedSetting<int> LogVerbosity;
         public FixedSetting<bool> LogPerception;
@@ -22,12 +18,8 @@ namespace Y4NGZCompany.Escalations.Bundy
         public FixedSetting<bool> LogAnim;
         public FixedSetting<bool> LogAudio;
         public FixedSetting<bool> LogSiege;
-        public FixedSetting<bool> ChainsawStaticVisualTestMode;
         public FixedSetting<bool> ChainsawPinAccuRigHipTranslation;
-        public FixedSetting<bool> ChainsawAttackGripDiagnostics;
-        public FixedSetting<bool> ChainsawForceDisableAttackHandIK;
         public FixedSetting<bool> ChainsawDisableGenericGripSolver;
-        public FixedSetting<bool> ChainsawMaterialDiagnostics;
         public FixedSetting<float> ChainsawBodySkinTintR;
         public FixedSetting<float> ChainsawBodySkinTintG;
         public FixedSetting<float> ChainsawBodySkinTintB;
@@ -35,28 +27,12 @@ namespace Y4NGZCompany.Escalations.Bundy
         public FixedSetting<float> ChainsawHairTintG;
         public FixedSetting<float> ChainsawHairTintB;
         public FixedSetting<float> ChainsawArmElbowsOutDegrees;
-        public FixedSetting<float> ChainsawClavicleProtractLeftDegrees;
-        public FixedSetting<float> ChainsawClavicleProtractRightDegrees;
         public FixedSetting<bool> ChainsawLockLocomotionDirection;
         public FixedSetting<bool> ChainsawVelocityGatedIdleDemotion;
-        public FixedSetting<bool> ChainsawSquaredLocomotionClips;
-        public FixedSetting<bool> ChainsawFacingYawOffsetEnabled;
-        public FixedSetting<bool> ChainsawFacingYawOffsetAtSpine;
-        public FixedSetting<float> ChainsawFacingYawOffsetDegrees;
-        public FixedSetting<float> ChainsawFacingYawOffsetIdleDegrees;
-        public FixedSetting<float> ChainsawFacingYawOffsetSmoothingSeconds;
-        public FixedSetting<bool> ChainsawFootGroundingEnabled;
-        public FixedSetting<bool> ChainsawFootIKEnabled;
-        public FixedSetting<bool> ChainsawFootIKSlopeAlign;
-        public FixedSetting<float> ChainsawFootIKMaxLift;
         public FixedSetting<bool> ChainsawHeadAimEnabled;
         public FixedSetting<float> ChainsawHeadAimYawClampDegrees;
         public FixedSetting<float> ChainsawHeadAimPitchClampDegrees;
         public FixedSetting<float> ChainsawHeadAimSmoothingSeconds;
-        public FixedSetting<bool> ChainsawMaterialLowSpecTest;
-        public FixedSetting<bool> ChainsawMaterialNormalOffTest;
-        public FixedSetting<bool> ChainsawMaterialMatteSkinTest;
-        public FixedSetting<bool> ChainsawMaterialHeadMatchTest;
         public ConfigEntry<float> ChainsawWalkSpeed;
         public ConfigEntry<float> ChainsawRunSpeed;
         // Issue #205: the overhead sprint.
@@ -92,8 +68,6 @@ namespace Y4NGZCompany.Escalations.Bundy
         public FixedSetting<float> CombatManeuverArcStepDegrees;
         public FixedSetting<float> CombatManeuverArrivalHoldSeconds;
         public FixedSetting<float> ChainsawAttackVisualExitBlendSeconds;
-        public FixedSetting<float> ChainsawAttackVisualExitSwingThreshold;
-        public FixedSetting<float> ChainsawAttackVisualExitHeavyThreshold;
         public FixedSetting<float> RunThreshold;
         public FixedSetting<float> StopDistance;
         public FixedSetting<float> StrangerPingIntervalSeconds;
@@ -164,8 +138,6 @@ namespace Y4NGZCompany.Escalations.Bundy
         public FixedSetting<float> ProceduralFlinchIntensityScale;
         public FixedSetting<float> KnockdownDownPoseFraction;
         public FixedSetting<float> KnockdownGetUpSlowdown;
-        public FixedSetting<float> KnockdownHoldFallbackSeconds;
-        public FixedSetting<float> KnockdownMaxHoldSeconds;
         public ConfigEntry<float> KnockdownImmunitySeconds;
         public FixedSetting<float> KnockdownHoldAnimatorSpeed;
         public FixedSetting<float> KnockdownHoldMaxCreepFraction;
@@ -184,26 +156,13 @@ namespace Y4NGZCompany.Escalations.Bundy
         public FixedSetting<float> AttackCooldown;
         public FixedSetting<float> NonTargetInterruptRange;
         public FixedSetting<float> MultiAttackNearbyRange;
-        public FixedSetting<bool> ExperimentalChainsawRealPlayerFinishers;
-        public FixedSetting<bool> ExperimentalChainsawIdentityOverlays;
-        public FixedSetting<int> ChainsawFinisherPresentationMode;
-        public FixedSetting<bool> ChainsawFinisherVictimUsesInteractionsApi;
-        public ConfigEntry<int> ChainsawFinisherChancePercent;
         public ConfigEntry<bool> ChainsawFinisherUsesBloodFX;
-        public FixedSetting<float> PressUpThrowVictimOffsetX;
-        public FixedSetting<float> PressUpThrowVictimOffsetY;
-        public FixedSetting<float> PressUpThrowVictimOffsetZ;
-        public FixedSetting<float> PressUpThrowVictimEulerY;
         public FixedSetting<float> ChainsawFinisherVictimOffsetX;
         public FixedSetting<float> ChainsawFinisherVictimOffsetY;
         public FixedSetting<float> ChainsawFinisherVictimOffsetZ;
         public FixedSetting<float> ChainsawFinisherVictimYawOffset;
-        public FixedSetting<float> ChainsawFinisherVictimProxyScale;
         public FixedSetting<bool> ChainsawFinisherPairAlignment;
         public FixedSetting<float> ChainsawFinisherPairSeparation;
-        public FixedSetting<float> PressUpThrowCarryAnchorOffsetX;
-        public FixedSetting<float> PressUpThrowCarryAnchorOffsetY;
-        public FixedSetting<float> PressUpThrowCarryAnchorOffsetZ;
         public FixedSetting<bool> ChainsawSawStallCycle;
         public FixedSetting<bool> ChainsawSwingAudioModulation;
         public ConfigEntry<float> ChainsawLoopBaseVolume;
@@ -229,36 +188,31 @@ namespace Y4NGZCompany.Escalations.Bundy
         public FixedSetting<float> BundyVoiceOccludedCutoff;
         public FixedSetting<bool> BundyVoiceDistanceReverb;
         public FixedSetting<bool> BundyVoiceDistanceSpread;
-        public FixedSetting<bool> ChainsawAttackRevOneShot;
         public ConfigEntry<float> BundyVoiceVolume;
         // #761. One vanilla-friendly presentation switch: every vocal cue is silenced on this
         // client and a burlap sack is parented to the head bone. Client-local on purpose — it
         // is cosmetic, so each player keeps their own choice and no peer needs to agree.
         public ConfigEntry<bool> VanillaFriendlyStranger;
+        public ConfigEntry<bool> AllowBossPossession;
         public FixedSetting<float> BundyVoiceAnchorHeight;
-        public ConfigEntry<float> BundyFootstepVolume;
-        public FixedSetting<bool> BundyVanillaFootsteps;
         public FixedSetting<float> BundyHeavyGaitFootstepNoiseScale;
-        public FixedSetting<float> BundyHeavyGaitFootstepRangeScale;
         public FixedSetting<bool> BundyBloodLayer;
         public FixedSetting<float> BundyBloodLayerVolume;
         public FixedSetting<float> BundyBloodLayerGapSeconds;
-        public FixedSetting<bool> BundyMatchVanillaVoiceSpatial;
         public FixedSetting<bool> BundyDistanceAirAbsorption;
         public FixedSetting<bool> BundyAudioRangeExtension;
         public FixedSetting<float> ChainsawLoopMaxDistance;
         public FixedSetting<float> ChainsawLoopEscalatedMaxDistance;
-        public FixedSetting<float> BundyFootstepMaxDistance;
-        public FixedSetting<bool> BundyVanillaVoiceClipTest;
+
+        // #1702 S12: bumps on every SettingChanged or ConfigReloaded of the ConfigFile these entries are
+        // bound to (a config editor, a file reload), so BundyAIBase can cache its per-frame reads and
+        // re-read them only after a live edit. A FixedSetting written at runtime does NOT bump it.
+        private int _version;
+        internal int Version => _version;
 
         public BundyConfig(ConfigFile cfg)
         {
-            ChainsawSpawnWeight = FixedSetting.Of(0);
-
             DebugLogs = FixedSetting.Of(false);
-            RuntimePerformanceTiming = FixedSetting.Of(false);
-            RuntimePerformanceReportSeconds = FixedSetting.Of(10f);
-            RuntimePerformanceSlowCallMilliseconds = FixedSetting.Of(2f);
             LogVerbosity = FixedSetting.Of(1);
             LogPerception = FixedSetting.Of(false);
             LogMovement = FixedSetting.Of(false);
@@ -266,57 +220,31 @@ namespace Y4NGZCompany.Escalations.Bundy
             LogAnim = FixedSetting.Of(false);
             LogAudio = FixedSetting.Of(false);
             LogSiege = FixedSetting.Of(false);
-            ChainsawStaticVisualTestMode = FixedSetting.Of(false);
             ChainsawPinAccuRigHipTranslation = FixedSetting.Of(true);
-            // #716 F6: intentionally fixed. This is not a user-facing switch but a sub-selector
-            // *inside* the diagnostics surface: MaybeLogAttackGripDiagnostic already requires
-            // RigDiagnosticsEnabled (BundyLogGate: the DebugLogs master, which is itself fixed
-            // false above, plus Anim verbosity 2). Leaving it true means a developer who reopens
-            // DebugLogs gets the grip lines with it; binding it as a .cfg key would publish a
-            // control that can never produce output while the master is off.
-            ChainsawAttackGripDiagnostics = FixedSetting.Of(true);
-            // Renamed from ChainsawDisableAttackHandIK (#277): the old key was a no-op for its
-            // whole life, so existing config files persist its old default (true); binding the
-            // old name would silently force attack IK off on every pre-existing install now
-            // that the override is actually wired. A fresh key gets a fresh default.
-            ChainsawForceDisableAttackHandIK = FixedSetting.Of(false);
             ChainsawDisableGenericGripSolver = FixedSetting.Of(false);
-            ChainsawMaterialDiagnostics = FixedSetting.Of(false);
-            ChainsawBodySkinTintR = FixedSetting.Of(0.72f);
-            ChainsawBodySkinTintG = FixedSetting.Of(0.81f);
-            ChainsawBodySkinTintB = FixedSetting.Of(0.91f);
-            ChainsawArmElbowsOutDegrees = FixedSetting.Of(8f);
-            ChainsawClavicleProtractLeftDegrees = FixedSetting.Of(0f);
-            ChainsawClavicleProtractRightDegrees = FixedSetting.Of(0f);
+            ChainsawBodySkinTintR = FixedSetting.Of(1f);
+            ChainsawBodySkinTintG = FixedSetting.Of(1f);
+            ChainsawBodySkinTintB = FixedSetting.Of(1f);
+            ChainsawArmElbowsOutDegrees = FixedSetting.Of(BundyHandIkPolicy.DefaultElbowsOutDegrees);
             ChainsawLockLocomotionDirection = FixedSetting.Of(false);
             ChainsawVelocityGatedIdleDemotion = FixedSetting.Of(true);
-            ChainsawSquaredLocomotionClips = FixedSetting.Of(true);
-            ChainsawFacingYawOffsetEnabled = FixedSetting.Of(true);
-            ChainsawFacingYawOffsetAtSpine = FixedSetting.Of(true);
-            ChainsawFacingYawOffsetDegrees = FixedSetting.Of(-46f);
-            ChainsawFacingYawOffsetIdleDegrees = FixedSetting.Of(0f);
-            ChainsawFacingYawOffsetSmoothingSeconds = FixedSetting.Of(0.25f);
-            ChainsawFootGroundingEnabled = FixedSetting.Of(false);
-            ChainsawFootIKEnabled = FixedSetting.Of(false);
-            ChainsawFootIKSlopeAlign = FixedSetting.Of(true);
-            ChainsawFootIKMaxLift = FixedSetting.Of(0.45f);
             ChainsawHeadAimEnabled = FixedSetting.Of(true);
-            ChainsawHeadAimYawClampDegrees = FixedSetting.Of(60f);
-            ChainsawHeadAimPitchClampDegrees = FixedSetting.Of(25f);
-            ChainsawHeadAimSmoothingSeconds = FixedSetting.Of(0.2f);
+            ChainsawHeadAimYawClampDegrees = FixedSetting.Of(BundyHeadAimMath.DefaultYawClampDegrees);
+            ChainsawHeadAimPitchClampDegrees = FixedSetting.Of(BundyHeadAimMath.DefaultPitchClampDegrees);
+            ChainsawHeadAimSmoothingSeconds = FixedSetting.Of(BundyHeadAimMath.DefaultSmoothingSeconds);
             ChainsawHairTintR = FixedSetting.Of(0.70f);
             ChainsawHairTintG = FixedSetting.Of(0.85f);
             ChainsawHairTintB = FixedSetting.Of(1.00f);
-            ChainsawMaterialLowSpecTest = FixedSetting.Of(false);
-            ChainsawMaterialNormalOffTest = FixedSetting.Of(false);
-            ChainsawMaterialMatteSkinTest = FixedSetting.Of(false);
-            ChainsawMaterialHeadMatchTest = FixedSetting.Of(false);
 
             ChainsawWalkSpeed = cfg.Bind(ContractedConfigSections.TheStranger, "Walk Speed", 1.7f,
-                "Host only. The Stranger's walking speed. The walk animation is authored for the " +
-                "default; large changes make his feet slide.");
+                new ConfigDescription(
+                    "Host only. The Stranger's walking speed. The walk animation is authored for the " +
+                    "default; large changes make his feet slide.",
+                    new AcceptableValueRange<float>(0.5f, 6f)));
             ChainsawRunSpeed = cfg.Bind(ContractedConfigSections.TheStranger, "Run Speed", 4.25f,
-                "Host only. The Stranger's pursuit run speed. Values below 4.25 are raised at runtime.");
+                new ConfigDescription(
+                    "Host only. The Stranger's pursuit run speed. Values below 4.25 are raised at runtime.",
+                    new AcceptableValueRange<float>(4.25f, 10f)));
             ChainsawSprintSpeed = cfg.Bind(ContractedConfigSections.TheStranger, "Sprint Speed", 7.65f,
                 new ConfigDescription(
                     "Host only. Ground speed during the overhead chainsaw sprint. The sprint animation is " +
@@ -435,8 +363,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             StaggerKnockdownSlowdownStartFraction = FixedSetting.Of(0.5f);
             KnockdownDownPoseFraction = FixedSetting.Of(0.60f);
             KnockdownGetUpSlowdown = FixedSetting.Of(0.55f);
-            KnockdownHoldFallbackSeconds = FixedSetting.Of(2.6f);
-            KnockdownMaxHoldSeconds = FixedSetting.Of(6f);
             KnockdownImmunitySeconds = cfg.Bind(ContractedConfigSections.TheStranger, "Knockdown Immunity Seconds", 30f,
                 new ConfigDescription(
                     "Host only. After recovering from a knockdown The Stranger cannot be knocked down again " +
@@ -462,45 +388,22 @@ namespace Y4NGZCompany.Escalations.Bundy
             CombatManeuverMinWindowSeconds = FixedSetting.Of(0.55f);
             CombatManeuverArcStepDegrees = FixedSetting.Of(65f);
             CombatManeuverArrivalHoldSeconds = FixedSetting.Of(0.35f);
-            ChainsawAttackVisualExitBlendSeconds = FixedSetting.Of(0.04f);
-            ChainsawAttackVisualExitSwingThreshold = FixedSetting.Of(0.82f);
-            ChainsawAttackVisualExitHeavyThreshold = FixedSetting.Of(0.83f);
+            ChainsawAttackVisualExitBlendSeconds = FixedSetting.Of(BundyLocomotionSmoothing.DefaultAttackVisualExitBlendSeconds);
             FinisherAttackRange = FixedSetting.Of(2.75f);
             AttackCooldown = FixedSetting.Of(2.0f);
             NonTargetInterruptRange = FixedSetting.Of(8.0f);
             MultiAttackNearbyRange = FixedSetting.Of(3.25f);
-            // #716 F6: both intentionally fixed - they gate shipped finisher presentation, not
-            // diagnostics. "RealPlayerFinishers" is what makes the shipped presentation mode 0
-            // (ClonedPlayer) show the victim's own body; turning it off downgrades every chainsaw
-            // finisher to the authored placeholder proxy. "IdentityOverlays" is the equivalent
-            // selector for presentation mode 2 and is inert unless ChainsawFinisherPresentationMode
-            // is changed. Neither is a knob a player should be able to break the kill cam with.
-            ExperimentalChainsawRealPlayerFinishers = FixedSetting.Of(true);
-            ExperimentalChainsawIdentityOverlays = FixedSetting.Of(true);
-            ChainsawFinisherPresentationMode = FixedSetting.Of(0);
-            ChainsawFinisherVictimUsesInteractionsApi = FixedSetting.Of(true);
-            ChainsawFinisherChancePercent = cfg.Bind(ContractedConfigSections.TheStranger, "Finisher Chance Percent", 75,
-                new ConfigDescription(
-                    "Host only. Percent chance that a qualifying kill becomes a chainsaw finisher " +
-                    "instead of a plain basic-attack kill.",
-                    new AcceptableValueRange<int>(0, 100)));
             ChainsawFinisherUsesBloodFX = cfg.Bind(ContractedConfigSections.TheStranger, "Finisher Uses BloodFX", true,
-                "Routes the chainsaw finisher's gore through BloodVFX (HDRP decals and authored " +
+                "Client only. Routes the chainsaw finisher's gore through BloodVFX (HDRP decals and authored " +
                 "particles) when that mod is installed. Turn off to use the legacy particle spray.");
-            PressUpThrowVictimOffsetX = FixedSetting.Of(0f);
-            PressUpThrowVictimOffsetY = FixedSetting.Of(0f);
-            PressUpThrowVictimOffsetZ = FixedSetting.Of(0f);
-            PressUpThrowVictimEulerY = FixedSetting.Of(0f);
+            // Authored human-scale pair-frame X; runtime multiplies it by Bundy's rig scale.
             ChainsawFinisherVictimOffsetX = FixedSetting.Of(0f);
             ChainsawFinisherVictimOffsetY = FixedSetting.Of(0f);
+            // Authored human-scale pair-frame Z; runtime multiplies it by Bundy's rig scale.
             ChainsawFinisherVictimOffsetZ = FixedSetting.Of(1.15f);
             ChainsawFinisherVictimYawOffset = FixedSetting.Of(180f);
-            ChainsawFinisherVictimProxyScale = FixedSetting.Of(1.75f);
             ChainsawFinisherPairAlignment = FixedSetting.Of(true);
             ChainsawFinisherPairSeparation = FixedSetting.Of(1.25f);
-            PressUpThrowCarryAnchorOffsetX = FixedSetting.Of(0f);
-            PressUpThrowCarryAnchorOffsetY = FixedSetting.Of(0.46f);
-            PressUpThrowCarryAnchorOffsetZ = FixedSetting.Of(0.56f);
             ChainsawSawStallCycle = FixedSetting.Of(true);
             SawStallRecoveryGraceSeconds = FixedSetting.Of(1.5f);
             SearchChatterActiveIntervalSeconds = FixedSetting.Of(13.5f);
@@ -508,7 +411,7 @@ namespace Y4NGZCompany.Escalations.Bundy
             ChainsawSwingAudioModulation = FixedSetting.Of(true);
             ChainsawLoopBaseVolume = cfg.Bind(ContractedConfigSections.TheStranger, "Chainsaw Volume", 0.65f,
                 new ConfigDescription(
-                    "Base playback volume for the chainsaw engine loop. The resting loop sits at this level " +
+                    "Client only. Base playback volume for the chainsaw engine loop. The resting loop sits at this level " +
                     "and swings/contact swell above it toward 1.0.",
                     new AcceptableValueRange<float>(0.3f, 1f)));
             ChainsawNearFieldLayer = FixedSetting.Of(true);
@@ -527,28 +430,22 @@ namespace Y4NGZCompany.Escalations.Bundy
             ChainsawTauntLoopOscillation = FixedSetting.Of(true);
             BundyTauntStompFootsteps = FixedSetting.Of(true);
             BundyTauntStompVolumeScale = FixedSetting.Of(1.35f);
-            ChainsawAttackRevOneShot = FixedSetting.Of(true);
             BundyVoiceVolume = cfg.Bind(ContractedConfigSections.TheStranger, "Voice Volume", 0.75f,
                 new ConfigDescription(
-                    "Playback volume for The Stranger's voicelines.",
+                    "Client only. Playback volume for The Stranger's voicelines.",
                     new AcceptableValueRange<float>(0f, 1f)));
             VanillaFriendlyStranger = cfg.Bind(ContractedConfigSections.TheStranger, "Vanilla-Friendly Stranger", true,
-                "Vanilla-friendly presentation: The Stranger never speaks (every voiceline is muted on this " +
-                "client) and uses the withered employee suit and damaged mask. If its optional body bundle is " +
-                "unavailable, he wears the existing sack instead. Chainsaw, footstep and hit audio are unchanged. " +
+                "Client only. Vanilla-friendly presentation: The Stranger never speaks (every voiceline is muted on this " +
+                "client) and uses the withered employee suit and damaged mask. If the body cannot be " +
+                "fitted to him, he wears the existing sack instead. Chainsaw, footstep and hit audio are unchanged. " +
                 "Turn off for the original voiced appearance. Applies per player; takes effect on the next spawn.");
+            AllowBossPossession = cfg.Bind(ContractedConfigSections.TheStranger, "Allow Boss Possession", true,
+                "Host only. Allows dead Afterlife players to possess The Stranger. Turn off to keep The Stranger AI-only.");
             BundyVoiceAnchorHeight = FixedSetting.Of(1.7f);
-            BundyFootstepVolume = cfg.Bind(ContractedConfigSections.TheStranger, "Footstep Volume", 0.9f,
-                new ConfigDescription(
-                    "Playback volume for The Stranger's footsteps.",
-                    new AcceptableValueRange<float>(0f, 1f)));
-            BundyVanillaFootsteps = FixedSetting.Of(true);
             BundyHeavyGaitFootstepNoiseScale = FixedSetting.Of(1.75f);
-            BundyHeavyGaitFootstepRangeScale = FixedSetting.Of(1.5f);
             BundyBloodLayer = FixedSetting.Of(true);
             BundyBloodLayerVolume = FixedSetting.Of(0.45f);
             BundyBloodLayerGapSeconds = FixedSetting.Of(0.06f);
-            BundyMatchVanillaVoiceSpatial = FixedSetting.Of(false);
             BundyDistanceAirAbsorption = FixedSetting.Of(true);
             BundyAudioRangeExtension = FixedSetting.Of(true);
             ChainsawLoopMaxDistance = FixedSetting.Of(60f);
@@ -559,8 +456,9 @@ namespace Y4NGZCompany.Escalations.Bundy
             BundyVoiceOutdoorVolumeScale = FixedSetting.Of(1.3f);
             BundyVoiceDistanceReverb = FixedSetting.Of(true);
             BundyVoiceDistanceSpread = FixedSetting.Of(true);
-            BundyFootstepMaxDistance = FixedSetting.Of(35f);
-            BundyVanillaVoiceClipTest = FixedSetting.Of(false);
+
+            cfg.SettingChanged += (_, __) => _version++;
+            cfg.ConfigReloaded += (_, __) => _version++;
         }
     }
 }

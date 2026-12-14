@@ -1,3 +1,4 @@
+using System;
 using System.Globalization;
 using System.Text;
 
@@ -63,6 +64,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const double AttributionShare = 0.5d;
         /// <summary>#1305: closed frame time per cost line.</summary>
         internal const double CostWindowMilliseconds = 10000d;
+        /// <summary>#1433 S2: [UAT] write time the tracer's sink spends per frame.</summary>
+        internal const double UatFlushBudgetMilliseconds = 0.5d;
+        /// <summary>#1433 S2: [UAT] lines the sink writes per frame, whichever of this and the budget comes first.</summary>
+        internal const int UatFlushMaxLines = 16;
+        /// <summary>#1433 S2: [UAT] lines the sink holds; past it the oldest held line is dropped.</summary>
+        internal const int UatBufferCapacity = 1024;
         internal const int ScopeCount = 22;
         private const int MaxDepth = 8;
 
@@ -242,6 +249,107 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _physicsQueries = 0;
             _uatLines = 0;
             _soldiers = _animatorLayers = _shadowLights = _agents = _skinnedRenderers = 0;
+        }
+    }
+
+    /// <summary>
+    /// #1433 S2: the [UAT] lines the hitch tracer holds and writes under a per-frame budget. The
+    /// sink used to write every line synchronously, 0.95-5.2 ms a line at 54 lines/s, so the
+    /// diagnostics were the hitch they measured. Unity-free so the regression suite drives it
+    /// with a synthetic clock. It counts nothing for the census: the line was counted when it was
+    /// produced, so a line this ring later drops still counts.
+    /// </summary>
+    internal sealed class BlacksiteUatSink
+    {
+        private struct Entry
+        {
+            internal string Area;
+            internal float Time;
+            internal string Message;
+        }
+
+        private readonly Entry[] _ring;
+        // The oldest held line; the ring holds _count lines from here on.
+        private int _head;
+        private int _count;
+        // Lines dropped since the last flush wrote its dropped= line.
+        private int _dropped;
+
+        internal BlacksiteUatSink(int capacity)
+        {
+            _ring = new Entry[capacity];
+        }
+
+        internal int Count => _count;
+
+        /// <summary>Holds one line; a full ring drops its oldest line for it.</summary>
+        internal void Add(string area, float time, string message)
+        {
+            if (_count == _ring.Length)
+            {
+                // The oldest slot is also the next free one: overwrite it and move the oldest on.
+                _ring[_head] = new Entry { Area = area, Time = time, Message = message };
+                _head = _head + 1 == _ring.Length ? 0 : _head + 1;
+                _dropped++;
+                return;
+            }
+            int tail = _head + _count;
+            if (tail >= _ring.Length) tail -= _ring.Length;
+            _ring[tail] = new Entry { Area = area, Time = time, Message = message };
+            _count++;
+        }
+
+        /// <summary>
+        /// Writes the dropped= line if lines were dropped, then held lines oldest first until
+        /// <paramref name="maxLines"/> writes happened or <paramref name="budgetTicks"/> of
+        /// <paramref name="clock"/> have passed since the call began. The first held line is
+        /// written whatever the budget says, so a backlog always drains. Returns the writes.
+        /// </summary>
+        internal int Flush(Action<string> write, Func<long> clock, long budgetTicks, int maxLines, float now)
+        {
+            if (_count == 0 && _dropped == 0) return 0;
+            long start = clock();
+            int writes = WriteDropped(write, now);
+            for (int held = 0; _count > 0; held++)
+            {
+                if (held > 0 && BudgetSpent(writes, maxLines, start, clock, budgetTicks)) break;
+                write(Dequeue());
+                writes++;
+            }
+            return writes;
+        }
+
+        /// <summary>Writes the dropped= line and every held line, oldest first, with no budget.</summary>
+        internal void FlushAll(Action<string> write, float now)
+        {
+            WriteDropped(write, now);
+            while (_count > 0) write(Dequeue());
+        }
+
+        /// <summary>The text of one [UAT] line, exactly as the sink has always printed it.</summary>
+        internal static string Format(string area, float time, string message)
+            => $"[MoonContracts.Blacksite][UAT][{area}] t={time:0.00} {message}";
+
+        private static bool BudgetSpent(int writes, int maxLines, long start, Func<long> clock, long budgetTicks)
+            => writes >= maxLines || clock() - start >= budgetTicks;
+
+        private int WriteDropped(Action<string> write, float now)
+        {
+            if (_dropped == 0) return 0;
+            string line = Format("Sink", now, "dropped=" + _dropped);
+            _dropped = 0;
+            write(line);
+            return 1;
+        }
+
+        // Dequeued before it is written, and its slot cleared so the ring keeps no string alive.
+        private string Dequeue()
+        {
+            Entry entry = _ring[_head];
+            _ring[_head] = default;
+            _head = _head + 1 == _ring.Length ? 0 : _head + 1;
+            _count--;
+            return Format(entry.Area, entry.Time, entry.Message);
         }
     }
 }

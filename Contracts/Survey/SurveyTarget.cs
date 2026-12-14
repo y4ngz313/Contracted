@@ -7,7 +7,9 @@ namespace Y4NGZCompany.Contracts.Survey
         internal string Label;
         internal Vector3 Position;
         internal float Radius;
-        internal float FloorY;
-        internal bool Placed;
+        internal float FloorY => Position.y;
+        internal ulong BeaconId;
+        internal Vector3 DropPosition;
+        internal bool Placed => BeaconId != ulong.MaxValue;
     }
 }

@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // #874: the deployed cargo container, the lip-drop landing, the passage corridor out of the
@@ -119,23 +120,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (corners == null || corners.Length < 2) return false;
             Quaternion inverse = Quaternion.Inverse(rotation);
             for (int i = 1; i < corners.Length; i++)
-                if (SegmentCrossesBox(inverse * (corners[i - 1] - center), inverse * (corners[i] - center), half)) return true;
+                if (PlanGeometry.SegmentCrossesBox(inverse * (corners[i - 1] - center), inverse * (corners[i] - center), half)) return true;
             return false;
-        }
-        // A slab test in the box's own XZ plane. Height is ignored on purpose: every corner is a
-        // floor point and the swept body stands taller than the crate, so any plan overlap is a hit.
-        private static bool SegmentCrossesBox(Vector3 a, Vector3 b, Vector3 half)
-        {
-            float t0 = 0f, t1 = 1f;
-            return Slab(a.x, b.x - a.x, half.x, ref t0, ref t1) && Slab(a.z, b.z - a.z, half.z, ref t0, ref t1);
-        }
-        private static bool Slab(float origin, float delta, float half, ref float t0, ref float t1)
-        {
-            if (Mathf.Abs(delta) < 1e-6f) return Mathf.Abs(origin) <= half;
-            float near = (-half - origin) / delta, far = (half - origin) / delta;
-            if (near > far) { float swap = near; near = far; far = swap; }
-            t0 = Mathf.Max(t0, near); t1 = Mathf.Min(t1, far);
-            return t0 <= t1;
         }
 
         // The hover cache and the soldiers use this one touchdown. They occupy it in sequence:

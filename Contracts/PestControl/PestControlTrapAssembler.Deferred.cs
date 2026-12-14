@@ -88,29 +88,41 @@ namespace Y4NGZCompany.Contracts.PestControl
             int index = 0;
             int frames = 0;
             double cpuMilliseconds = 0d;
-            while (queue != null && index < queue.Count)
+            try
             {
-                long sliceStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                while (index < queue.Count)
+                while (queue != null && index < queue.Count)
                 {
-                    InstantiateDeferredArtPart(queue[index]);
-                    index++;
-                    if (ElapsedDeferredMilliseconds(sliceStarted) >= DeferredBuildMillisecondsPerFrame)
-                        break;
-                }
+                    long sliceStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    while (index < queue.Count)
+                    {
+                        try
+                        {
+                            InstantiateDeferredArtPart(queue[index]);
+                        }
+                        catch (System.Exception e)
+                        {
+                            ContractsBootstrap.Log?.LogWarning(
+                                $"[MoonContracts.PestControl] Deferred art part '{queue[index].PartName}' failed to instantiate: {e.GetType().Name}: {e.Message}");
+                        }
+                        index++;
+                        if (ElapsedDeferredMilliseconds(sliceStarted) >= DeferredBuildMillisecondsPerFrame)
+                            break;
+                    }
 
-                cpuMilliseconds += ElapsedDeferredMilliseconds(sliceStarted);
-                frames++;
-                yield return null;
+                    cpuMilliseconds += ElapsedDeferredMilliseconds(sliceStarted);
+                    frames++;
+                    yield return null;
+                }
+            }
+            finally
+            {
+                // A6-F8: always strip kit colliders and release the lever lock even if a part threw
+                // or the coroutine stopped cleanly, so the lever is never permanently wedged.
+                StripArtKitColliders(authoredRoot, keptColliders);
+                StripArtKitColliders(externalLights, keptColliders);
+                preview?.CompleteDeferredAssembly();
             }
 
-            // One walk for the whole rig instead of one per part. The code-owned colliders - the
-            // standable deck, the four fence seals, the lever's interact box and its scan sphere -
-            // are the only ones that survive; everything the art kit brought with it goes.
-            StripArtKitColliders(authoredRoot, keptColliders);
-            StripArtKitColliders(externalLights, keptColliders);
-
-            preview?.CompleteDeferredAssembly();
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts.PestControl] Authored trap art assembled across {frames} sliced frame(s): " +
                 $"parts={(queue != null ? queue.Count : 0)}, cpuMs={cpuMilliseconds:F2}.");

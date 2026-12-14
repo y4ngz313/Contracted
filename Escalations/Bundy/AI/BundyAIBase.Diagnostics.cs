@@ -1,194 +1,17 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
-using UnityEngine.AI;
 
 namespace Y4NGZCompany.Escalations.Bundy.AI;
 
 public abstract partial class BundyAIBase
 {
-    private void LogFacingProbe(string context)
-    {
-        if (!ShouldLog(BundyLogCategory.Anim, 2))
-            return;
-
-        bool isOwnerPath = context.IndexOf("owner", StringComparison.OrdinalIgnoreCase) >= 0;
-        float nextAt = isOwnerPath ? _nextFacingProbeAt : _nextFacingProbeClientAt;
-        if (Time.time < nextAt)
-            return;
-
-        if (isOwnerPath)
-            _nextFacingProbeAt = Time.time + 2f;
-        else
-            _nextFacingProbeClientAt = Time.time + 2f;
-
-        try
-        {
-            Vector3 rootPos = transform.position;
-            Vector3 rootFwd = transform.forward;
-            float rootYaw = transform.eulerAngles.y;
-            bool actionLocked = IsActionLocked();
-            bool pairedRootLock = _pairedActionRootLockActive;
-
-            string agentEnabled = "<n/a>", agentOnNavMesh = "<n/a>", agentUpdatePos = "<n/a>";
-            string agentUpdateRot = "<n/a>", agentStopped = "<n/a>";
-            string agentVel = "<n/a>", agentDesVel = "<n/a>";
-            float agentVelMag = -1f;
-            float agentVelYaw = 0f, agentDesVelYaw = 0f;
-            if (agent != null)
-            {
-                agentEnabled = agent.enabled.ToString();
-                agentOnNavMesh = (agent.enabled && agent.isOnNavMesh).ToString();
-                agentUpdatePos = agent.updatePosition.ToString();
-                agentUpdateRot = agent.updateRotation.ToString();
-                agentStopped = agent.isStopped.ToString();
-                agentVel = FormatVector(agent.velocity);
-                agentVelMag = agent.velocity.magnitude;
-                if (agent.velocity.sqrMagnitude > 0.0001f)
-                    agentVelYaw = Quaternion.LookRotation(agent.velocity.normalized, Vector3.up).eulerAngles.y;
-                agentDesVel = FormatVector(agent.desiredVelocity);
-                if (agent.desiredVelocity.sqrMagnitude > 0.0001f)
-                    agentDesVelYaw = Quaternion.LookRotation(agent.desiredVelocity.normalized, Vector3.up).eulerAngles.y;
-            }
-
-            string visualFwd = "<n/a>", visualLocalPos = "<n/a>", visualLocalRot = "<n/a>";
-            float visualWorldYaw = 0f;
-            if (creatureAnimator != null)
-            {
-                visualFwd = FormatVector(creatureAnimator.transform.forward);
-                visualWorldYaw = creatureAnimator.transform.eulerAngles.y;
-                visualLocalPos = FormatVector(creatureAnimator.transform.localPosition);
-                visualLocalRot = FormatVector(creatureAnimator.transform.localEulerAngles);
-            }
-
-            string clip = "<n/a>", stateHash = "<n/a>", motionInt = "<n/a>";
-            if (creatureAnimator != null && creatureAnimator.runtimeAnimatorController != null && creatureAnimator.layerCount > 0)
-            {
-                try
-                {
-                    AnimatorClipInfo[] ci = creatureAnimator.GetCurrentAnimatorClipInfo(0);
-                    if (ci != null && ci.Length > 0 && ci[0].clip != null)
-                        clip = ci[0].clip.name;
-                    stateHash = creatureAnimator.GetCurrentAnimatorStateInfo(0).shortNameHash.ToString();
-                    motionInt = ReadAnimatorInteger(creatureAnimator, BundyAnimatorParams.MotionState);
-                }
-                catch { }
-            }
-
-            float huntDist = -1f, huntAngle = 0f;
-            try
-            {
-                PlayerControllerB huntTarget = GetCurrentHuntTarget();
-                if (IsLivingPlayer(huntTarget))
-                {
-                    huntDist = Vector3.Distance(transform.position, huntTarget.transform.position);
-                    Vector3 dir = (huntTarget.transform.position - transform.position).normalized;
-                    huntAngle = Vector3.SignedAngle(transform.forward, dir, Vector3.up);
-                }
-            }
-            catch { }
-
-            float localDist = -1f, localAngle = 0f;
-            try
-            {
-                PlayerControllerB localPlayer =
-                    GameNetworkManager.Instance?.localPlayerController ??
-                    StartOfRound.Instance?.localPlayerController;
-                if (IsLivingPlayer(localPlayer))
-                {
-                    localDist = Vector3.Distance(transform.position, localPlayer.transform.position);
-                    Vector3 dir = (localPlayer.transform.position - transform.position).normalized;
-                    localAngle = Vector3.SignedAngle(transform.forward, dir, Vector3.up);
-                }
-            }
-            catch { }
-
-            LogDiagnostic(
-                $"BundyFacingProbe[{context}] t={Time.time:F2}: IsOwner={IsOwner}, IsServer={IsServer}, isDead={isEnemyDead}, " +
-                $"rootPos={FormatVector(rootPos)}, rootFwd={FormatVector(rootFwd)}, rootYaw={rootYaw:F1}, " +
-                $"actionLocked={actionLocked}, pairedRootLock={pairedRootLock}, " +
-                $"agentEnabled={agentEnabled}, agentOnNavMesh={agentOnNavMesh}, agentUpdatePos={agentUpdatePos}, " +
-                $"agentUpdateRot={agentUpdateRot}, agentStopped={agentStopped}, " +
-                $"agentVel={agentVel}, agentVelMag={agentVelMag:F2}, agentVelYaw={agentVelYaw:F1}, " +
-                $"agentDesVel={agentDesVel}, agentDesVelYaw={agentDesVelYaw:F1}, " +
-                $"visualFwd={visualFwd}, visualWorldYaw={visualWorldYaw:F1}, " +
-                $"visualLocalPos={visualLocalPos}, visualLocalRot={visualLocalRot}, " +
-                $"clip={clip}, stateHash={stateHash}, motionInt={motionInt}, " +
-                $"huntDist={huntDist:F2}, huntAngle={huntAngle:F1}, " +
-                $"localPlayerDist={localDist:F2}, localPlayerAngle={localAngle:F1}");
-        }
-        catch (Exception e)
-        {
-            LogDiagnostic($"BundyFacingProbe[{context}] exception: {e.GetType().Name}: {e.Message}");
-        }
-    }
-
-    private void LogMotionStateChangeDiagnostics(int requestedMotionState)
-    {
-        // Job 1: animator-parameter readback on every locomotion state change (122 lines in run 5).
-        if (!ShouldLog(BundyLogCategory.Anim, 2))
-            return;
-
-        if (creatureAnimator == null)
-            return;
-
-        try
-        {
-            Animator animator = creatureAnimator;
-            string parameterValue = ReadAnimatorInteger(animator, BundyAnimatorParams.MotionState);
-            string stateLine = "layer0=<unavailable>";
-            string currentClips = "currentClips=<unavailable>";
-            string nextClips = "nextClips=<not-in-transition>";
-
-            if (animator.runtimeAnimatorController == null)
-            {
-                stateLine = "controller=<null>";
-                currentClips = "currentClips=<no-controller>";
-            }
-            else if (animator.layerCount <= 0)
-            {
-                stateLine = $"layerCount={animator.layerCount}";
-                currentClips = "currentClips=<no-layers>";
-            }
-            else
-            {
-                AnimatorStateInfo current = animator.GetCurrentAnimatorStateInfo(0);
-                bool inTransition = animator.IsInTransition(0);
-                stateLine =
-                    $"currentShortHash={current.shortNameHash}, currentFullHash={current.fullPathHash}, " +
-                    $"normalizedTime={current.normalizedTime:F3}, inTransition={inTransition}";
-
-                if (inTransition)
-                {
-                    AnimatorStateInfo next = animator.GetNextAnimatorStateInfo(0);
-                    stateLine += $", nextShortHash={next.shortNameHash}, nextFullHash={next.fullPathHash}";
-                    nextClips = "nextClips=" + FormatClipInfo(animator.GetNextAnimatorClipInfo(0));
-                }
-
-                currentClips = "currentClips=" + FormatClipInfo(animator.GetCurrentAnimatorClipInfo(0));
-            }
-
-            LogDiagnostic(
-                $"MotionState diagnostics requested={requestedMotionState}, parameterAfterSet={parameterValue}, " +
-                $"{stateLine}, {currentClips}, {nextClips}, animatorSpeed={animator.speed:F3}, " +
-                $"updateMode={animator.updateMode}, cullingMode={animator.cullingMode}, " +
-                $"applyRootMotion={animator.applyRootMotion}");
-        }
-        catch (Exception e)
-        {
-            LogDiagnostic($"MotionState diagnostics exception: {e.GetType().Name}: {e.Message}");
-        }
-    }
-
     private static int PickNoRepeatIndex(int count, int lastValue)
     {
         if (count <= 1)
@@ -199,36 +22,6 @@ public abstract partial class BundyAIBase
             picked = (picked + 1) % count;
 
         return picked;
-    }
-
-    private static string ReadAnimatorInteger(Animator animator, string parameterName)
-    {
-        try
-        {
-            return animator.GetInteger(parameterName).ToString();
-        }
-        catch (Exception e)
-        {
-            return "<error:" + e.GetType().Name + ">";
-        }
-    }
-
-    private static string FormatClipInfo(AnimatorClipInfo[] clipInfos)
-    {
-        if (clipInfos == null)
-            return "<null>";
-
-        if (clipInfos.Length == 0)
-            return "count=0";
-
-        var parts = new List<string>(clipInfos.Length);
-        for (int i = 0; i < clipInfos.Length; i++)
-        {
-            AnimationClip clip = clipInfos[i].clip;
-            parts.Add($"{i}:{ObjectName(clip)}@{clipInfos[i].weight:F3}");
-        }
-
-        return $"count={clipInfos.Length} [{string.Join(", ", parts)}]";
     }
 
     private static string FormatAnimatorIdentity(Animator animator)
@@ -245,62 +38,6 @@ public abstract partial class BundyAIBase
             $"updateMode={animator.updateMode}, cullingMode={animator.cullingMode}, applyRootMotion={animator.applyRootMotion}";
     }
 
-    private static string FormatAnimatorSnapshot(Animator animator)
-    {
-        if (animator == null)
-            return "<null>";
-
-        try
-        {
-            string controller = animator.runtimeAnimatorController != null
-                ? animator.runtimeAnimatorController.name
-                : "<null>";
-            if (animator.runtimeAnimatorController == null || animator.layerCount <= 0)
-            {
-                return
-                    $"name='{animator.name}', controller='{controller}', controllerNull={animator.runtimeAnimatorController == null}, " +
-                    $"enabled={animator.enabled}, layers={animator.layerCount}";
-            }
-
-            AnimatorStateInfo current = animator.GetCurrentAnimatorStateInfo(0);
-            bool inTransition = animator.IsInTransition(0);
-            string currentClips = FormatClipInfo(animator.GetCurrentAnimatorClipInfo(0));
-            string nextClips = inTransition ? FormatClipInfo(animator.GetNextAnimatorClipInfo(0)) : "<not-in-transition>";
-            return
-                $"name='{animator.name}', controller='{controller}', controllerNull={animator.runtimeAnimatorController == null}, " +
-                $"enabled={animator.enabled}, stateShortHash={current.shortNameHash}, stateFullHash={current.fullPathHash}, " +
-                $"normalizedTime={current.normalizedTime:F3}, inTransition={inTransition}, currentClips={currentClips}, nextClips={nextClips}";
-        }
-        catch (Exception e)
-        {
-            return $"<snapshot-error:{e.GetType().Name}:{e.Message}>";
-        }
-    }
-
-    private static string FormatPairedActionCatalogSummary(string actionId)
-    {
-        if (string.IsNullOrEmpty(actionId))
-            return "action=<none>";
-
-        if (!BundyPairedActionCatalog.TryGet(actionId, out BundyPairedActionDefinition action) || action == null)
-            return $"action='{actionId}' missing";
-
-        string attacker = action.attackerSequence != null && action.attackerSequence.Length > 0
-            ? string.Join(" -> ", action.attackerSequence)
-            : "<empty>";
-        string victim = action.victimSequence != null && action.victimSequence.Length > 0
-            ? string.Join(" -> ", action.victimSequence)
-            : "<empty>";
-        string victimIds = action.victimClipIds != null && action.victimClipIds.Length > 0
-            ? string.Join(" -> ", action.victimClipIds)
-            : "<empty>";
-
-        return
-            $"action='{actionId}', attackerSequence=[{attacker}], attackerDuration={action.attackerDuration:F2}s, " +
-            $"victimSequence=[{victim}], victimClipIds=[{victimIds}], victimDuration={action.victimDuration:F2}s, " +
-            $"duration={action.duration:F2}s, damageClipIndex={action.damageClipIndex}, damageNormalizedTime={action.damageNormalizedTime:F3}";
-    }
-
     private string GetCurrentAnimatorStateName()
     {
         if (creatureAnimator == null || creatureAnimator.runtimeAnimatorController == null || creatureAnimator.layerCount <= 0)
@@ -315,54 +52,6 @@ public abstract partial class BundyAIBase
             return $"{clipName} hash={stateHash} t={normTime:F2}";
         }
         catch { return "<error>"; }
-    }
-
-    private static string TurnIndexName(int turnIndex)
-    {
-        switch (turnIndex)
-        {
-            case BundyAnimatorParams.TurnLeft90: return "Left90";
-            case BundyAnimatorParams.TurnRight90: return "Right90";
-            case BundyAnimatorParams.Turn180: return "Turn180";
-            default: return "Unknown";
-        }
-    }
-
-    private float _nextTurnClipDiagnosticLogAt;
-
-    private void LogTurnClipDiagnostics()
-    {
-        if (!ShouldLog(BundyLogCategory.Anim, 2))
-            return;
-
-        if (Time.time < _nextTurnClipDiagnosticLogAt)
-            return;
-
-        PlayerControllerB huntTarget = GetCurrentHuntTarget();
-        if (!IsLivingPlayer(huntTarget) || IsActionLocked())
-            return;
-
-        float distance = Vector3.Distance(transform.position, huntTarget.transform.position);
-        if (distance <= StopDistance || distance > TurnClipMaxDistance)
-            return;
-
-        _nextTurnClipDiagnosticLogAt = Time.time + 0.5f;
-
-        Vector3 dir = huntTarget.transform.position - transform.position;
-        dir.y = 0f;
-        float yaw = Vector3.SignedAngle(transform.forward, dir.normalized, Vector3.up);
-        string stateName = GetCurrentAnimatorStateName();
-        int motionState = creatureAnimator != null ? creatureAnimator.GetInteger(BundyAnimatorParams.MotionState) : -1;
-        bool manualFacing = UsesManualTargetFacing && agent != null && !agent.updateRotation;
-        bool inTurnState = stateName.IndexOf("Turn", StringComparison.OrdinalIgnoreCase) >= 0;
-
-        // #716 F3: through the Bundy writer (which now carries the DebugLogs master) instead of
-        // UnityEngine.Debug; WriteInfoLine supplies the same [VariantName] prefix.
-        WriteInfoLine(
-            $"TURN_DIAG: yaw={yaw:F1}, dist={distance:F2}, " +
-            $"animState={stateName}, motionState={motionState}({MotionStateName(motionState)}), " +
-            $"manualFacing={manualFacing}, inTurnState={inTurnState}, " +
-            $"nextTurnAllowed={(_nextTurnClipAllowedAt > Time.time ? _nextTurnClipAllowedAt - Time.time : 0f):F2}s");
     }
 
     private static string MotionStateName(int motionState)
@@ -426,9 +115,11 @@ public abstract partial class BundyAIBase
         try { victim.DropBlood(Vector3.down, true, false); } catch { }
     }
 
-    // Runs on ALL clients (via KillFinisherVictimClientRpc → KillLocalVictim)
-    // so every player sees the body decals + particle burst.
-    private static void ApplyFinisherBloodVisuals(PlayerControllerB victim, BundyAIBase bundy, int bodyIndex)
+    // Runs on ALL clients, #1702 S11 from each client's own finisher timeline at the blood onset (or
+    // the kill's 'no blood yet' fallback), so every player sees the body decals + the wound.
+    // bursts=false is a client that reached the onset late, before the kill (a mid-cut join): the
+    // sustained wound opens, but the onset's one-shot bursts are not replayed out of step.
+    private static void ApplyFinisherBloodVisuals(PlayerControllerB victim, BundyAIBase bundy, int bodyIndex, bool bursts)
     {
         if (victim == null || victim.isPlayerDead)
             return;
@@ -436,14 +127,14 @@ public abstract partial class BundyAIBase
         try { victim.AddBloodToBody(); } catch { }
         try { victim.AddBloodToBody(); } catch { }
         try { victim.bleedingHeavily = true; } catch { }
-        PlayBloodStreamEffect(victim, bundy, bodyIndex);
+        PlayBloodStreamEffect(victim, bundy, bodyIndex, bursts);
     }
 
     // #322: the during-cut gore is the BloodFX wound chute (HDRP decals + the authored pooled
     // particle prefabs), emitted OUTWARD from the blade contact point and tracking the pair for the
     // length of the cut. The legacy runtime-built particle rig is kept only as the fallback for a
     // disabled BloodFX or a missing bundle, behind the Masked stream and the victim's own particle.
-    private static void PlayBloodStreamEffect(PlayerControllerB victim, BundyAIBase bundy, int bodyIndex)
+    private static void PlayBloodStreamEffect(PlayerControllerB victim, BundyAIBase bundy, int bodyIndex, bool bursts)
     {
         if (victim == null)
             return;
@@ -472,6 +163,11 @@ public abstract partial class BundyAIBase
                     BundyPlugin.Log.LogWarning($"[Bundy] Runtime directional finisher blood VFX failed; using fallback. {e.Message}");
             }
         }
+
+        // The Masked stream and the victim's own particle are one-shot bursts, not a wound that stays
+        // open: a late onset does not replay them.
+        if (!bursts)
+            return;
 
         ParticleSystem stream = TryGetMaskedBloodStream();
         if (stream != null)
@@ -569,11 +265,6 @@ public abstract partial class BundyAIBase
     {
         Transform child = FindChildRecursive(transform, childName);
         return child != null ? child.GetComponent<AudioSource>() : null;
-    }
-
-    private static string ObjectName(UnityEngine.Object value)
-    {
-        return value != null ? value.name : "<null>";
     }
 
     private static string FormatVector(Vector3 value)

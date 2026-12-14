@@ -455,7 +455,8 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 return;
             system.gameObject.SetActive(enabled);
             if (enabled) system.Play(true);
-            else system.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            // B2-F17: let flames and smoke fade out naturally instead of popping off in 1 frame.
+            else system.Stop(true, ParticleSystemStopBehavior.StopEmitting);
         }
     }
 }

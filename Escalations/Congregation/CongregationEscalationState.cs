@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using GameNetcodeStuff;
@@ -26,10 +27,8 @@ namespace Y4NGZCompany.Escalations.Congregation
         // #845 I+J: all three 2.62 m rigs land the real stick at frame 37 from this shared root.
         // Facing stays drum-local -Z; the drum box clears the body even within 120 mm arrival error.
         private static readonly Vector3 DrummerOffsetInDrumFrame = new Vector3(0.26f, 0f, 0.90f);
-        // The spot is always snapped onto the NavMesh so the drummer can path to it; a snap beyond
-        // the tolerance shifts the strike by that much and is logged once.
+        // Reject a seat if the sampled point would shift the strike too far.
         private const float DrummerSpotSampleRadius = 1f;
-        private const float DrummerSpotAlignmentToleranceMeters = 0.10f;
         // #845 C: the drum's footprint for server-side local avoidance and the player blocker.
         private const float DrumObstacleRadius = 0.34f;
         private const float DrumObstacleHeight = 0.6f;
@@ -49,7 +48,9 @@ namespace Y4NGZCompany.Escalations.Congregation
         private const float NearSpawnMinDistance = 30f;
         private const float SpawnVisibilityRange = 90f;
         private const float SpawnHeadHeight = 2.07f;
-        private const int SpawnPathChecksPerTier = 10;
+        // #1702 D4: approach nodes path-checked per spawn tier, so a moon with many unreachable
+        // nodes cannot stretch the site plan without bound.
+        private const int SpawnApproachNodesPerTier = 10;
         private const float RitualFireLightBaseIntensity = 9.5f;
         private const float RitualFireLightFlickerIntensity = 2.8f;
         // Fixed at the mean of the former 26 m + Perlin*6 m flicker. Writing Light.range every frame
@@ -58,7 +59,12 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         private static readonly List<GameObject> SpawnedObjects = new List<GameObject>();
         private static readonly List<CongregantAI> Cultists = new List<CongregantAI>();
-        private static readonly Dictionary<ulong, Vector3> LastPlayerPositions = new Dictionary<ulong, Vector3>();
+        private struct PlayerPositionSample
+        {
+            public Vector3 Position;
+            public float Time;
+        }
+        private static readonly Dictionary<ulong, PlayerPositionSample> LastPlayerPositions = new Dictionary<ulong, PlayerPositionSample>();
         // #435: keyed on the CustomMessagingManager because NGO builds a new one for every
         // StartHost/StartClient while NetworkManager.Singleton survives the process; a
         // NetworkManager-keyed latch never re-registers in a session's second lobby.
@@ -75,6 +81,7 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static bool _active;
         private static bool _complete;
         private static bool _ruined;
+        private static bool _seraphimSlain;
         private static bool _ceremonyStarted;
         private static bool _detectionTriggered;
         private static bool _aggroReleased;
@@ -117,9 +124,6 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static Vector3 _drumPosition;
         private static float _drumYaw;
         private static double _ceremonyStartServerTime = -1d;
-        // #1343 S2: when the host completed or ruined the ceremony, so a client tells a fresh
-        // terminal event from a late-join resend of an old one. 0 = no terminal event.
-        private static double _ceremonyEndServerTime;
         private static bool _drumActive;
         private static double _drumLoopStartServerTime = -1d;
         private static double _tempoRampStartServerTime = -1d;
@@ -145,6 +149,12 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static AudioSource _detectionSuspenseSource;
         private static float _detectionSuspenseFadeStartTime;
         private static float _detectionSuspenseStopTime;
+        private static float _ceremonyFadeStartTime;
+        private static float _ceremonyFadeDuration;
+        private static float _ceremonyFadeStartBlowsVolume;
+        private static float _ceremonyFadeStartDrumVolume;
+        private static float _ceremonyFadeStartChantVolume;
+        private const float CeremonyRuinFadeSeconds = 1.25f;
         private static FieldInfo _voicePlayerStateField;
         private static bool _voicePlayerStateFieldResolved;
         // One speaking-flag accessor per concrete voice state type, resolved once; a null entry
@@ -152,7 +162,8 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static readonly Dictionary<Type, Func<object, bool>> VoiceSpeakingAccessors = new Dictionary<Type, Func<object, bool>>();
         private static readonly string[] VoiceSpeakingMemberNames = { "IsSpeaking", "isSpeaking", "Speaking", "speaking" };
 
-        internal static bool IsActive => _active || (_complete && !_ruined);
+        // A10-F5 / B3-F4: drop the ascension HUD row once Seraphim has been killed.
+        internal static bool IsActive => _active || (_complete && !_ruined && !_seraphimSlain);
         internal static bool IsActiveOrScheduled => _active || _scheduled;
         internal static bool HasRolledOrActive => _scheduled || _rollFailed || _active || _complete || _ruined;
         internal static string ActiveTitle => IsActive ? "THE CONGREGATION" : string.Empty;
@@ -163,7 +174,19 @@ namespace Y4NGZCompany.Escalations.Congregation
         /// this window.
         /// </summary>
         internal static bool HasSpawnedSeraphim =>
-            _spawnedSeraphim != null && !_spawnedSeraphim.isEnemyDead;
+            !_seraphimSlain && _spawnedSeraphim != null && !_spawnedSeraphim.isEnemyDead;
+
+        internal static void NotifySeraphimKilled(SeraphimEnemyAI seraphim)
+        {
+            if (seraphim != null && _spawnedSeraphim != null && seraphim != _spawnedSeraphim)
+                return;
+            if (_seraphimSlain)
+                return;
+
+            _seraphimSlain = true;
+            if (IsServer())
+                SendStateToAll();
+        }
 
         internal static bool ScheduleRuntimeSelection()
         {
@@ -171,7 +194,7 @@ namespace Y4NGZCompany.Escalations.Congregation
                 return true;
             if (_complete || _ruined || _rollFailed)
                 return false;
-            if (!ContractsBootstrap.CultEscalationEnabled.Value)
+            if (!ContractsBootstrap.CultEscalationEnabled.Value && !MoonEscalationState.IsDebugForced(RuntimeEscalationKind.Congregation))
             {
                 _rollFailed = true;
                 return false;
@@ -190,6 +213,8 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (deferEntityTeardown)
             {
                 _departureTeardownPending = true;
+                // #1702 S10b: the bodies stand until the end-of-round sweep, without a glance.
+                ClearGlancesServer();
             }
             else
             {
@@ -201,6 +226,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             StopDetectionSuspense();
             LastPlayerPositions.Clear();
             PendingCultistSpawns.Clear();
+            ResetPerceptionScratch();
             _lastCultistDrainFrame = -1;
             // Per round, not per session: an overflow is moon-specific evidence, and a session latch
             // would hide it on every moon after the first one that tripped it.
@@ -213,7 +239,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             _active = false;
             _complete = false;
             _ruined = false;
-            _ceremonyEndServerTime = 0d;
+            _seraphimSlain = false;
             _ceremonyStarted = false;
             _detectionTriggered = false;
             _aggroReleased = false;
@@ -328,7 +354,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (!canSchedule || _complete || _ruined || _rollFailed)
                 return;
 
-            if (!ContractsBootstrap.CultEscalationEnabled.Value)
+            if (!ContractsBootstrap.CultEscalationEnabled.Value && !MoonEscalationState.IsDebugForced(RuntimeEscalationKind.Congregation))
                 return;
 
             // Scheduling itself happens in ScheduleRuntimeSelection, which MoonEscalationState calls
@@ -343,7 +369,10 @@ namespace Y4NGZCompany.Escalations.Congregation
             bool ascension = _complete && !_ruined;
             // Clients read the percentage from the named message; the key stays stable so each
             // new number updates the strip in place instead of reading as a new objective.
-            string ceremonyText = EscalationAnnouncementCopyTable.CongregationStrip(_ceremonyStarted, _progressPercent);
+            // B3-F5: hint the white-leader assassination counterplay on the live ceremony row.
+            string ceremonyText = _ceremonyStarted
+                ? "STOP THE WHITE LEADER \u00B7 RITUAL " + _progressPercent + "%"
+                : "FIGURES GATHERING OUTSIDE";
             return new List<MoonContractObjective>
             {
                 new MoonContractObjective(
@@ -360,17 +389,15 @@ namespace Y4NGZCompany.Escalations.Congregation
                 return;
 
             _cultistsKilled = Mathf.Clamp(_cultistsKilled + 1, 0, Mathf.Max(1, _cultistsTotal));
-            if (!_complete && cultist.IsWhiteCultist)
-            {
-                RuinCeremony("white ritual leader killed before ritual completion");
-                return;
-            }
-
             PruneCultists();
-            if (!_complete && Cultists.Count == 0 && PendingCultistSpawns.Count == 0)
+            switch (CongregantPerception.ResolveKill(_complete, cultist.IsWhiteCultist, Cultists.Count > 0, PendingCultistSpawns.Count > 0))
             {
-                RuinCeremony("all cultists killed before ritual completion");
-                return;
+                case CongregationKillOutcome.RuinWhiteLeader:
+                    RuinCeremony("white ritual leader killed before ritual completion");
+                    return;
+                case CongregationKillOutcome.RuinAllDead:
+                    RuinCeremony("all cultists killed before ritual completion");
+                    return;
             }
 
             if (cultist == _drummer)
@@ -380,12 +407,97 @@ namespace Y4NGZCompany.Escalations.Congregation
                 RefreshDrumActive(ServerNow());
             }
 
+            // #1702 S10b: a neighbour's death alarms the rest, naming its last hitter; the alarm's
+            // stare sends the state itself.
+            if (TryRaiseAlarmServer(cultist, cultist.LastHitterServer, CongregationAlarmCause.NeighbourDeath))
+                return;
             SendStateToAll();
+        }
+
+        /// <summary>Server, from CongregantAI.HitEnemy (vanilla runs it once per hit on the host):
+        /// a non-lethal hit raises the alarm at once (#1702 S10b), and outside the ritual alarm
+        /// window still provokes the struck congregant into combat or flight (A10-F4).</summary>
+        internal static void NotifyCultistDamagedServer(CongregantAI cultist, PlayerControllerB hitter)
+        {
+            if (cultist == null || !IsServer())
+                return;
+            if (TryRaiseAlarmServer(cultist, hitter, CongregationAlarmCause.Damage))
+                return;
+
+            if (cultist.isEnemyDead)
+                return;
+
+            PlayerControllerB target = IsDetectablePlayer(hitter)
+                ? hitter
+                : ResolveNearestDetectablePlayer(cultist);
+            if (target == null)
+                return;
+
+            if (cultist.IsWhiteCultist)
+            {
+                Vector3 away = cultist.transform.position - target.transform.position;
+                away.y = 0f;
+                cultist.BeginFleeServer(target.transform.position, away);
+            }
+            else
+            {
+                cultist.BeginAggroServer(target);
+            }
+        }
+
+        /// <summary>Server: the one entry for every alarm cause (#1702 S10b). Only while the
+        /// ceremony is active, in a ritual phase and not yet alarmed. The stare targets the causing
+        /// player when targetable, else the eligible player nearest <paramref name="source"/>; with
+        /// none there is no alarm and no latch. True when the stare began.</summary>
+        private static bool TryRaiseAlarmServer(CongregantAI source, PlayerControllerB cause, CongregationAlarmCause reason)
+        {
+            if (!CongregantPerception.CanRaiseAlarm(IsServer(), _active, IsRitualPhase(_phase), _detectionTriggered))
+                return false;
+
+            bool causeTargetable = IsDetectablePlayer(cause);
+            PlayerControllerB target = causeTargetable ? cause : ResolveNearestDetectablePlayer(source);
+            if (target == null)
+                return false;
+
+            string sourceName = source != null ? source.name : "unknown congregant";
+            string fallback = causeTargetable ? string.Empty : " (nearest eligible player; the cause is not targetable)";
+            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Alarm raised by {reason} at {sourceName}; target {target.playerUsername}{fallback}.");
+            BeginDetectedStare(target);
+            return true;
+        }
+
+        /// <summary>Server: the eligible player nearest <paramref name="source"/> (the ritual point
+        /// when it is gone); an exact tie goes to the lowest playerClientId.</summary>
+        private static PlayerControllerB ResolveNearestDetectablePlayer(CongregantAI source)
+        {
+            StartOfRound round = StartOfRound.Instance;
+            PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
+            if (players == null)
+                return null;
+
+            Vector3 origin = source != null ? source.transform.position : _ritualPoint;
+            PlayerControllerB best = null;
+            float bestDistance = 0f;
+            ulong bestClientId = 0UL;
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB player = players[i];
+                if (!IsDetectablePlayer(player))
+                    continue;
+                float distance = Vector3.Distance(origin, player.transform.position);
+                if (!CongregantPerception.IsNearerCandidate(distance, player.playerClientId, best != null, bestDistance, bestClientId))
+                    continue;
+                best = player;
+                bestDistance = distance;
+                bestClientId = player.playerClientId;
+            }
+            return best;
         }
 
         private static void ScheduleCultEscalation()
         {
-            if (!CanCurrentLevelReceiveEscalation())
+            bool debugForced = MoonEscalationState.IsDebugForced(RuntimeEscalationKind.Congregation);
+            if (!MoonEscalationState.CanCurrentLevelReceiveEscalation(debugForced))
             {
                 _rollFailed = true;
                 return;
@@ -395,7 +507,9 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             float minDelay = Mathf.Max(10f, ContractsBootstrap.CultEscalationMinDelaySeconds.Value);
             float maxDelay = Mathf.Max(minDelay, ContractsBootstrap.CultEscalationMaxDelaySeconds.Value);
-            float delay = force ? Mathf.Clamp(minDelay, 20f, 45f) : UnityEngine.Random.Range(minDelay, maxDelay);
+            float delay = debugForced
+                ? MoonEscalationState.DebugForcedDelay(minDelay, maxDelay)
+                : force ? Mathf.Clamp(minDelay, 20f, 45f) : UnityEngine.Random.Range(minDelay, maxDelay);
             _triggerTime = Time.time + delay;
             _scheduled = true;
             ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] The Congregation scheduled in {Mathf.Max(0f, _triggerTime - Time.time):0}s.");
@@ -403,46 +517,82 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         /// <summary>The placement search is a multi-frame job (WP-A5): the trigger frame was measured
         /// at 41.71ms, almost all of it inside the candidate sweep. <c>_scheduled</c> stays true while
-        /// the job runs so <c>UpdateRuntime</c> keeps re-entering here; it is cleared only when the
-        /// job resolves. The ritual therefore starts at the same class of site, a few frames later.</summary>
+        /// the job and then the site plan run, so <c>UpdateRuntime</c> keeps re-entering here; it is
+        /// cleared only when a plan commits or <see cref="SkipCongregationThisRound"/> drops the round.
+        /// #1702: nothing spawns, nothing is sent and <c>_active</c> stays false until one ranked
+        /// site's whole plan has succeeded.</summary>
         private static void TryStartCultEscalation()
         {
-            if (!_placementJobActive)
+            if (!_placementJobActive && _sitePlanJob == null)
             {
+                // #1702 D1: the roll's weather ban again, because WeatherRegistry can change the
+                // weather after landing and Congregation Force Every Round never rolls. A debug-forced
+                // Congregation runs in any weather.
+                if (!MoonEscalationState.IsDebugForced(RuntimeEscalationKind.Congregation)
+                    && CongregationWeatherGate.IsCurrentWeatherBanned(out string weather))
+                {
+                    SkipCongregationThisRound($"weather '{weather}' is in Congregation Banned Weathers");
+                    return;
+                }
+
                 if (!ContractAssetLoader.CultistAssetsReady)
                 {
-                    _scheduled = false;
-                    _rollFailed = true;
-                    ContractsBootstrap.Log?.LogWarning("[MoonContracts.Cult] Missing one or more cultist prefabs; escalation skipped.");
+                    SkipCongregationThisRound("missing one or more cultist prefabs");
                     return;
                 }
 
                 PendingRoles.Clear();
                 PendingRoles.AddRange(BuildRoleList());
-                if (PendingRoles.Count == 0)
+                if (PendingRoles.Count < 2)
                 {
-                    _scheduled = false;
-                    _rollFailed = true;
-                    ContractsBootstrap.Log?.LogWarning("[MoonContracts.Cult] No cultists configured; escalation skipped.");
+                    SkipCongregationThisRound("at least two congregants are needed");
                     return;
                 }
 
-                BeginRitualPlacementJob();
+                if (!BeginRitualPlacementJob(out string anchorFailure))
+                {
+                    SkipCongregationThisRound(anchorFailure);
+                    return;
+                }
             }
 
-            if (!AdvanceRitualPlacementJob(out bool placed, out Vector3 ritualPoint, out Quaternion ritualRotation))
-                return;
-
-            _scheduled = false;
-            if (!placed)
+            if (_placementJobActive)
             {
-                _rollFailed = true;
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts.Cult] Could not find a flat open ritual site; escalation skipped.");
+                if (!AdvanceRitualPlacementJob())
+                    return;
+                if (_rankedSiteCount == 0)
+                {
+                    SkipCongregationThisRound("no flat open ritual site that both the ship and the main entrance reach");
+                    return;
+                }
+
+                // The first plan slice runs on the next frame, not the one that finished the sweep.
+                BeginNextSitePlan();
                 return;
             }
 
-            _ritualPoint = ritualPoint;
-            _ritualRotation = ritualRotation;
+            if (!AdvanceSitePlan(out SitePlan plan))
+                return;
+
+            if (!plan.Succeeded)
+            {
+                string failure = $"site {_siteAttempts} at {plan.Site}: {plan.Failure}";
+                _sitePlanFailures = _sitePlanFailures == null ? failure : _sitePlanFailures + "; " + failure;
+                if (_siteAttempts < RitualMaxSiteAttempts && _siteAttempts < _rankedSiteCount)
+                {
+                    BeginNextSitePlan();
+                    return;
+                }
+
+                SkipCongregationThisRound($"no ritual site passed planning ({_sitePlanFailures})");
+                return;
+            }
+
+            string earlierFailures = _sitePlanFailures;
+            ResetRitualPlacementJob();
+            _scheduled = false;
+            _ritualPoint = plan.RitualPoint;
+            _ritualRotation = plan.RitualRotation;
             List<CultistRole> roles = PendingRoles;
 
             Cultists.Clear();
@@ -451,7 +601,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             _active = true;
             _complete = false;
             _ruined = false;
-            _ceremonyEndServerTime = 0d;
+            _seraphimSlain = false;
             _ceremonyStarted = false;
             _detectionTriggered = false;
             _aggroReleased = false;
@@ -462,13 +612,32 @@ namespace Y4NGZCompany.Escalations.Congregation
             _cultistsKilled = 0;
             _detectedPlayer = null;
             _detectedClientId = 0UL;
+            ResetPerceptionScratch();
             _progress = new CongregationProgress(BuildProgressSettings());
-            ResolveDrumSite();
+            // #845 D drum site as the plan validated it (#1702 D2). Every peer builds the local drum
+            // from the synced position and yaw.
+            _drumYaw = plan.DrumYaw;
+            _drumPosition = plan.DrumPosition;
+            _drumSpot = plan.DrumSpot;
+            _drummerFacePoint = plan.DrummerFacePoint;
 
-            SpawnCultists(roles);
+            SpawnCultists(plan, roles);
             SendStateToAll();
-            EscalationAnnouncements.Show(EscalationAnnouncementKind.CongregationGathering);
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] The Congregation started. Ritual={_ritualPoint}, cultists={roles.Count}.");
+            string retried = earlierFailures != null ? $" Earlier site(s) failed: {earlierFailures}." : string.Empty;
+            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] The Congregation started. Ritual={_ritualPoint}, cultists={roles.Count}.{retried}");
+        }
+
+        /// <summary>#1702 D3: the one way a scheduled Congregation is dropped for the round. Every
+        /// caller runs before anything has spawned or been sent, so clearing the search, the plan and
+        /// the spawn queue is the whole cleanup; the <c>_rollFailed</c> latch stops a retry this
+        /// round.</summary>
+        private static void SkipCongregationThisRound(string reason)
+        {
+            _scheduled = false;
+            _rollFailed = true;
+            PendingCultistSpawns.Clear();
+            ResetRitualPlacementJob();
+            ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Cult] The Congregation is skipped this round: {reason}.");
         }
 
         private static List<CultistRole> BuildRoleList()
@@ -481,6 +650,61 @@ namespace Y4NGZCompany.Escalations.Congregation
             for (int i = 0; i < Mathf.Clamp(ContractsBootstrap.CultEscalationWhiteCount.Value, 0, 3); i++)
                 roles.Add(CultistRole.White);
             return roles;
+        }
+
+        /// <summary>Host: this round's Congregation as the escalation debug force reads it.</summary>
+        internal static EscalationKindStatus DebugForceStatus(bool selected)
+        {
+            bool running = IsActive || _placementJobActive || _sitePlanJob != null;
+            return new EscalationKindStatus
+            {
+                Pending = !running && !_complete && !_ruined && (_scheduled || (selected && !_rollFailed)),
+                Running = running,
+                Finished = _complete || _ruined,
+            };
+        }
+
+        /// <summary>What this install lacks to start the Congregation, or null.</summary>
+        internal static string MissingDebugForceAssets()
+        {
+            if (!ContractAssetLoader.CultistAssetsReady)
+                return "one or more cultist prefabs are missing";
+            return BuildRoleList().Count < 2 ? "at least two congregants are needed" : null;
+        }
+
+        /// <summary>Host: drops a scheduled Congregation that has not started.</summary>
+        internal static void UnscheduleForDebugForce()
+        {
+            _scheduled = false;
+            ResetRitualPlacementJob();
+        }
+
+        /// <summary>Host: schedules the debug-forced Congregation; this round's skip latch is cleared first.</summary>
+        internal static void ScheduleDebugForce()
+        {
+            UnscheduleForDebugForce();
+            _rollFailed = false;
+            ScheduleCultEscalation();
+        }
+
+        /// <summary>The ceremony's stage for the debug state, and on the host the seconds until a
+        /// scheduled start.</summary>
+        internal static string DescribeDebugStage(bool host, out float? startsInSeconds)
+        {
+            startsInSeconds = null;
+            if (_ruined)
+                return "ruined";
+            if (_complete)
+                return "complete";
+            if (_rollFailed)
+                return "failed";
+            if (_active)
+                return "active";
+            if (_placementJobActive || _sitePlanJob != null)
+                return "starting";
+            if (host && _scheduled)
+                startsInSeconds = Mathf.Max(0f, _triggerTime - Time.time);
+            return "scheduled";
         }
 
         private struct PendingCultistSpawn
@@ -510,64 +734,29 @@ namespace Y4NGZCompany.Escalations.Congregation
             };
         }
 
-        /// <summary>Server, once per ceremony (#845 D): the drum stands behind the fire relative to
-        /// the ritual rotation, outside the ring, with its +Z facing away from the fire; the
-        /// drummer's spot is the measured offset in the drum frame. Every peer builds the local
-        /// drum from the synced position and yaw.</summary>
-        private static void ResolveDrumSite()
-        {
-            Quaternion yawRotation = Quaternion.Euler(0f, _ritualRotation.eulerAngles.y, 0f);
-            Quaternion drumRotation = yawRotation * Quaternion.Euler(0f, 180f, 0f);
-            _drumYaw = drumRotation.eulerAngles.y;
-            _drumPosition = ResolveNavMeshPosition(_ritualPoint + yawRotation * new Vector3(0f, 0f, -DrumBehindFireMeters), DrumSampleRadius);
-            Vector3 rawDrumSpot = _drumPosition + drumRotation * DrummerOffsetInDrumFrame;
-            if (NavMesh.SamplePosition(rawDrumSpot, out NavMeshHit hit, DrummerSpotSampleRadius, NavMesh.AllAreas))
-            {
-                _drumSpot = hit.position;
-                float error = HorizontalDistance(hit.position, rawDrumSpot);
-                if (error > DrummerSpotAlignmentToleranceMeters)
-                    ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Drummer spot snapped {error:0.00} m horizontally onto the NavMesh; the drum strike is off by that much.");
-            }
-            else
-            {
-                _drumSpot = rawDrumSpot;
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Cult] No NavMesh within {DrummerSpotSampleRadius:0.0} m of the drummer spot {rawDrumSpot}; the drummer walks to the nearest reachable point instead.");
-            }
-            _drummerFacePoint = _drumSpot + drumRotation * new Vector3(0f, 0f, -2f);
-        }
-
         // #705: cultists spawn one per runtime pass instead of the whole congregation in
         // the trigger frame; each Instantiate + navmesh activation + network spawn is a
         // slice of what was a 40ms+ schedule-branch stall. The first cultist still spawns
         // in the trigger frame so the ceremony is never live with zero cultists, and the
-        // travel phase absorbs the sub-second stagger.
-        private static void SpawnCultists(List<CultistRole> roles)
+        // travel phase absorbs the sub-second stagger. #1702: every spawn and spot comes from the
+        // committed plan, and the longest planned path sets the arrival timeout.
+        private static void SpawnCultists(SitePlan plan, List<CultistRole> roles)
         {
             PendingCultistSpawns.Clear();
-            // #845 D: the first black congregant by index is the drummer; the ring slots are laid
-            // out for everyone else.
-            int drummerIndex = roles.IndexOf(CultistRole.Black);
-            int ringTotal = drummerIndex >= 0 ? roles.Count - 1 : roles.Count;
-            var spots = new Vector3[roles.Count];
-            int ringIndex = 0;
-            for (int i = 0; i < roles.Count; i++)
-            {
-                spots[i] = i == drummerIndex
-                    ? _drumSpot
-                    : ResolveNavMeshPosition(_ritualPoint + GetRitualSpotOffset(_ritualRotation, ringIndex++, ringTotal, roles[i]), 6f);
-            }
-
-            var spawnPositions = ResolveCultistSpawnPositions(_ritualPoint, _ritualRotation, spots, out float longestPath);
-            _arrivalTimeoutSeconds = CongregationProgress.ArrivalTimeoutSeconds(longestPath);
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Longest spawn-to-spot path {longestPath:0.0} m; arrival timeout {_arrivalTimeoutSeconds:0} s; drum={_drumPosition}, drummerSpot={_drumSpot}.");
+            _arrivalTimeoutSeconds = CongregationProgress.ArrivalTimeoutSeconds(plan.LongestPath);
+            SpawnTier tier = SpawnTiers[plan.ApproachTier];
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.Cult] Spawn placement: {roles.Count} congregant(s) around one {tier.Min:0}-{tier.Max:0} m{(tier.Hidden ? " hidden" : string.Empty)} "
+                + $"approach node {plan.ApproachNode} of {plan.CandidateNodes}; longest spawn-to-spot path {plan.LongestPath:0.0} m; "
+                + $"arrival timeout {_arrivalTimeoutSeconds:0} s; drum={_drumPosition}, drummerSpot={_drumSpot}.");
             for (int i = 0; i < roles.Count; i++)
             {
                 PendingCultistSpawns.Enqueue(new PendingCultistSpawn
                 {
                     Role = roles[i],
-                    Spawn = spawnPositions[i],
-                    RitualSpot = spots[i],
-                    IsDrummer = i == drummerIndex,
+                    Spawn = plan.Spawns[i],
+                    RitualSpot = plan.Spots[i],
+                    IsDrummer = i == plan.DrummerIndex,
                     Index = i,
                     Total = roles.Count,
                 });
@@ -652,17 +841,19 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             if (_phase == CultistRitualPhase.Traveling)
             {
-                // #845 D: the drummer reaching the drum starts the ceremony (and its audio); the
-                // others keep walking to their ring spots. With no black congregant alive the old
-                // gate applies: everyone arrived. The arrival timeout covers both.
-                bool timedOut = PendingCultistSpawns.Count == 0 && Time.time - _travelStartTime >= _arrivalTimeoutSeconds;
-                bool ready = _drummer != null
-                    ? _drummer.IsDrummingServer
-                    : PendingCultistSpawns.Count == 0 && Cultists.Count > 0 && AllCultistsArrived();
-                if (ready || timedOut)
+                // Arrival is live. A distant walker or a stale arrival must never
+                // be turned into a praying actor by a timeout.
+                if (FormationReady())
                     StartCeremony();
+                else if (PendingCultistSpawns.Count == 0 && Time.time - _travelStartTime >= _arrivalTimeoutSeconds)
+                {
+                    LogArrivalShortfall();
+                    RuinCeremony("formation could not assemble before the travel deadline");
+                }
                 else if (drumChanged)
+                {
                     SendStateToAll();
+                }
                 return;
             }
 
@@ -684,11 +875,16 @@ namespace Y4NGZCompany.Escalations.Congregation
                 return;
             }
 
-            if (!_detectionTriggered && TryDetectPlayer(out PlayerControllerB detected))
-            {
-                BeginDetectedStare(detected);
+            // #1702 S10b: one perception snapshot per tick feeds the alarm pass (until the one-shot
+            // alarm) and the glance pass (the whole ritual, after the alarm too).
+            bool detectionArmed = !_detectionTriggered;
+            RefreshPerceptionPlayers(resolveBeams: detectionArmed);
+            if (detectionArmed
+                && TryDetectPlayer(out CongregantAI source, out PlayerControllerB detected, out CongregationAlarmCause cause)
+                && TryRaiseAlarmServer(source, detected, cause))
                 return;
-            }
+
+            UpdateGlancesServer();
 
             TickProgress(now, staring: false, drumChanged);
         }
@@ -781,13 +977,19 @@ namespace Y4NGZCompany.Escalations.Congregation
                 changed = true;
             }
 
+            // Reserve the drummer during travel, but wait through the opening
+            // calls. The first strike is 1.2 s into the authored motion.
+            if (drummer != null && _ceremonyStarted && !_complete && !_ruined
+                && !drummer.IsDrummingServer && drummer.HasReachedRitualSpot
+                && CongregationProgress.SwingDue(_ceremonyStartServerTime, now))
+                drummer.SetDrummingServer(true);
             bool drumming = drummer != null && drummer.IsDrummingServer;
             if (drumming != _drumActive)
             {
                 _drumActive = drumming;
                 if (drumming && _ceremonyStarted)
                 {
-                    _drumLoopStartServerTime = Math.Max(now, _ceremonyStartServerTime + CongregationProgress.LoopEntrySeconds);
+                    _drumLoopStartServerTime = now + CongregationProgress.FirstSwingSeconds;
                     _drumBeatsCounted = 0;
                 }
                 changed = true;
@@ -836,17 +1038,11 @@ namespace Y4NGZCompany.Escalations.Congregation
             _ceremonyStartServerTime = now;
             _lastProgressTickTime = Time.time;
             RefreshDrumActive(now);
-            if (_drumActive)
-            {
-                _drumLoopStartServerTime = now + CongregationProgress.LoopEntrySeconds;
-                _drumBeatsCounted = 0;
-            }
 
             CreateLocalFire(_ritualPoint);
             SetRitualPhase(CultistRitualPhase.Phase1Idle);
             UpdateLocalCeremonyAudio();
-            EscalationAnnouncements.Show(EscalationAnnouncementKind.RitualFireLit);
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Ceremony started ({(_drumActive ? "drummer at the drum" : "no drummer at the drum")}); drumming phase.");
+            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Ceremony started ({(_drummer != null ? "drummer in position" : "no drummer")}); drumming phase.");
         }
 
         private static void AdvanceRitualPhase()
@@ -936,8 +1132,6 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static void CompleteCeremony()
         {
             _complete = true;
-            // Stamped first so every send from here on carries it.
-            _ceremonyEndServerTime = ServerNow();
             _active = false;
             _phase = CultistRitualPhase.Phase4Demon;
             _progressPercent = 100;
@@ -965,9 +1159,9 @@ namespace Y4NGZCompany.Escalations.Congregation
             BeginSeraphimCultistCleanup();
 
             SendStateToAll();
-            StopLocalCeremonyAudio();
+            // B6-F24: fade ceremony audio smoothly over 1.25 s on ruin instead of hard-cutting in 1 frame.
+            BeginCeremonyAudioFadeOut(CeremonyRuinFadeSeconds);
             DestroyLocalFire();
-            EscalationAnnouncements.Show(EscalationAnnouncementKind.CeremonyComplete);
             ContractsBootstrap.Log?.LogInfo("[MoonContracts.Cult] Phase 4 reached. Seraphim enemy summoned.");
         }
 
@@ -1388,48 +1582,175 @@ namespace Y4NGZCompany.Escalations.Congregation
             return blended.sqrMagnitude > 0.25f ? blended.normalized : Vector3.forward;
         }
 
-        private static bool AllCultistsArrived()
+        private static bool FormationReady()
         {
+            int living = 0, settled = 0;
             for (int i = 0; i < Cultists.Count; i++)
             {
                 CongregantAI cultist = Cultists[i];
-                if (cultist != null && !cultist.isEnemyDead && !cultist.HasReachedRitualSpot)
+                if (cultist == null || cultist.isEnemyDead) continue;
+                living++;
+                if (cultist.HasReachedRitualSpot && !cultist.IsAggroed) settled++;
+            }
+            return CongregationPlacementRules.Ready(living, settled, PendingCultistSpawns.Count != 0,
+                _drummer == null || _drummer.HasReachedRitualSpot);
+        }
+
+        internal static bool CanUseAlternateSlot(CongregantAI actor, Vector3 slot)
+        {
+            if (!CongregationPlacementRules.Separated(slot, _drumPosition)
+                || !CongregationPlacementRules.Separated(slot, _ritualPoint)
+                || NavMesh.Raycast(slot, _ritualPoint, out _, NavMesh.AllAreas))
+                return false;
+            foreach (var other in Cultists)
+                if (other != null && other != actor && !other.isEnemyDead
+                    && !CongregationPlacementRules.Separated(slot, other.RitualSlot))
                     return false;
+            return true;
+        }
+
+        private static void LogArrivalShortfall()
+        {
+            var seen = new bool[PendingRoles.Count];
+            var line = new System.Text.StringBuilder();
+            for (int i = 0; i < Cultists.Count; i++)
+            {
+                CongregantAI cultist = Cultists[i];
+                if (cultist == null)
+                    continue;
+                bool missing = cultist.TryGetArrivalShortfall(out int index, out float spotDistance, out string reason);
+                if (index >= 0 && index < seen.Length)
+                    seen[index] = true;
+                if (missing)
+                {
+                    line.Append(line.Length > 0 ? ", " : string.Empty).Append('#').Append(index).Append(' ').Append(cultist.Role)
+                        .Append(" (").Append(spotDistance.ToString("0.0")).Append(" m, ").Append(reason).Append(')');
+                }
             }
 
-            return true;
+            for (int index = 0; index < seen.Length; index++)
+            {
+                if (!seen[index])
+                    line.Append(line.Length > 0 ? ", " : string.Empty).Append('#').Append(index).Append(' ').Append(PendingRoles[index]).Append(" (dead)");
+            }
+
+            if (line.Length > 0)
+                ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Arrival timeout ({_arrivalTimeoutSeconds:0} s) dispersed the group. Missing from formation: {line}.");
         }
 
         private static void RuinCeremony(string reason)
         {
             _ruined = true;
-            _ceremonyEndServerTime = ServerNow();
             _active = false;
             PendingCultistSpawns.Clear();
             _phase = CultistRitualPhase.Ruined;
             StopDrummerServer();
+            ClearGlancesServer();
+            // A10-F3: disperse surviving congregants on a ruined ritual instead of leaving them
+            // frozen around the extinguished fire.
+            if (IsServer())
+            {
+                PruneCultists();
+                for (int i = 0; i < Cultists.Count; i++)
+                {
+                    CongregantAI cultist = Cultists[i];
+                    if (cultist == null || cultist.isEnemyDead)
+                        continue;
+
+                    Vector3 away = cultist.transform.position - _ritualPoint;
+                    away.y = 0f;
+                    if (away.sqrMagnitude < 0.25f)
+                        away = cultist.transform.forward;
+                    cultist.BeginFleeServer(_ritualPoint, away);
+                }
+            }
             SendStateToAll();
-            StopLocalCeremonyAudio();
+            // B6-F24: fade ceremony audio smoothly over 1.25 s on ruin instead of hard-cutting in 1 frame.
+            BeginCeremonyAudioFadeOut(CeremonyRuinFadeSeconds);
             DestroyLocalFire();
             DiscardSeraphimPrewarm("ceremony ruined");
-            EscalationAnnouncements.Show(EscalationAnnouncementKind.CeremonyRuined);
             ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Ceremony ruined: {reason}.");
         }
 
-        private static bool TryDetectPlayer(out PlayerControllerB detected)
+        // ---- #1702 S10b perception ---------------------------------------------------------------
+        // Server, refreshed once per think tick: the eligible players, their camera points and their
+        // held beams, shared by the alarm pass and the glance pass, plus the glance pass's
+        // per-congregant distance, yaw and candidate flag for each of them. The arrays grow to the
+        // player count once and are never shrunk; round reset drops the player references.
+        private static PlayerControllerB[] _perceptionPlayers = Array.Empty<PlayerControllerB>();
+        private static Vector3[] _perceptionCameraPoints = Array.Empty<Vector3>();
+        private static HeldFlashlightBeam[] _perceptionBeams = Array.Empty<HeldFlashlightBeam>();
+        private static bool[] _perceptionHasBeam = Array.Empty<bool>();
+        private static float[] _glanceDistances = Array.Empty<float>();
+        private static float[] _glanceYaws = Array.Empty<float>();
+        private static bool[] _glanceCandidates = Array.Empty<bool>();
+        private static int _perceptionPlayerCount;
+
+        private static void ResetPerceptionScratch()
         {
+            Array.Clear(_perceptionPlayers, 0, _perceptionPlayers.Length);
+            Array.Clear(_perceptionHasBeam, 0, _perceptionHasBeam.Length);
+            _perceptionPlayerCount = 0;
+        }
+
+        /// <summary>Server: snapshots the eligible players (<see cref="IsDetectablePlayer"/>), their
+        /// camera points and, when <paramref name="resolveBeams"/>, each one's held beam.</summary>
+        private static void RefreshPerceptionPlayers(bool resolveBeams)
+        {
+            _perceptionPlayerCount = 0;
+            StartOfRound round = StartOfRound.Instance;
+            PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
+            if (players == null)
+                return;
+
+            if (_perceptionPlayers.Length < players.Length)
+            {
+                _perceptionPlayers = new PlayerControllerB[players.Length];
+                _perceptionCameraPoints = new Vector3[players.Length];
+                _perceptionBeams = new HeldFlashlightBeam[players.Length];
+                _perceptionHasBeam = new bool[players.Length];
+                _glanceDistances = new float[players.Length];
+                _glanceYaws = new float[players.Length];
+                _glanceCandidates = new bool[players.Length];
+            }
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB player = players[i];
+                if (!IsDetectablePlayer(player))
+                    continue;
+
+                int slot = _perceptionPlayerCount++;
+                _perceptionPlayers[slot] = player;
+                _perceptionCameraPoints[slot] = CongregantAI.GetPlayerAimPoint(player);
+                _perceptionHasBeam[slot] = resolveBeams
+                    && FlashlightBeamAwareness.TryGetActiveHeldBeam(player, out _perceptionBeams[slot]);
+            }
+        }
+
+        /// <summary>Server, one pass over the snapshot's players by living congregant: the first pair
+        /// with an alarm cause, decided by <see cref="CongregantPerception.EvaluatePair"/> (sight,
+        /// held light, sound) with <see cref="CongregantProbe"/> answering the line and hearing
+        /// questions.</summary>
+        private static bool TryDetectPlayer(out CongregantAI source, out PlayerControllerB detected, out CongregationAlarmCause cause)
+        {
+            source = null;
             detected = null;
-            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-            if (players == null || players.Length == 0)
+            cause = CongregationAlarmCause.None;
+            if (_perceptionPlayerCount == 0)
                 return false;
 
             float closeRadius = Mathf.Max(0.5f, ContractsBootstrap.CultEscalationCloseDetectionRadius.Value);
             float soundRadius = Mathf.Max(closeRadius, ContractsBootstrap.CultEscalationSoundDetectionRadius.Value);
 
-            foreach (PlayerControllerB player in players)
+            for (int p = 0; p < _perceptionPlayerCount; p++)
             {
-                if (!IsDetectablePlayer(player))
-                    continue;
+                PlayerControllerB player = _perceptionPlayers[p];
+                PerceptionVector camera = FlashlightBeamAwareness.ToPerception(_perceptionCameraPoints[p]);
+                bool hasBeam = _perceptionHasBeam[p];
+                HeldFlashlightBeam beam = _perceptionBeams[p];
+                PerceptionVector beamOrigin = FlashlightBeamAwareness.ToPerception(beam.Origin);
+                PerceptionVector beamDirection = FlashlightBeamAwareness.ToPerception(beam.Direction);
 
                 for (int i = 0; i < Cultists.Count; i++)
                 {
@@ -1437,22 +1758,135 @@ namespace Y4NGZCompany.Escalations.Congregation
                     if (cultist == null || cultist.isEnemyDead)
                         continue;
 
-                    float distance = Vector3.Distance(cultist.transform.position, player.transform.position);
-                    if (distance <= closeRadius)
-                    {
-                        detected = player;
-                        return true;
-                    }
+                    Transform root = cultist.transform;
+                    var pair = new CongregantPerceptionPair(
+                        FlashlightBeamAwareness.ToPerception(cultist.PerceptionHeadPoint),
+                        FlashlightBeamAwareness.ToPerception(cultist.PerceptionChestPoint),
+                        FlashlightBeamAwareness.ToPerception(cultist.PerceptionForward),
+                        camera,
+                        Vector3.Distance(root.position, player.transform.position),
+                        closeRadius,
+                        soundRadius,
+                        hasBeam,
+                        beamOrigin,
+                        beamDirection,
+                        beam.Range,
+                        beam.HalfAngleDegrees);
+                    var probe = new CongregantProbe(root, player, soundRadius);
+                    CongregationAlarmCause pairCause = CongregantPerception.EvaluatePair(in pair, ref probe);
+                    if (pairCause == CongregationAlarmCause.None)
+                        continue;
 
-                    if (distance <= soundRadius && PlayerIsMakingDetectableSound(player, distance, soundRadius))
-                    {
-                        detected = player;
-                        return true;
-                    }
+                    source = cultist;
+                    detected = player;
+                    cause = pairCause;
+                    return true;
                 }
             }
 
             return false;
+        }
+
+        /// <summary>The engine half of <see cref="CongregantPerception.EvaluatePair"/> for one
+        /// congregant/player pair: vanilla's two-way line test with the congregant's own colliders
+        /// ignored, and the unchanged <see cref="PlayerIsMakingDetectableSound"/>.</summary>
+        private readonly struct CongregantProbe : ICongregantPerceptionProbe
+        {
+            private readonly Transform _root;
+            private readonly PlayerControllerB _player;
+            private readonly float _soundRadius;
+
+            internal CongregantProbe(Transform root, PlayerControllerB player, float soundRadius)
+            {
+                _root = root;
+                _player = player;
+                _soundRadius = soundRadius;
+            }
+
+            public bool IsLineClear(PerceptionVector from, PerceptionVector to) =>
+                FlashlightBeamAwareness.IsLineClear(FlashlightBeamAwareness.ToVector3(from), FlashlightBeamAwareness.ToVector3(to), _root);
+
+            public bool Hears(float rootDistance) => PlayerIsMakingDetectableSound(_player, rootDistance, _soundRadius);
+        }
+
+        /// <summary>Server, every ritual-phase think tick: each living congregant that may glance
+        /// (<see cref="CongregantAI.CanGlanceServer"/>) keeps its current player while that one is
+        /// still within the glance radius and yaw with a clear line from its head, else follows the
+        /// nearest such player (<see cref="CongregantPerception.SelectGlanceTarget"/>, lines tested
+        /// lazily). No such player clears the glance.</summary>
+        private static void UpdateGlancesServer()
+        {
+            for (int i = 0; i < Cultists.Count; i++)
+            {
+                CongregantAI cultist = Cultists[i];
+                if (cultist == null || cultist.isEnemyDead)
+                    continue;
+                if (!cultist.CanGlanceServer)
+                {
+                    cultist.SetGlanceServer(null, 0);
+                    continue;
+                }
+
+                Vector3 rootPosition = cultist.transform.position;
+                PerceptionVector forward = FlashlightBeamAwareness.ToPerception(cultist.PerceptionForward);
+                for (int p = 0; p < _perceptionPlayerCount; p++)
+                {
+                    Vector3 toCamera = _perceptionCameraPoints[p] - rootPosition;
+                    float distance = Mathf.Sqrt(toCamera.x * toCamera.x + toCamera.z * toCamera.z);
+                    float yaw = CongregantPerception.SignedYawDegrees(forward, FlashlightBeamAwareness.ToPerception(toCamera));
+                    _glanceDistances[p] = distance;
+                    _glanceYaws[p] = yaw;
+                    _glanceCandidates[p] = CongregantPerception.IsGlanceCandidate(distance, yaw);
+                }
+
+                var probe = new GlanceProbe(cultist.PerceptionHeadPoint, cultist.transform, cultist.GlancePlayerServer);
+                int chosen = CongregantPerception.SelectGlanceTarget(ref probe);
+                if (chosen < 0)
+                {
+                    cultist.SetGlanceServer(null, 0);
+                    continue;
+                }
+
+                cultist.SetGlanceServer(_perceptionPlayers[chosen], CongregantPerception.QuantizeGlance(_glanceYaws[chosen], cultist.GlanceStepServer));
+            }
+        }
+
+        /// <summary>The engine half of <see cref="CongregantPerception.SelectGlanceTarget"/> for one
+        /// congregant: the snapshot players with this tick's glance scratch, and vanilla's two-way
+        /// line test from its head with its own colliders ignored.</summary>
+        private readonly struct GlanceProbe : ICongregantGlanceProbe
+        {
+            private readonly Vector3 _head;
+            private readonly Transform _root;
+            private readonly PlayerControllerB _current;
+
+            internal GlanceProbe(Vector3 head, Transform root, PlayerControllerB current)
+            {
+                _head = head;
+                _root = root;
+                _current = current;
+            }
+
+            public int Count => _perceptionPlayerCount;
+            public bool IsCandidate(int index) => _glanceCandidates[index];
+            public float Distance(int index) => _glanceDistances[index];
+            public ulong ClientId(int index) => _perceptionPlayers[index].playerClientId;
+            public bool IsCurrent(int index) => _current != null && _perceptionPlayers[index] == _current;
+            public bool IsLineClear(int index) =>
+                FlashlightBeamAwareness.IsLineClear(_head, _perceptionCameraPoints[index], _root);
+        }
+
+        /// <summary>Server: ends every living congregant's glance (ruin, departure reset).</summary>
+        private static void ClearGlancesServer()
+        {
+            if (!IsServer())
+                return;
+            for (int i = 0; i < Cultists.Count; i++)
+            {
+                CongregantAI cultist = Cultists[i];
+                if (cultist != null && !cultist.isEnemyDead)
+                    cultist.SetGlanceServer(null, 0);
+            }
         }
 
         private static bool PlayerIsMakingDetectableSound(PlayerControllerB player, float distance, float soundRadius)
@@ -1481,7 +1915,10 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (player == null)
                 return 0f;
 
-            if (player.thisController != null)
+            // A10-F2: CharacterController.velocity is only populated for the local owner; on the
+            // host, remote clients have velocity == 0 because they are transform-interpolated, so
+            // measure horizontal speed from position deltas over elapsed sample time for remotes.
+            if (player.IsOwner && player.thisController != null)
             {
                 Vector3 velocity = player.thisController.velocity;
                 velocity.y = 0f;
@@ -1490,16 +1927,21 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             ulong id = player.actualClientId;
             Vector3 current = player.transform.position;
-            if (!LastPlayerPositions.TryGetValue(id, out Vector3 previous))
+            float now = Time.time;
+            if (!LastPlayerPositions.TryGetValue(id, out PlayerPositionSample previous))
             {
-                LastPlayerPositions[id] = current;
+                LastPlayerPositions[id] = new PlayerPositionSample { Position = current, Time = now };
                 return 0f;
             }
 
-            LastPlayerPositions[id] = current;
-            Vector3 delta = current - previous;
+            float elapsed = now - previous.Time;
+            LastPlayerPositions[id] = new PlayerPositionSample { Position = current, Time = now };
+            if (elapsed < 0.005f || elapsed > 2.0f)
+                return 0f;
+
+            Vector3 delta = current - previous.Position;
             delta.y = 0f;
-            return delta.magnitude / Mathf.Max(Time.deltaTime, 0.001f);
+            return delta.magnitude / elapsed;
         }
 
         private static bool PlayerIsSpeaking(PlayerControllerB player)
@@ -1615,7 +2057,7 @@ namespace Y4NGZCompany.Escalations.Congregation
                 && !player.isInsideFactory
                 && !player.isInHangarShipRoom
                 && player.inAnimationWithEnemy == null
-                && !MobIgnoreBridge.IsIgnored(player.actualClientId);
+                && !MobIgnoreBridge.IsIgnored(player);
         }
 
         // ---- Sliced ritual placement job (WP-A5) -------------------------------------------------
@@ -1645,11 +2087,43 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static string _placementLastBlocker = "none";
         private static Vector3 _placementShip;
         private static Vector3 _placementMain;
-        private static Vector3 _placementBest;
-        private static float _placementBestScore;
+        // #1702 D2: the reachability proof's two ends, snapped onto the NavMesh: the ground outside
+        // the ship door and the main entrance. A site is ranked only with a complete path from both.
+        private const float NavAnchorSampleRadius = 6f;
+        private static Vector3 _placementShipNav;
+        private static Vector3 _placementMainNav;
+        // #1702 D5: the flood plane projected past the ceremony; -infinity off a flooded moon.
+        private static float _placementFloodPlane = float.NegativeInfinity;
+        // #1702 D2/D3: the best path-proven sites by score, RitualRankedSiteSpacing apart; the site
+        // plan walks them in order.
+        private const int RitualRankedSiteCount = 3;
+        private const int RitualMaxSiteAttempts = 3;
+        private const float RitualRankedSiteSpacing = 12f;
+        private static readonly Vector3[] RankedSites = new Vector3[RitualRankedSiteCount];
+        private static readonly float[] RankedSiteScores = new float[RitualRankedSiteCount];
+        private static int _rankedSiteCount;
+        private static int _siteAttempts;
+        private static string _sitePlanFailures;
+        private static SitePlan _sitePlan;
+        private static IEnumerator _sitePlanJob;
+        private static long _planSliceStart;
         private static float _placementBaseAngle;
 
+        /// <summary>Drops the sweep, the ranked sites and any site plan in flight. Runs at round
+        /// reset, on a skip and once a plan commits.</summary>
         private static void ResetRitualPlacementJob()
+        {
+            ClearPlacementSearch();
+            _rankedSiteCount = 0;
+            _siteAttempts = 0;
+            _sitePlanFailures = null;
+            (_sitePlanJob as IDisposable)?.Dispose();
+            _sitePlanJob = null;
+            _sitePlan = null;
+        }
+
+        /// <summary>Clears the sweep's working state; the ranked sites survive it for the plan.</summary>
+        private static void ClearPlacementSearch()
         {
             _placementJobActive = false;
             _placementStage = 0;
@@ -1659,20 +2133,35 @@ namespace Y4NGZCompany.Escalations.Congregation
             _placementScoreCursor = 0;
             _placementRejections = 0;
             _placementLastBlocker = "none";
-            _placementBest = Vector3.zero;
-            _placementBestScore = float.MinValue;
             PlacementCandidates.Clear();
             PlacementGrid.Clear();
         }
 
-        private static void BeginRitualPlacementJob()
+        /// <summary>False, with the reason, when either reachability anchor has no NavMesh near it
+        /// (#1702 D2); the round is then skipped.</summary>
+        private static bool BeginRitualPlacementJob(out string failure)
         {
             ResetRitualPlacementJob();
-            _placementJobActive = true;
+            if (_spawnPath == null)
+                _spawnPath = new NavMeshPath();
             _placementShip = StartOfRound.Instance?.elevatorTransform != null
                 ? StartOfRound.Instance.elevatorTransform.position
                 : Vector3.zero;
             _placementMain = FindOutsideMainEntrancePosition();
+            if (!TryResolveShipNavAnchor(out _placementShipNav))
+            {
+                failure = $"no NavMesh within {NavAnchorSampleRadius:0} m of the ship's outside door";
+                return false;
+            }
+
+            if (!TrySampleNavMesh(_placementMain, NavAnchorSampleRadius, out _placementMainNav))
+            {
+                failure = $"no NavMesh within {NavAnchorSampleRadius:0} m of the main entrance at {_placementMain}";
+                return false;
+            }
+
+            _placementFloodPlane = ProjectedFloodPlane();
+            _placementJobActive = true;
 
             _placementNodes = RoundManager.Instance?.outsideAINodes;
             if (_placementNodes == null || _placementNodes.Length == 0)
@@ -1683,16 +2172,55 @@ namespace Y4NGZCompany.Escalations.Congregation
                 baseDirection = Vector3.forward;
             baseDirection.Normalize();
             _placementBaseAngle = Mathf.Atan2(baseDirection.z, baseDirection.x);
+            failure = null;
+            return true;
         }
 
-        /// <summary>Returns false while the job still owes work. When it returns true the job is
-        /// finished and reset; <paramref name="placed"/> says whether a site was found.</summary>
-        private static bool AdvanceRitualPlacementJob(out bool placed, out Vector3 position, out Quaternion rotation)
+        /// <summary>#1702 D2: vanilla's own outside-node-to-ship path test (GiantKiwiAI) ends at
+        /// <c>outsideDoorPosition</c>, so the ship end of the proof is that point, snapped. The
+        /// outside respawn point and the ship itself stand in when it is missing.</summary>
+        private static bool TryResolveShipNavAnchor(out Vector3 anchor)
         {
-            placed = false;
-            position = Vector3.zero;
-            rotation = Quaternion.identity;
+            anchor = Vector3.zero;
+            StartOfRound start = StartOfRound.Instance;
+            if (start == null)
+                return false;
+            Transform door = start.outsideDoorPosition != null ? start.outsideDoorPosition
+                : start.outsideShipSpawnPosition != null ? start.outsideShipSpawnPosition
+                : start.elevatorTransform;
+            return door != null && TrySampleNavMesh(door.position, NavAnchorSampleRadius, out anchor);
+        }
 
+        // #1702 D5: on a flooded moon a site the water reaches before the ceremony can end is
+        // dropped. The plane is BlacksiteHazardPolicy's transcription of vanilla FloodWeather
+        // (read-only), projected past the longest arrival timeout plus a five-minute ceremony.
+        private const float FloodProjectionSeconds = CongregationProgress.MaxArrivalTimeoutSeconds + 300f;
+
+        private static float ProjectedFloodPlane()
+        {
+            TimeOfDay time = TimeOfDay.Instance;
+            if (time == null || !IsFloodedWeather(time.currentLevelWeather))
+                return float.NegativeInfinity;
+            return BlacksiteRetrieval.BlacksiteHazardPolicy.FloodPlaneHeight(time.currentWeatherVariable, time.currentWeatherVariable2,
+                time.globalTime + FloodProjectionSeconds * time.globalTimeSpeedMultiplier);
+        }
+
+        // A16->A10: match CongregationWeatherGate by checking WeatherRegistry's resolved weather
+        // name in addition to the vanilla Flooded enum value.
+        private static bool IsFloodedWeather(LevelWeatherType weather)
+        {
+            if (weather == LevelWeatherType.Flooded)
+                return true;
+
+            string registryName = Y4NGZCompany.Core.Compatibility.WeatherChangeAlerts.TryGetRegistryName(weather);
+            return !string.IsNullOrWhiteSpace(registryName)
+                && registryName.IndexOf("Flood", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>Returns false while the job still owes work. When it returns true the sweep is
+        /// finished and cleared; <see cref="RankedSites"/> holds what it found.</summary>
+        private static bool AdvanceRitualPlacementJob()
+        {
             long sliceStart = System.Diagnostics.Stopwatch.GetTimestamp();
             int radialTotal = RitualRadialRadii.Length * RitualRadialSteps;
 
@@ -1704,8 +2232,9 @@ namespace Y4NGZCompany.Escalations.Congregation
                     while (_placementNodeCursor < nodeCount)
                     {
                         GameObject node = _placementNodes[_placementNodeCursor++];
-                        if (node != null)
-                            TryAddPlacementCandidate(ResolveNavMeshPosition(node.transform.position, 16f), 6f);
+                        // #1702 D2: a point with no NavMesh near it is no candidate.
+                        if (node != null && TrySampleNavMesh(node.transform.position, 16f, out Vector3 sampled))
+                            TryAddPlacementCandidate(sampled, 6f);
                         if (RitualSliceExhausted(sliceStart))
                             return false;
                     }
@@ -1721,7 +2250,8 @@ namespace Y4NGZCompany.Escalations.Congregation
                         int step = index % RitualRadialSteps;
                         float angle = _placementBaseAngle + (step * (360f / RitualRadialSteps) * Mathf.Deg2Rad);
                         Vector3 offset = new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle)) * radius;
-                        TryAddPlacementCandidate(ResolveNavMeshPosition(_placementMain + offset, 28f), 7f);
+                        if (TrySampleNavMesh(_placementMain + offset, 28f, out Vector3 sampled))
+                            TryAddPlacementCandidate(sampled, 7f);
                         if (RitualSliceExhausted(sliceStart))
                             return false;
                     }
@@ -1732,6 +2262,10 @@ namespace Y4NGZCompany.Escalations.Congregation
                 {
                     while (_placementScoreCursor < PlacementCandidates.Count)
                     {
+                        // A candidate can cost both anchor paths; one that would overrun this
+                        // frame's path budget waits for the next frame.
+                        if (PathChecksLeftThisFrame() < 2)
+                            return false;
                         ScoreRitualCandidate(PlacementCandidates[_placementScoreCursor++]);
                         if (RitualSliceExhausted(sliceStart))
                             return false;
@@ -1744,17 +2278,10 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (_placementRejections > 0)
             {
                 ContractsBootstrap.Log?.LogDebug(
-                    $"[MoonContracts.Cult] Ritual placement rejected {_placementRejections} of {PlacementCandidates.Count} candidate(s); last blocker={_placementLastBlocker}.");
+                    $"[MoonContracts.Cult] Ritual placement rejected {_placementRejections} of {PlacementCandidates.Count} candidate(s); last blocker={_placementLastBlocker}; {_rankedSiteCount} reachable site(s) ranked.");
             }
 
-            if (_placementBest != Vector3.zero)
-            {
-                position = _placementBest + Vector3.up * 0.05f;
-                rotation = GetRitualRotation(position, _placementMain, _placementShip);
-                placed = true;
-            }
-
-            ResetRitualPlacementJob();
+            ClearPlacementSearch();
             return true;
         }
 
@@ -1772,6 +2299,13 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (shipDistance < 28f || mainDistance < 35f || mainDistance > 120f)
                 return;
 
+            if (candidate.y < _placementFloodPlane)
+            {
+                _placementRejections++;
+                _placementLastBlocker = "projected flood";
+                return;
+            }
+
             Quaternion candidateRotation = GetRitualRotation(candidate, _placementMain, _placementShip);
             if (!HasRitualClearance(candidate, candidateRotation, out string blocker))
             {
@@ -1785,11 +2319,65 @@ namespace Y4NGZCompany.Escalations.Congregation
                 - Mathf.Abs(mainDistance - desiredMainDistance) * 1.5f
                 + Mathf.Min(shipDistance, 90f) * 0.18f
                 + UnityEngine.Random.Range(0f, 12f);
-            if (score > _placementBestScore)
+            // #1702 D2: only a candidate that would enter the ranked list pays for the path proofs.
+            if (!CanRankSite(candidate, score))
+                return;
+            if (!TryMeasureBudgetedPath(_placementShipNav, candidate, out _))
             {
-                _placementBestScore = score;
-                _placementBest = candidate;
+                _placementRejections++;
+                _placementLastBlocker = "no complete path from the ship";
+                return;
             }
+
+            if (!TryMeasureBudgetedPath(_placementMainNav, candidate, out _))
+            {
+                _placementRejections++;
+                _placementLastBlocker = "no complete path from the main entrance";
+                return;
+            }
+
+            RankSite(candidate, score);
+        }
+
+        /// <summary>A candidate can enter the ranked list when no ranked site within
+        /// <see cref="RitualRankedSiteSpacing"/> scores at least as well and the list has room or the
+        /// candidate beats its worst entry.</summary>
+        private static bool CanRankSite(Vector3 candidate, float score)
+        {
+            for (int i = 0; i < _rankedSiteCount; i++)
+            {
+                if (RankedSiteScores[i] >= score && HorizontalDistance(RankedSites[i], candidate) < RitualRankedSiteSpacing)
+                    return false;
+            }
+
+            return _rankedSiteCount < RitualRankedSiteCount || score > RankedSiteScores[_rankedSiteCount - 1];
+        }
+
+        /// <summary>Inserts a path-proven site in score order, dropping the lower-scored ranked sites
+        /// it stands too close to and, when the list is full, the worst one.</summary>
+        private static void RankSite(Vector3 site, float score)
+        {
+            int kept = 0;
+            for (int i = 0; i < _rankedSiteCount; i++)
+            {
+                if (HorizontalDistance(RankedSites[i], site) < RitualRankedSiteSpacing)
+                    continue;
+                RankedSites[kept] = RankedSites[i];
+                RankedSiteScores[kept] = RankedSiteScores[i];
+                kept++;
+            }
+
+            int at = Mathf.Min(kept, RitualRankedSiteCount - 1);
+            while (at > 0 && RankedSiteScores[at - 1] < score)
+            {
+                RankedSites[at] = RankedSites[at - 1];
+                RankedSiteScores[at] = RankedSiteScores[at - 1];
+                at--;
+            }
+
+            RankedSites[at] = site;
+            RankedSiteScores[at] = score;
+            _rankedSiteCount = Mathf.Min(kept + 1, RitualRankedSiteCount);
         }
 
         /// <summary>Spatial-hash replacement for the O(n^2) "further than minDistance from every
@@ -1931,8 +2519,9 @@ namespace Y4NGZCompany.Escalations.Congregation
             }
         }
 
-        // #845 D: far and hidden first, then relax visibility, then 30-60 m (hidden first), then the
-        // old 17-30 m ring.
+        // #845 D far spawn tiers, now for the congregation's one approach node (#1702 D4): far and
+        // hidden first, then relax visibility, then 30-60 m (hidden first). The old 17-30 m ring
+        // fallback is gone: a site with no approach node fails its plan.
         private static readonly SpawnTier[] SpawnTiers =
         {
             new SpawnTier(FarSpawnMinDistance, FarSpawnMaxDistance, true),
@@ -1941,43 +2530,199 @@ namespace Y4NGZCompany.Escalations.Congregation
             new SpawnTier(NearSpawnMinDistance, FarSpawnMinDistance, false),
         };
 
+        // Created by BeginRitualPlacementJob before the first path proof; TryMeasureCompletePath
+        // relies on it.
         private static NavMeshPath _spawnPath;
         private static readonly Vector3[] SpawnPathCorners = new Vector3[64];
 
-        /// <summary>Server, trigger frame (#845 D): one spawn per congregant on an outside AI node
-        /// 60-150 m (horizontal) from the ritual point, NavMesh-sampled, with a complete path to that
-        /// congregant's ritual spot, out of every living player's sight and at least 7.5 m from the
-        /// other spawns; the run blend brings them in. Falls back through
-        /// <see cref="SpawnTiers"/>, then to the old ring. Path checks are capped per tier so a moon
-        /// with many unreachable nodes cannot turn this into the trigger-frame stall #705 removed.
-        /// <paramref name="longestPath"/> feeds the per-ceremony arrival timeout.</summary>
-        private static Vector3[] ResolveCultistSpawnPositions(Vector3 ritualPoint, Quaternion rotation, Vector3[] spots, out float longestPath)
-        {
-            int count = spots.Length;
-            var results = new Vector3[count];
-            var used = new List<Vector3>(count);
-            longestPath = 0f;
-            if (_spawnPath == null)
-                _spawnPath = new NavMeshPath();
+        // ---- #1702 site plan (D2-D4) -------------------------------------------------------------
+        // The sweep ranks up to RitualRankedSiteCount sites that the ship and the main entrance both
+        // reach. D3 retry: the plan walks that list in score order, one site per attempt and at most
+        // RitualMaxSiteAttempts a round; the sweep is never re-run, and ranked sites stand
+        // RitualRankedSiteSpacing apart so a retry is new ground. A site's plan validates the drum,
+        // the drummer spot (only when the roster has a Black congregant) and every ring spot
+        // (snapped onto the NavMesh, accepted by
+        // CongregationPlacementRules, complete path to the site), then picks ONE approach node and
+        // proves a complete path from every congregant's slot around it to that congregant's own
+        // spot. Nothing reaches the ceremony statics until a whole plan succeeds. Every CalculatePath
+        // of the sweep and the plan counts against CongregationPathChecksPerFrame (the old trigger
+        // frame ran up to ~40 of them); the rest of the plan shares the sweep's 2 ms slice.
+        private const int CongregationPathChecksPerFrame = 8;
+        private const float RingSpotSampleRadius = 6f;
+        private const float GroupSpawnRadius = 2.5f;
+        private const float GroupSpawnSpacing = 1.6f;
+        private const float GroupSpawnMinSeparation = 1f;
+        private const float GroupSpawnSampleRadius = 1.5f;
+        private const int GroupSpawnSlotAttempts = 3;
+        private static int _pathCheckFrame = -1;
+        private static int _pathChecksThisFrame;
 
-            // Candidate nodes, sampled once and shuffled so congregants do not always come from the
-            // same side. Visibility is resolved lazily and cached per node for this call.
-            var nodes = new List<Vector3>();
-            GameObject[] aiNodes = RoundManager.Instance != null ? RoundManager.Instance.outsideAINodes : null;
-            if (aiNodes != null)
+        /// <summary>One ranked site's plan, filled by <see cref="BuildSitePlan"/>. Nothing in it
+        /// reaches the ceremony statics until it has <see cref="Succeeded"/>.</summary>
+        private sealed class SitePlan
+        {
+            internal readonly Vector3 Site;
+            internal readonly Vector3 RitualPoint;
+            internal readonly Quaternion RitualRotation;
+            internal readonly Vector3[] Spots;
+            internal readonly Vector3[] Spawns;
+            internal Vector3 DrumPosition;
+            internal float DrumYaw;
+            internal Vector3 DrumSpot;
+            internal Vector3 DrummerFacePoint;
+            internal int DrummerIndex = -1;
+            internal int ApproachTier = -1;
+            internal Vector3 ApproachNode;
+            internal int CandidateNodes;
+            internal float LongestPath;
+            internal bool Succeeded;
+            internal string Failure;
+
+            internal SitePlan(Vector3 site, Quaternion ritualRotation, int count)
             {
-                for (int i = 0; i < aiNodes.Length; i++)
+                Site = site;
+                RitualPoint = site + Vector3.up * 0.05f;
+                RitualRotation = ritualRotation;
+                Spots = new Vector3[count];
+                Spawns = new Vector3[count];
+            }
+        }
+
+        private static void BeginNextSitePlan()
+        {
+            Vector3 site = RankedSites[_siteAttempts++];
+            _sitePlan = new SitePlan(site, GetRitualRotation(site, _placementMain, _placementShip), PendingRoles.Count);
+            _sitePlanJob = BuildSitePlan(_sitePlan, PendingRoles);
+        }
+
+        /// <summary>Runs this frame's slice of the site plan. True when the plan has finished,
+        /// successful or not; <paramref name="plan"/> is then its result.</summary>
+        private static bool AdvanceSitePlan(out SitePlan plan)
+        {
+            plan = _sitePlan;
+            _planSliceStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_sitePlanJob.MoveNext())
+                return false;
+
+            _sitePlanJob = null;
+            _sitePlan = null;
+            return true;
+        }
+
+        /// <summary>Server, over frames: fills <paramref name="plan"/> for its site. The drum stands
+        /// behind the fire relative to the ritual rotation, outside the ring, with its +Z facing away
+        /// from the fire; the drummer's spot is the measured offset in the drum frame (#845 D). The
+        /// first black congregant by index drums and the ring is laid out for everyone else. Leaves
+        /// <see cref="SitePlan.Failure"/> set on the first check that fails.</summary>
+        private static IEnumerator BuildSitePlan(SitePlan plan, List<CultistRole> roles)
+        {
+            int count = roles.Count;
+            float siteHeight = plan.Site.y;
+            Quaternion yawRotation = Quaternion.Euler(0f, plan.RitualRotation.eulerAngles.y, 0f);
+            Quaternion drumRotation = yawRotation * Quaternion.Euler(0f, 180f, 0f);
+            plan.DrumYaw = drumRotation.eulerAngles.y;
+            Vector3 drumIdeal = plan.RitualPoint + yawRotation * new Vector3(0f, 0f, -DrumBehindFireMeters);
+            if (!TrySnapRitualSpot(drumIdeal, DrumSampleRadius, siteHeight, out plan.DrumPosition, out string failure))
+            {
+                plan.Failure = "the drum " + failure;
+                yield break;
+            }
+
+            while (PlanMustYield())
+                yield return null;
+            if (!TryMeasureBudgetedPath(plan.DrumPosition, plan.Site, out _))
+            {
+                plan.Failure = "the drum has no complete path to the site";
+                yield break;
+            }
+
+            // #1702: no Black congregant, no drummer spot to validate.
+            plan.DrummerIndex = roles.IndexOf(CultistRole.Black);
+            if (plan.DrummerIndex >= 0)
+            {
+                Vector3 drumSpotIdeal = plan.DrumPosition + drumRotation * DrummerOffsetInDrumFrame;
+                if (!TrySnapRitualSpot(drumSpotIdeal, DrummerSpotSampleRadius, siteHeight, out plan.DrumSpot, out failure))
                 {
-                    GameObject node = aiNodes[i];
-                    if (node == null)
-                        continue;
-                    float distance = HorizontalDistance(node.transform.position, ritualPoint);
-                    if (distance < NearSpawnMinDistance - 4f || distance > FarSpawnMaxDistance + 4f)
-                        continue;
-                    if (NavMesh.SamplePosition(node.transform.position, out NavMeshHit hit, 4f, NavMesh.AllAreas))
-                        nodes.Add(hit.position);
+                    plan.Failure = "the drummer spot " + failure;
+                    yield break;
+                }
+
+                if (Vector3.Distance(plan.DrumSpot, drumSpotIdeal) > CongregationPlacementRules.MaxDrumSeatError
+                    || NavMesh.Raycast(plan.DrumSpot, plan.DrumPosition, out _, NavMesh.AllAreas))
+                {
+                    plan.Failure = "drummer cannot reach the drumhead from the sampled seat";
+                    yield break;
+                }
+                while (PlanMustYield())
+                    yield return null;
+                if (!TryMeasureBudgetedPath(plan.DrumSpot, plan.Site, out _))
+                {
+                    plan.Failure = "the drummer spot has no complete path to the site";
+                    yield break;
+                }
+
+                plan.DrummerFacePoint = plan.DrumSpot + drumRotation * new Vector3(0f, 0f, -2f);
+            }
+
+            int ringTotal = plan.DrummerIndex >= 0 ? count - 1 : count;
+            int ringIndex = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (i == plan.DrummerIndex)
+                {
+                    plan.Spots[i] = plan.DrumSpot;
+                    continue;
+                }
+
+                Vector3 ideal = plan.RitualPoint + GetRitualSpotOffset(plan.RitualRotation, ringIndex++, ringTotal, roles[i]);
+                if (!TrySnapRitualSpot(ideal, RingSpotSampleRadius, siteHeight, out plan.Spots[i], out failure))
+                {
+                    plan.Failure = $"ring spot {i} " + failure;
+                    yield break;
+                }
+
+                while (PlanMustYield())
+                    yield return null;
+                Vector3 spot = plan.Spots[i];
+                if (!CongregationPlacementRules.Separated(spot, plan.DrumPosition)
+                    || !CongregationPlacementRules.Separated(spot, plan.RitualPoint)
+                    || (plan.DrummerIndex >= 0 && !CongregationPlacementRules.Separated(spot, plan.DrumSpot))
+                    || NavMesh.Raycast(spot, plan.Site, out _, NavMesh.AllAreas))
+                {
+                    plan.Failure = $"ring spot {i} is crowded or separated from the fire";
+                    yield break;
+                }
+                for (int previous = 0; previous < i; previous++)
+                    if (!CongregationPlacementRules.Separated(spot, plan.Spots[previous]))
+                    {
+                        plan.Failure = $"ring spots {i} and {previous} overlap";
+                        yield break;
+                    }
+                if (!TryMeasureBudgetedPath(plan.Spots[i], plan.Site, out _))
+                {
+                    plan.Failure = $"ring spot {i} has no complete path to the site";
+                    yield break;
                 }
             }
+
+            // D4 approach nodes: outside AI nodes 30-150 m from the site, snapped and shuffled so the
+            // congregation does not always come from the same side. Visibility is cached per node.
+            var nodes = new List<Vector3>();
+            GameObject[] aiNodes = RoundManager.Instance != null ? RoundManager.Instance.outsideAINodes : null;
+            for (int n = 0; aiNodes != null && n < aiNodes.Length; n++)
+            {
+                if (RitualSliceExhausted(_planSliceStart))
+                    yield return null;
+                GameObject node = aiNodes[n];
+                if (node == null)
+                    continue;
+                float distance = HorizontalDistance(node.transform.position, plan.Site);
+                if (distance < NearSpawnMinDistance - 4f || distance > FarSpawnMaxDistance + 4f)
+                    continue;
+                if (TrySampleNavMesh(node.transform.position, 4f, out Vector3 sampled))
+                    nodes.Add(sampled);
+            }
+
             for (int i = nodes.Count - 1; i > 0; i--)
             {
                 int j = UnityEngine.Random.Range(0, i + 1);
@@ -1985,83 +2730,163 @@ namespace Y4NGZCompany.Escalations.Congregation
                 nodes[i] = nodes[j];
                 nodes[j] = swap;
             }
+
+            plan.CandidateNodes = nodes.Count;
             var visibility = new sbyte[nodes.Count]; // 0 unknown, 1 hidden, 2 visible
-
-            int farHidden = 0;
-            for (int i = 0; i < count; i++)
+            var pathFailed = new bool[nodes.Count];  // a path proof already failed at this node
+            for (int tier = 0; tier < SpawnTiers.Length; tier++)
             {
-                bool found = false;
-                float pathLength = 0f;
-                Vector3 resolved = Vector3.zero;
-                for (int tier = 0; tier < SpawnTiers.Length && !found; tier++)
+                SpawnTier spawnTier = SpawnTiers[tier];
+                int tried = 0;
+                for (int n = 0; n < nodes.Count && tried < SpawnApproachNodesPerTier; n++)
                 {
-                    SpawnTier spawnTier = SpawnTiers[tier];
-                    int pathChecks = 0;
-                    for (int n = 0; n < nodes.Count && pathChecks < SpawnPathChecksPerTier; n++)
+                    Vector3 node = nodes[n];
+                    float distance = HorizontalDistance(node, plan.Site);
+                    if (pathFailed[n] || distance < spawnTier.Min || distance > spawnTier.Max)
+                        continue;
+                    if (RitualSliceExhausted(_planSliceStart))
+                        yield return null;
+                    if (spawnTier.Hidden)
                     {
-                        Vector3 candidate = nodes[n];
-                        float distance = HorizontalDistance(candidate, ritualPoint);
-                        if (distance < spawnTier.Min || distance > spawnTier.Max || IsNearUsedSpawn(used, candidate))
+                        if (visibility[n] == 0)
+                            visibility[n] = IsSpawnVisibleToAnyPlayer(node) ? (sbyte)2 : (sbyte)1;
+                        if (visibility[n] == 2)
                             continue;
-                        if (spawnTier.Hidden)
-                        {
-                            if (visibility[n] == 0)
-                                visibility[n] = IsSpawnVisibleToAnyPlayer(candidate) ? (sbyte)2 : (sbyte)1;
-                            if (visibility[n] == 2)
-                                continue;
-                        }
-
-                        pathChecks++;
-                        if (!TryMeasureCompletePath(candidate, spots[i], out float length))
-                            continue;
-
-                        resolved = candidate;
-                        pathLength = length;
-                        found = true;
-                        if (tier == 0)
-                            farHidden++;
-                        break;
                     }
-                }
 
-                if (!found)
-                {
-                    resolved = ResolveRingSpawnPosition(ritualPoint, rotation, i, used);
-                    pathLength = TryMeasureCompletePath(resolved, spots[i], out float ringLength)
-                        ? ringLength
-                        : HorizontalDistance(resolved, spots[i]);
-                }
+                    tried++;
+                    // The cheap gate: a node that cannot reach the site never gets slots.
+                    while (PlanMustYield())
+                        yield return null;
+                    if (!TryMeasureBudgetedPath(node, plan.Site, out _))
+                    {
+                        pathFailed[n] = true;
+                        continue;
+                    }
 
-                used.Add(resolved);
-                results[i] = resolved;
-                longestPath = Mathf.Max(longestPath, pathLength);
+                    if (!TryPlaceGroupSpawns(node, spawnTier.Hidden, plan.Spawns))
+                        continue;
+
+                    float longest = 0f;
+                    bool reachable = true;
+                    for (int i = 0; i < count && reachable; i++)
+                    {
+                        while (PlanMustYield())
+                            yield return null;
+                        reachable = TryMeasureBudgetedPath(plan.Spawns[i], plan.Spots[i], out float length);
+                        longest = Mathf.Max(longest, length);
+                    }
+
+                    if (!reachable)
+                    {
+                        pathFailed[n] = true;
+                        continue;
+                    }
+
+                    plan.ApproachTier = tier;
+                    plan.ApproachNode = node;
+                    plan.LongestPath = longest;
+                    plan.Succeeded = true;
+                    yield break;
+                }
             }
 
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Cult] Spawn placement: {farHidden}/{count} far and hidden from {nodes.Count} candidate node(s).");
-            return results;
+            plan.Failure = nodes.Count == 0
+                ? $"no outside AI node {NearSpawnMinDistance:0}-{FarSpawnMaxDistance:0} m from the site"
+                : $"no approach node among {nodes.Count} gives every congregant a complete path to its spot";
         }
 
-        /// <summary>The pre-#845 D 17-30 m ring around the ritual, now the last fallback.</summary>
-        private static Vector3 ResolveRingSpawnPosition(Vector3 ritualPoint, Quaternion rotation, int index, List<Vector3> used)
+        /// <summary>#1702 D2: snaps a ritual spot onto the NavMesh and applies
+        /// <see cref="CongregationPlacementRules.EvaluateSpot"/> against its ideal point and the site
+        /// height; <paramref name="failure"/> says why not.</summary>
+        private static bool TrySnapRitualSpot(Vector3 ideal, float sampleRadius, float siteHeight, out Vector3 snapped, out string failure)
         {
-            float[] angleOffsets = { 18f, 82f, 146f, 214f, 278f, 334f, 48f, 116f, 244f, 306f };
-            for (int attempt = 0; attempt < 14; attempt++)
+            if (!TrySampleNavMesh(ideal, sampleRadius, out snapped))
             {
-                float angle = angleOffsets[index % angleOffsets.Length] + attempt * 19f + UnityEngine.Random.Range(-8f, 8f);
-                float radius = UnityEngine.Random.Range(17f, 30f);
-                Vector3 local = Quaternion.Euler(0f, angle, 0f) * Vector3.forward * radius;
-                Vector3 candidate = ritualPoint + rotation * local;
-                if (!NavMesh.SamplePosition(candidate, out NavMeshHit hit, 8f, NavMesh.AllAreas))
-                    continue;
-                if (HorizontalDistance(hit.position, ritualPoint) < 12f || HorizontalDistance(hit.position, ritualPoint) > 38f)
-                    continue;
-                if (IsNearUsedSpawn(used, hit.position))
-                    continue;
-
-                return hit.position;
+                failure = $"has no NavMesh within {sampleRadius:0.0} m";
+                return false;
             }
 
-            return ResolveNavMeshPosition(ritualPoint + rotation * (Quaternion.Euler(0f, angleOffsets[index % angleOffsets.Length], 0f) * Vector3.forward * (16f + index)), 16f);
+            switch (CongregationPlacementRules.EvaluateSpot(ideal, snapped, siteHeight))
+            {
+                case RitualSpotVerdict.TooFarFromIdeal:
+                    failure = $"snapped {Vector3.Distance(ideal, snapped):0.00} m from its ideal point";
+                    return false;
+                case RitualSpotVerdict.TooFarFromSiteHeight:
+                    failure = $"stands {Mathf.Abs(snapped.y - siteHeight):0.00} m off the site height";
+                    return false;
+                default:
+                    failure = null;
+                    return true;
+            }
+        }
+
+        /// <summary>#1702 D4: the congregation's slots on a circle around one approach node, a few
+        /// metres apart so they walk in together: each snapped onto the NavMesh, at least
+        /// <see cref="GroupSpawnMinSeparation"/> from the others and, for a hidden tier, out of every
+        /// living player's sight. A slot that fails tries a wider radius at a half-step offset. False
+        /// when a congregant has no slot.</summary>
+        private static bool TryPlaceGroupSpawns(Vector3 node, bool hidden, Vector3[] slots)
+        {
+            int count = slots.Length;
+            float step = 360f / Mathf.Max(1, count);
+            float radius = Mathf.Max(GroupSpawnRadius, count * GroupSpawnSpacing / (2f * Mathf.PI));
+            float baseAngle = UnityEngine.Random.Range(0f, 360f);
+            for (int i = 0; i < count; i++)
+            {
+                bool placed = false;
+                for (int attempt = 0; attempt < GroupSpawnSlotAttempts && !placed; attempt++)
+                {
+                    float angle = (baseAngle + (i + attempt * 0.5f) * step) * Mathf.Deg2Rad;
+                    Vector3 ideal = node + new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle)) * (radius * (1f + 0.5f * attempt));
+                    if (!TrySampleNavMesh(ideal, GroupSpawnSampleRadius, out Vector3 slot)
+                        || IsNearPlacedSlot(slots, i, slot)
+                        || (hidden && IsSpawnVisibleToAnyPlayer(slot)))
+                        continue;
+                    slots[i] = slot;
+                    placed = true;
+                }
+
+                if (!placed)
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsNearPlacedSlot(Vector3[] slots, int placed, Vector3 position)
+        {
+            for (int i = 0; i < placed; i++)
+            {
+                if (HorizontalDistance(slots[i], position) < GroupSpawnMinSeparation)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool PlanMustYield()
+        {
+            return PathChecksLeftThisFrame() < 1 || RitualSliceExhausted(_planSliceStart);
+        }
+
+        private static int PathChecksLeftThisFrame()
+        {
+            if (_pathCheckFrame != Time.frameCount)
+            {
+                _pathCheckFrame = Time.frameCount;
+                _pathChecksThisFrame = 0;
+            }
+
+            return CongregationPathChecksPerFrame - _pathChecksThisFrame;
+        }
+
+        /// <summary>One counted CalculatePath; callers check <see cref="PathChecksLeftThisFrame"/>
+        /// first.</summary>
+        private static bool TryMeasureBudgetedPath(Vector3 from, Vector3 to, out float length)
+        {
+            _pathChecksThisFrame++;
+            return TryMeasureCompletePath(from, to, out length);
         }
 
         private static bool TryMeasureCompletePath(Vector3 from, Vector3 to, out float length)
@@ -2111,21 +2936,18 @@ namespace Y4NGZCompany.Escalations.Congregation
             return false;
         }
 
-        private static bool IsNearUsedSpawn(List<Vector3> used, Vector3 position)
-        {
-            for (int i = 0; i < used.Count; i++)
-            {
-                if (HorizontalDistance(used[i], position) < 7.5f)
-                    return true;
-            }
-
-            return false;
-        }
-
         private static Vector3 GetRitualSpotOffset(Quaternion rotation, int index, int total, CultistRole role)
         {
             float radius = role == CultistRole.White ? 2.35f : 3.65f;
             float angle = total <= 0 ? 0f : (index * 360f / total) + (role == CultistRole.White ? 0f : 18f);
+            // Dense custom rosters need staggered radii. Round an odd count up
+            // so the first and last slots cannot pinch together at the seam.
+            if (total >= 10)
+            {
+                int slots = total + (total & 1);
+                angle = (index + 0.5f) * 360f / slots;
+                radius = (index & 1) == 0 ? 2.35f : 3.65f;
+            }
             Vector3 local = Quaternion.Euler(0f, angle, 0f) * Vector3.forward * radius;
             return rotation * local;
         }
@@ -2313,8 +3135,9 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static void UpdateLocalCeremonyAudio()
         {
             UpdateDetectionSuspenseFade();
+            UpdateCeremonyAudioFadeOut();
 
-            if (!CanPlayLocalChants)
+            if (!CanPlayLocalChants && _ceremonyFadeDuration <= 0f)
                 StopLocalChants();
             bool live = _active && !_complete && !_ruined && _ritualPoint != Vector3.zero;
             // #845 D: the drum stands at the site from the moment it is known, before the first
@@ -2339,8 +3162,53 @@ namespace Y4NGZCompany.Escalations.Congregation
             UpdateDrummerPhaseLock(now);
         }
 
+        private static void BeginCeremonyAudioFadeOut(float durationSeconds)
+        {
+            if (durationSeconds <= 0.05f)
+            {
+                StopLocalCeremonyAudio();
+                return;
+            }
+
+            _ceremonyFadeStartTime = Time.time;
+            _ceremonyFadeDuration = durationSeconds;
+            _ceremonyFadeStartBlowsVolume = _blowsSource != null ? _blowsSource.volume : 0f;
+            _ceremonyFadeStartDrumVolume = _drumSource != null ? _drumSource.volume : 0f;
+            _ceremonyFadeStartChantVolume = CongregationAudioMix.ChantVolumeFor(1);
+            if (_detectionSuspenseSource != null && _detectionSuspenseSource.isPlaying)
+            {
+                _detectionSuspenseFadeStartTime = Time.time;
+                _detectionSuspenseStopTime = Time.time + durationSeconds;
+            }
+        }
+
+        private static void UpdateCeremonyAudioFadeOut()
+        {
+            if (_ceremonyFadeDuration <= 0f)
+                return;
+
+            float t = Mathf.Clamp01((Time.time - _ceremonyFadeStartTime) / _ceremonyFadeDuration);
+            float scale = 1f - t;
+            if (_blowsSource != null && _blowsSource.isPlaying)
+                _blowsSource.volume = _ceremonyFadeStartBlowsVolume * scale;
+            if (_drumSource != null && _drumSource.isPlaying)
+                _drumSource.volume = _ceremonyFadeStartDrumVolume * scale;
+            for (CongregantAI actor = CongregantAI.LocalChantActors; actor != null; actor = actor.NextLocalChantActor)
+            {
+                if (actor.IsChantScheduled)
+                    actor.SetChantVolume(_ceremonyFadeStartChantVolume * scale);
+            }
+
+            if (t >= 1f)
+            {
+                _ceremonyFadeDuration = 0f;
+                StopCeremonySources();
+            }
+        }
+
         private static void StopLocalCeremonyAudio()
         {
+            _ceremonyFadeDuration = 0f;
             StopCeremonySources();
             StopDetectionSuspense();
         }
@@ -2658,10 +3526,17 @@ namespace Y4NGZCompany.Escalations.Congregation
                 UnityEngine.Object.DontDestroyOnLoad(obj);
                 _detectionSuspenseSource = obj.AddComponent<AudioSource>();
                 _detectionSuspenseSource.playOnAwake = false;
-                _detectionSuspenseSource.spatialBlend = 0f;
+                // A10-F8 / B6-F24: spatialize detection suspense at the ritual site instead of
+                // broadcasting globally in 2D to players inside the facility or across the map.
+                _detectionSuspenseSource.spatialBlend = 1f;
                 _detectionSuspenseSource.rolloffMode = AudioRolloffMode.Linear;
+                _detectionSuspenseSource.minDistance = 14f;
+                _detectionSuspenseSource.maxDistance = 85f;
                 _detectionSuspenseSource.priority = 64;
             }
+
+            if (_ritualPoint != Vector3.zero)
+                _detectionSuspenseSource.transform.position = _ritualPoint;
 
             _detectionSuspenseSource.Stop();
             _detectionSuspenseSource.clip = clip;
@@ -2941,8 +3816,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             writer.WriteValueSafe(_tempoRampStartServerTime);
             writer.WriteValueSafe(_hasDrummer);
             writer.WriteValueSafe(_drummerNetworkObjectId);
-            // #1343 S2, appended last so the earlier fields keep their order.
-            writer.WriteValueSafe(_ceremonyEndServerTime);
+            writer.WriteValueSafe(_seraphimSlain);
         }
 
         private static void OnReceiveState(ulong senderClientId, FastBufferReader reader)
@@ -2952,10 +3826,7 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             try
             {
-                bool wasActive = _active;
                 bool wasCeremonyStarted = _ceremonyStarted;
-                bool wasComplete = _complete;
-                bool wasRuined = _ruined;
                 CultistRitualPhase previousPhase = _phase;
                 reader.ReadValueSafe(out _active);
                 reader.ReadValueSafe(out _complete);
@@ -2975,22 +3846,14 @@ namespace Y4NGZCompany.Escalations.Congregation
                 reader.ReadValueSafe(out _tempoRampStartServerTime);
                 reader.ReadValueSafe(out _hasDrummer);
                 reader.ReadValueSafe(out _drummerNetworkObjectId);
-                // #1343 S2: appended last so an older host's shorter payload still parses above.
-                _ceremonyEndServerTime = 0d;
-                if (reader.TryBeginRead(sizeof(double)))
-                    reader.ReadValue(out _ceremonyEndServerTime);
+                if (reader.TryBeginRead(sizeof(bool)))
+                    reader.ReadValue(out _seraphimSlain);
+                else
+                    _seraphimSlain = false;
                 _phase = (CultistRitualPhase)phase;
 
-                // #1343 S2: one band per message, on the rising edge only, so a duplicate or a
-                // late-join resend never re-announces and a stale terminal event never replays.
-                var previous = new CongregationAnnouncementSnapshot(wasActive, wasCeremonyStarted, wasComplete, wasRuined);
-                var current = new CongregationAnnouncementSnapshot(_active, _ceremonyStarted, _complete, _ruined);
-                EscalationAnnouncementKind announcement = EscalationAnnouncementEdges.SelectCongregation(
-                    previous, current, EscalationAnnouncementEdges.EventAge(_ceremonyEndServerTime, ServerNow()));
                 if (_active && _ceremonyStarted && !wasCeremonyStarted)
                     CreateLocalFire(_ritualPoint);
-                if (announcement != EscalationAnnouncementKind.None)
-                    EscalationAnnouncements.Show(announcement);
                 if (_active && _phase == CultistRitualPhase.Stare && previousPhase != CultistRitualPhase.Stare)
                     PlayDetectionSuspense();
                 if (!_active)
@@ -3003,18 +3866,23 @@ namespace Y4NGZCompany.Escalations.Congregation
             }
         }
 
-        private static bool IsRitualPhase(CultistRitualPhase phase)
+        internal static bool IsRitualPhase(CultistRitualPhase phase)
         {
             return phase == CultistRitualPhase.Phase1Idle
                 || phase == CultistRitualPhase.Phase2RedPray
                 || phase == CultistRitualPhase.Phase3AllPray;
         }
 
-        private static Vector3 ResolveNavMeshPosition(Vector3 origin, float maxDistance)
+        private static bool TrySampleNavMesh(Vector3 origin, float maxDistance, out Vector3 position)
         {
             if (NavMesh.SamplePosition(origin, out NavMeshHit hit, maxDistance, NavMesh.AllAreas))
-                return hit.position;
-            return origin;
+            {
+                position = hit.position;
+                return true;
+            }
+
+            position = default;
+            return false;
         }
 
         /// <summary>Cached for the round: entrances do not move once the dungeon is generated, and the
@@ -3037,7 +3905,7 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static Vector3 ResolveOutsideMainEntrancePosition()
         {
             EntranceTeleport best = null;
-            foreach (EntranceTeleport entrance in UnityEngine.Object.FindObjectsOfType<EntranceTeleport>())
+            foreach (EntranceTeleport entrance in Y4NGZCore.Moons.RoundEntranceCache.GetOrScan())
             {
                 if (entrance != null && entrance.entranceId == 0 && entrance.isEntranceToBuilding)
                 {
@@ -3056,19 +3924,6 @@ namespace Y4NGZCompany.Escalations.Congregation
             {
                 return StartOfRound.Instance?.elevatorTransform != null ? StartOfRound.Instance.elevatorTransform.position : Vector3.zero;
             }
-        }
-
-        private static bool CanCurrentLevelReceiveEscalation()
-        {
-            var level = StartOfRound.Instance?.currentLevel;
-            if (level == null || !level.spawnEnemiesAndScrap)
-                return false;
-
-            string name = level.PlanetName ?? string.Empty;
-            return name.IndexOf("Gordion", StringComparison.OrdinalIgnoreCase) < 0
-                && name.IndexOf("Company", StringComparison.OrdinalIgnoreCase) < 0
-                && name.IndexOf("Shutter", StringComparison.OrdinalIgnoreCase) < 0
-                && name.IndexOf("Liquidation", StringComparison.OrdinalIgnoreCase) < 0;
         }
 
         private static bool IsRoundRuntimeActive()

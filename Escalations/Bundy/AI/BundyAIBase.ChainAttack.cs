@@ -3,9 +3,9 @@ using UnityEngine;
 
 namespace Y4NGZCompany.Escalations.Bundy.AI;
 
-// Issues #281/#282: multi-rep attack sequences — the chain attack (3-4 alternating L/R swings
-// that keep advancing on the target) and the spin loop (the FullSpinSwing clip looped into a
-// sustained spin). Runtime-driven, no bundle change: both reuse existing attack states.
+// Multi-rep attack sequences: the chain attack (3-4 alternating L/R swings that keep advancing on
+// the target) and the spin attack (3-4 revolutions of the FullSpinSwing clip). Runtime-driven, no
+// bundle change: both reuse existing attack states.
 //
 // The whole sequence lives inside ONE ActionKind.Attack window. A rep handoff resets exactly
 // the per-swing state a fresh BeginBasicAttack would have set — contact latch, blade hitbox
@@ -15,25 +15,27 @@ namespace Y4NGZCompany.Escalations.Bundy.AI;
 // The LAST rep keeps its normal recover fallback, so the sequence exits through the ordinary
 // OnAttackRecover -> CompleteAction -> pursuit path with no new exit plumbing.
 //
-// The two sequences differ in animation entry, pattern, cadence, and movement:
-// - CHAIN (#281): pattern alternates L/R and reads as one flowing figure-8. Reps 2+ do NOT
-//   re-fire the AnyState trigger — that entered the clip at frame 0 and snapped him back to the
-//   swing's neutral guard pose mid follow-through. Instead the server fans out
-//   PlayChainAttackSwingCrossFadeClientRpc, which blends from the live pose straight into the
-//   next swing ChainAttackEntryOffsetClipFraction of the way in, skipping the wind-in. The
-//   handoff lands at ChainAttackHandoffClipFraction of the previous clip's playhead, well past
-//   its contact/active window, so the rep has already resolved hit-or-miss. Because the rep
-//   starts partway into the clip, its impact/recover/active-window timings are shifted earlier
-//   by that same entry offset so the damage window still tracks the visible blade arc.
-//   Every rep re-commits the lunge at the LIVE player, and between the impact and the next rep
-//   he glides at the victim at action-walk speed instead of holding still (see
-//   IsChainAttackGlideActive) — the cadence reads surge, glide, surge.
-// - SPIN LOOP (#282): pattern is the FullSpinSwing alone, re-entered through PlayAttack (the
-//   AnyState re-fire) at ~0.8 of the clip so the revolution mostly completes before blending
-//   into the next one, and reps do NOT lunge — DriveActionApproach's non-lunge branch walks him
-//   slowly at the target mid-spin. One resolution per revolution (per-rep _attackHitConfirmed)
-//   is the "one revolution cannot multi-hit" dedup; successive revolutions re-arm and can hit
-//   again. Standing outside the blade never latches, so it never damages.
+// The opener of both sequences is a plain BeginBasicAttack: AnyState trigger, clip from frame 0,
+// lunge. Reps 2+ do NOT re-fire the trigger, which would snap him back to the clip's frame 0.
+// Instead the server fans out PlayChainAttackSwingCrossFadeClientRpc, which blends from the live
+// pose straight into the next rep partway into its clip. Because the rep starts partway in, its
+// impact/recover/active-window timings are shifted earlier by that same entry offset so the
+// damage window still tracks the visible blade arc.
+// - CHAIN: the pattern alternates L/R and reads as one flowing figure-8. The next swing is entered
+//   ChainAttackEntryOffsetClipFraction of the way in, skipping the wind-in, and the handoff lands
+//   at ChainAttackHandoffClipFraction of the previous clip's playhead, well past its contact/active
+//   window, so the rep has already resolved hit-or-miss. Every rep re-commits the lunge at the LIVE
+//   player, and between the impact and the next rep he glides at the victim at action-walk speed
+//   instead of holding still (see IsChainAttackGlideActive) — the cadence reads surge, glide, surge.
+// - SPIN: one wind-up, cross-faded middle revolutions, one wind-down, all timed by
+//   BundySpinSchedule. Each later revolution enters the clip at the end of the wind-up and takes
+//   over from the previous one exactly one turn after that one's entry, before its wind-down; only
+//   the last revolution plays on into the wind-down until the animator's authored exit leaves the
+//   spin. Later revolutions do not lunge: from the opener's impact until the last revolution's
+//   impact he walks at the target at walk speed (see IsSpinAdvanceActive), then holds for the
+//   wind-down. One resolution per revolution (per-rep _attackHitConfirmed) means one revolution
+//   cannot multi-hit; successive revolutions re-arm and can hit again. Standing outside the blade
+//   never latches, so it never damages.
 //
 // Interruptions end a sequence the same way they end any attack: staggers/knockdowns go through
 // BeginTimedAction (which clears the sequence), a chainsaw wall impact or saw stall cancels the
@@ -59,15 +61,15 @@ public abstract partial class BundyAIBase
     private bool _chainAttackRepsLunge;
     private string _chainAttackLabel = "BundyChainAttack";
 
-    // #281: the impact delay of the CURRENT chain rep, already shifted earlier by the crossfade
-    // entry offset, or <= 0 when no crossfaded rep is running (opener, spin loop, lone attack).
-    // Everything that measures the swing clock against the re-stamped _actionStartedAt — the damage
-    // fallbacks here, and the lunge arrival/aim-freeze clocks in RootSync — must read the SAME
+    // The impact delay of the CURRENT cross-faded rep (chain rep or spin revolution 2+), already
+    // shifted earlier by its entry offset, or <= 0 when no cross-faded rep is running (opener, lone
+    // attack). Everything that measures the swing clock against the re-stamped _actionStartedAt — the
+    // damage fallbacks here, and the lunge arrival/aim-freeze clocks in RootSync — must read the SAME
     // number, or the surge and the aim freeze aim at a contact moment the rep no longer has.
     private float _chainAttackRepImpactDelayOverride = -1f;
 
-    /// <summary>Impact delay of the swing currently in flight: the chain rep's shifted delay when
-    /// one is running, otherwise the authored delay for the active attack index.</summary>
+    /// <summary>Impact delay of the swing currently in flight: the cross-faded rep's shifted delay
+    /// when one is running, otherwise the authored delay for the active attack index.</summary>
     private float EffectiveBasicAttackImpactDelay
     {
         get
@@ -147,10 +149,6 @@ public abstract partial class BundyAIBase
     protected virtual int SpinLoopMinRevolutions => 3;
     protected virtual int SpinLoopMaxRevolutions => 4;
 
-    /// <summary>Seconds from one revolution's start to the next re-trigger. Tuned to ~0.8 of the
-    /// spin clip so the revolution mostly completes before the next one blends in.</summary>
-    protected virtual float SpinLoopRepIntervalSeconds => 2.48f;
-
     /// <summary>
     /// Rolled at the BeginBasicAttack call site in TryBeginAttackOpportunity. The chain requires
     /// the lunge (its advance IS DriveActionApproach's lunge branch); both require the
@@ -216,17 +214,21 @@ public abstract partial class BundyAIBase
             _chainAttackTotalReps = UnityEngine.Random.Range(SpinLoopMinRevolutions, SpinLoopMaxRevolutions + 1);
             _chainAttackRepsLunge = false;
             _chainAttackLabel = "BundySpinLoop";
-            _chainAttackNextRepAt = Time.time + Mathf.Max(0.5f, SpinLoopRepIntervalSeconds);
+            _chainAttackNextRepAt = Time.time + BundySpinSchedule.Revolution(
+                1, _chainAttackTotalReps, AttackActiveLeadSeconds, AttackActiveTrailSeconds).EndSeconds;
         }
 
         _chainAttackRepsRemaining = _chainAttackTotalReps - 1;
         _chainAttackRepNumber = 1;
         _chainAttackPatternCursor = 0;
+        string plannedLength = combo == ComboAttackKind.SpinLoop
+            ? $", length={BundySpinSchedule.ActionSeconds(_chainAttackTotalReps):F2}s"
+            : string.Empty;
         LogInfo(
             BundyLogCategory.Combat,
             0,
             $"{_chainAttackLabel} begin: reps={_chainAttackTotalReps}, opener={openerAttackIndex}, " +
-            $"target={PlayerLabel(_activeBasicVictim)}.");
+            $"target={PlayerLabel(_activeBasicVictim)}{plannedLength}.");
     }
 
     private readonly int[] _spinLoopPatternScratch = new int[1];
@@ -252,6 +254,23 @@ public abstract partial class BundyAIBase
             !_lungeActive &&
             !_sawStalled &&
             !_chainsawWallImpactResolved;
+    }
+
+    /// <summary>
+    /// True while a spin sequence owes its walking advance (BundySpinSchedule.AdvancesDuring): from
+    /// the opener's impact until the last revolution's impact. MaintainActionMovement, the recovery
+    /// hold and DriveActionApproach read it so he walks at the live victim at walk speed instead of
+    /// holding still. Owner-only, like the rest of the action movement code.
+    /// </summary>
+    private bool IsSpinAdvanceActive()
+    {
+        return _actionKind == ActionKind.Attack &&
+            _chainAttackTotalReps > 1 &&
+            !_chainAttackRepsLunge &&
+            !_lungeActive &&
+            !_sawStalled &&
+            !_chainsawWallImpactResolved &&
+            BundySpinSchedule.AdvancesDuring(_chainAttackRepNumber, _chainAttackTotalReps, _actionImpactResolved);
     }
 
     private void ClearChainAttack()
@@ -314,6 +333,14 @@ public abstract partial class BundyAIBase
             return;
         }
 
+        // A revolution the server's own body cannot show gets no damage window and no advance: the
+        // sequence ends and the current revolution recovers as usual.
+        if (IsServer && !_chainAttackRepsLunge && GetSpinRevolutionBlendBlocker() != null)
+        {
+            CancelChainAttack("the animator left the spin");
+            return;
+        }
+
         BeginNextChainAttackRep(victim);
     }
 
@@ -334,31 +361,27 @@ public abstract partial class BundyAIBase
         _activeAttackIndex = attackIndex;
         _lastAttackIndex = attackIndex;
 
-        float clipLength = GetBasicAttackClipLengthSeconds(attackIndex);
-        // Chain reps are crossfaded into partway through the clip; the spin loop still re-enters
-        // from frame 0 through PlayAttack, so its offset is zero and its timings are untouched.
-        float entryOffsetSeconds = _chainAttackRepsLunge
-            ? Mathf.Max(0f, ResolvedChainAttackEntryOffsetFraction * clipLength)
-            : 0f;
-
-        // The authored impact/recover delays are measured from clip frame 0. This rep's clip is
-        // ALREADY entryOffsetSeconds along, so subtract the offset: without it the damage window
-        // would open that much after the blade has visibly swung through.
-        float impactDelay = Mathf.Max(
-            ChainAttackMinRepImpactSeconds,
-            GetBasicAttackImpactDelay(attackIndex) - entryOffsetSeconds);
-        float recoverDelay = Mathf.Max(
-            impactDelay + 0.1f,
-            GetBasicAttackRecoverDelay(attackIndex) - entryOffsetSeconds);
-
-        // Publish the shifted delay before anything reads the swing clock this frame: the lunge
-        // arrival timing and the aim freeze in DriveActionApproach/IsLungeAimFrozen measure against
-        // the same re-stamped _actionStartedAt and must use this rep's contact moment, not the
-        // authored one. Spin-loop reps have no offset and stay on the authored delay.
-        _chainAttackRepImpactDelayOverride = _chainAttackRepsLunge ? impactDelay : -1f;
-
+        // Every rep is cross-faded into partway through its clip. The authored impact/recover delays
+        // are measured from clip frame 0, so this rep's are shifted earlier by its entry offset:
+        // without it the damage window would open that much after the blade has visibly swung through.
+        float entryOffsetSeconds;
+        float blendSeconds;
+        float impactDelay;
+        float recoverDelay;
         if (_chainAttackRepsLunge)
         {
+            float clipLength = GetBasicAttackClipLengthSeconds(attackIndex);
+            entryOffsetSeconds = Mathf.Max(0f, ResolvedChainAttackEntryOffsetFraction * clipLength);
+            blendSeconds = Mathf.Max(0.01f, ChainAttackCrossFadeSeconds);
+            impactDelay = Mathf.Max(
+                ChainAttackMinRepImpactSeconds,
+                GetBasicAttackImpactDelay(attackIndex) - entryOffsetSeconds);
+            recoverDelay = Mathf.Max(
+                impactDelay + 0.1f,
+                GetBasicAttackRecoverDelay(attackIndex) - entryOffsetSeconds);
+            _attackActiveWindowStartAt = Time.time + Mathf.Max(0f, impactDelay - AttackActiveLeadSeconds);
+            _attackActiveWindowEndAt = Time.time + impactDelay + AttackActiveTrailSeconds;
+
             // Handoff is measured on the clip PLAYHEAD, and this rep starts at the entry offset,
             // so only the remaining span up to the handoff fraction is waited out.
             float handoffSpan = (ResolvedChainAttackHandoffFraction - ResolvedChainAttackEntryOffsetFraction) * clipLength;
@@ -366,10 +389,27 @@ public abstract partial class BundyAIBase
         }
         else
         {
-            _chainAttackNextRepAt = Time.time + Mathf.Max(0.5f, SpinLoopRepIntervalSeconds);
+            // The spin's entry, blend, damage window, recover fallback and next takeover all come from
+            // its one schedule.
+            BundySpinRevolution revolution = BundySpinSchedule.Revolution(
+                _chainAttackRepNumber, _chainAttackTotalReps, AttackActiveLeadSeconds, AttackActiveTrailSeconds);
+            entryOffsetSeconds = revolution.EntryOffsetSeconds;
+            blendSeconds = revolution.BlendSeconds;
+            impactDelay = revolution.ImpactSeconds;
+            recoverDelay = revolution.RecoverSeconds;
+            _attackActiveWindowStartAt = Time.time + revolution.WindowStartSeconds;
+            _attackActiveWindowEndAt = Time.time + revolution.WindowEndSeconds;
+            _chainAttackNextRepAt = Time.time + revolution.EndSeconds;
         }
 
-        // The per-swing reset — the same slate BeginBasicAttack gives a fresh attack.
+        // Publish the shifted delay before anything reads the swing clock this frame: the lunge
+        // arrival timing and the aim freeze in DriveActionApproach/IsLungeAimFrozen measure against
+        // the same re-stamped _actionStartedAt and must use this rep's contact moment, not the
+        // authored one.
+        _chainAttackRepImpactDelayOverride = impactDelay;
+
+        // The per-swing reset — the same slate BeginBasicAttack gives a fresh attack (the active
+        // window is set above, per sequence).
         _actionStartedAt = Time.time;
         _attackHitConfirmed = false;
         _hasLastAttackContactPoint = false;
@@ -377,8 +417,6 @@ public abstract partial class BundyAIBase
         _actionRecoverResolved = false;
         _actionImpactFallbackAt = Time.time + impactDelay;
         _actionRecoverFallbackAt = Time.time + recoverDelay;
-        _attackActiveWindowStartAt = Time.time + Mathf.Max(0f, impactDelay - AttackActiveLeadSeconds);
-        _attackActiveWindowEndAt = Time.time + impactDelay + AttackActiveTrailSeconds;
         _chainsawWallImpactResolved = false;
         ClearBasicAttackContactLatch();
         InvalidateAttackContactColliderCache();
@@ -396,8 +434,8 @@ public abstract partial class BundyAIBase
         }
         else
         {
-            // Spin loop: no surge mid-spin. With the lunge off, DriveActionApproach's non-lunge
-            // branch walks him slowly at the target while the revolutions play.
+            // Spin: no surge mid-spin. With the lunge off, DriveActionApproach's non-lunge branch
+            // walks him at the target (see IsSpinAdvanceActive) while the revolutions play.
             _lungeActive = false;
             ClearLungeAim();
         }
@@ -407,28 +445,20 @@ public abstract partial class BundyAIBase
         if (IsServer && UsesMovementLoopSwingModulation && !_sawStalled)
             PulseChainsawSwellClientRpc(impactDelay + 0.3f);
 
-        if (_chainAttackRepsLunge)
-        {
-            // Chain: blend from the live pose into the next swing. Keep the replicated AttackIndex
-            // parameter in step with the state we crossfaded to, but do NOT set DoAttack — the
-            // AnyState transition it drives is exactly the frame-0 snap this replaces.
-            SetAnimatorInteger(BundyAnimatorParams.AttackIndex, attackIndex);
-            float blendSeconds = Mathf.Max(0.01f, ChainAttackCrossFadeSeconds);
-            if (IsServer)
-                PlayChainAttackSwingCrossFadeClientRpc(attackIndex, blendSeconds, entryOffsetSeconds);
-            else
-                ApplyChainAttackSwingCrossFade(attackIndex, blendSeconds, entryOffsetSeconds);
-        }
+        // Blend from the live pose into the next rep. Keep the replicated AttackIndex parameter in
+        // step with the state we crossfaded to, but do NOT set DoAttack — the AnyState transition it
+        // drives is exactly the frame-0 snap this replaces.
+        SetAnimatorInteger(BundyAnimatorParams.AttackIndex, attackIndex);
+        if (IsServer)
+            PlayChainAttackSwingCrossFadeClientRpc(attackIndex, blendSeconds, entryOffsetSeconds);
         else
-        {
-            PlayAttack(attackIndex);
-        }
+            ApplyChainAttackSwingCrossFade(attackIndex, blendSeconds, entryOffsetSeconds);
 
         LogInfo(
             BundyLogCategory.Combat,
             0,
             $"{_chainAttackLabel} rep {_chainAttackRepNumber}/{_chainAttackTotalReps}: attackIndex={attackIndex}, " +
             $"target={PlayerLabel(victim)}, dist={Vector3.Distance(transform.position, victim.transform.position):F2}m, " +
-            $"lunge={_lungeActive}.");
+            $"lunge={_lungeActive}, entry={entryOffsetSeconds:F2}s, blend={blendSeconds:F2}s.");
     }
 }

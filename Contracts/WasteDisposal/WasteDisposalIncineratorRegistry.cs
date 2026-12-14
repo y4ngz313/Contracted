@@ -3,6 +3,7 @@ using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Escalations._Shared;
 using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.Contracts.WasteDisposal
@@ -31,13 +32,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             {
                 GameObject root = ContractAssetLoader.CreateHiddenPrefabRoot(PrefabName);
 
-                NetworkObject networkObject = root.AddComponent<NetworkObject>();
-                networkObject.SynchronizeTransform = true;
-                networkObject.SceneMigrationSynchronization = true;
-                networkObject.SpawnWithObservers = true;
-                networkObject.DontDestroyWithOwner = true;
-                networkObject.AutoObjectParentSync = true;
-                ContractAssetLoader.AssignStableNetworkHash(networkObject, "WasteDisposal", PrefabName);
+                ContractItemPrefabBuilder.AddNetworkObject(root, "WasteDisposal", PrefabName);
                 root.AddComponent<WasteDisposalIncineratorController>();
 
                 Prefab = root;
@@ -67,12 +62,19 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             if (manager == null || !manager.IsServer || !Register() || Prefab == null)
                 return null;
 
-            GameObject instance = UnityEngine.Object.Instantiate(Prefab, position, rotation);
-            instance.name = PrefabName + "_Spawned";
-            instance.hideFlags = HideFlags.None;
-            instance.SetActive(true);
-            NetworkObject networkObject = instance.GetComponent<NetworkObject>();
-            WasteDisposalIncineratorController controller = instance.GetComponent<WasteDisposalIncineratorController>();
+            GameObject instance;
+            NetworkObject networkObject;
+            WasteDisposalIncineratorController controller;
+            using (new MoonContractTimingScope("WasteDisposal.Landing.IncineratorInstantiate"))
+            {
+                instance = UnityEngine.Object.Instantiate(Prefab, position, rotation);
+                instance.name = PrefabName + "_Spawned";
+                instance.hideFlags = HideFlags.None;
+                instance.SetActive(true);
+                networkObject = instance.GetComponent<NetworkObject>();
+                controller = instance.GetComponent<WasteDisposalIncineratorController>();
+            }
+
             if (networkObject == null || controller == null)
             {
                 ContractsBootstrap.Log?.LogError("[MoonContracts.WasteDisposal] Incinerator prefab is missing its NetworkObject or controller; it would exist on the host only. Aborting spawn.");
@@ -80,8 +82,11 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 return null;
             }
 
-            networkObject.Spawn(true);
-            controller.ServerInitialize(moonScrapValue, targetPercent);
+            using (new MoonContractTimingScope("WasteDisposal.Landing.IncineratorNetworkSpawn"))
+            {
+                networkObject.Spawn(true);
+                controller.ServerInitialize(moonScrapValue, targetPercent);
+            }
             return controller;
         }
 

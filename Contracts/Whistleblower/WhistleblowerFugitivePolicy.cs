@@ -7,11 +7,43 @@ namespace Y4NGZCompany.Contracts.Whistleblower
     {
         internal const float PlayerClearance = 1.8f;
         internal const float AssessmentSeconds = 0.65f;
-        internal const float RouteRetrySeconds = 0.75f;
+        internal const float SecureSeconds = 2f;
+        internal const float PulseSeconds = 0.25f;
+        internal const float HoldTimeout = 0.85f;
+
+        internal static int EscapeLimit(char risk) => risk == 'A' || risk == 'S' ? 2 : 1;
+
+        // A finish message alone cannot start a hold. Check the sender's progress
+        // against the server clock, including gaps between progress messages.
+        internal struct Hold
+        {
+            private double _start;
+            private double _last;
+            private bool _started;
+
+            internal bool Live(double now) => _started && now >= _last && now - _last <= HoldTimeout;
+
+            internal bool Advance(double now, bool finish)
+            {
+                if (!Live(now))
+                {
+                    _started = !finish;
+                    _start = _last = now;
+                    return false;
+                }
+                _last = now;
+                // The vanilla fill already includes one frame at the first pulse.
+                return finish && now - _start >= SecureSeconds - 0.15f;
+            }
+        }
+
         internal const float StuckSeconds = 1.5f;
 
+        // #1702 S14: contact is frame 13 (left) or 11 (right) of the 24-frame, 0.800 s, 30 Hz
+        // punch clips, the sample with the punching hand furthest ahead of the hips
+        // (docs/assets/40-whistleblower-vanilla-rig.md).
         internal static float PunchContactTime(bool left, float sourceDuration, float playbackRate)
-            => sourceDuration * (left ? 0.55f : 0.4f) / playbackRate;
+            => sourceDuration * (left ? 13f / 24f : 11f / 24f) / playbackRate;
 
         internal static bool SegmentClearsPlayer(
             float ax, float ay, float az, float bx, float by, float bz,

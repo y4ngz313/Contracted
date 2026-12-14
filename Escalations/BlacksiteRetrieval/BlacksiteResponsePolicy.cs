@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // A called guard's response has explicit stages. Each stage is a distinct piece of work on the
@@ -86,13 +87,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float LaneClearance = 1.5f;
         // Bounded blocked idle choices before the member reports blockage and holds.
         internal const int MaxBlockedChoices = 3;
+        // #1305 J3 R32 (R2): spent = he already held idle at this place since his last order, so
+        // holding again is never the answer there: cover, frontier, else Blocked (the exit).
         internal static BlacksiteIdleGoal Choose(bool guard, bool patrol, bool holdingUsefulCover,
-            bool onOperatorLane, bool cover, bool frontier)
+            bool onOperatorLane, bool cover, bool frontier, bool spent)
             => guard ? (patrol ? BlacksiteIdleGoal.Patrol : BlacksiteIdleGoal.Observe)
-             : holdingUsefulCover ? BlacksiteIdleGoal.Observe
+             : holdingUsefulCover && !spent ? BlacksiteIdleGoal.Observe
              : cover ? (onOperatorLane ? BlacksiteIdleGoal.Lane : BlacksiteIdleGoal.Coverage)
              : frontier ? BlacksiteIdleGoal.Frontier
-             : onOperatorLane ? BlacksiteIdleGoal.Blocked
+             : onOperatorLane || spent ? BlacksiteIdleGoal.Blocked
              : BlacksiteIdleGoal.Observe;
 
         /// <summary>
@@ -116,5 +119,23 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static bool IssuesRoutelessDestination(BlacksiteIdleGoal choice, bool hasCommittedRoute)
             => !hasCommittedRoute
                && (choice == BlacksiteIdleGoal.Frontier || choice == BlacksiteIdleGoal.Blocked);
+
+        // #1305 J3 (R32): a hold look is one the eye ray (EyeMetres up) travels ClearLookMetres along (a
+        // target the member stands on measures 0); a guard post whose outward look is not clear is refused.
+        internal const float ClearLookMetres = 2f;
+        internal const float EyeMetres = 1.6f;
+        internal static bool IsClearLook(float clearMetres) => clearMetres >= ClearLookMetres;
+
+        // #1305 J3 (R32): the sweep-order walk (start, start+stride, ... mod count; a coprime stride
+        // visits each once) to the first clear look; -1 when none is, and the look turns to the room.
+        internal static int FirstClearLook(IReadOnlyList<float> clearMetres, int count, int start, int stride)
+        {
+            for (int attempt = 0; attempt < count; attempt++)
+            {
+                int at = ((start + attempt * stride) % count + count) % count;
+                if (IsClearLook(clearMetres[at])) return at;
+            }
+            return -1;
+        }
     }
 }

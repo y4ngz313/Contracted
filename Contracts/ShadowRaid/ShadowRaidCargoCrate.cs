@@ -7,27 +7,35 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.SceneManagement;
 
+using Y4NGZCore.Diagnostics;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Escalations.BlacksiteRetrieval;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Escalations._Shared;
+using Y4NGZCompany.Experience.Scan;
 namespace Y4NGZCompany.Contracts.ShadowRaid
 {
     internal sealed class ShadowRaidCargoCrate : NetworkBehaviour
     {
         private const int InteractLayer = 9;
-        private const int ScanNodeLayer = 22;
         private const float ContainedCacheReachRange = 3.15f;
         private const float DefaultCacheReachRange = 2.35f;
-        private const float BreachContainerAssociationRange = 3.0f;
         private const float FallbackOpenDuration = 1.1f;
         private const float RefreshInterval = 0.125f;
         private const float ContainedItemRefreshInterval = 0.25f;
         private const float ManualInteractCooldown = 0.35f;
         private const float ManualInteractFacingDot = 0.42f;
-        private const float CacheOpenHoldSeconds = 10f;
+        private bool IsRaidCache => !IsRetrievalCargo && FindAssociatedBreachContainer() != null;
+        private float CacheOpenHoldSeconds => IsRaidCache ? ShadowRaidRules.LatchSeconds : 10f;
+        private Vector3 _driveDisplayPosition;
         private const float RuntimeComponentsFastRetryDuration = 5f;
         private const float RuntimeComponentsSlowRetryInterval = 1f;
+
+        // Every enabled crate on this peer, so the CCTV objective markers need no scene-wide
+        // FindObjectsOfType<ShadowRaidCargoCrate> per call. OnEnable/OnDisable keep it to the
+        // active crates; PurgeRound and OnDestroy are the belt.
+        private static readonly List<ShadowRaidCargoCrate> LiveCrates = new List<ShadowRaidCargoCrate>(4);
+        internal static IReadOnlyList<ShadowRaidCargoCrate> Live => LiveCrates;
 
         private readonly NetworkVariable<bool> _retrievalCargo = new NetworkVariable<bool>();
         internal void ConfigureRetrievalCargoServer() { if (IsServer) _retrievalCargo.Value = true; }
@@ -41,6 +49,10 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private AudioSource _audioSource;
         private NetworkObject _networkObject;
         private Transform _itemAnchor;
+        private Item _additionalLootItem;
+        private ShadowRaidLootCopies _lootCopies;
+        private List<Collider> _lootColliderScratch;
+        private BreachContainerController _lootContainer;
         private Transform _lidPivot;
         private Animator _animator;
         private Animation _legacyAnimation;
@@ -52,6 +64,9 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private ulong _containedItemLookupNetworkId;
         private ulong _containedItemLockRefreshDoneNetworkId;
         private bool _suppressVisualRenderers;
+        // This crate rides a hidden Blacksite hull, and that hull once found (RefreshHullRide).
+        private bool _ridesHiddenHull;
+        private BlacksiteShipController _hullShip;
         private bool _opened;
         private bool _listenerBound;
         private bool _lidCaptured;
@@ -73,7 +88,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private bool _runtimeComponentFailureWindowStarted;
         private bool _loggedRuntimeComponentResolutionWarning;
         private int _runtimeComponentResolveFailureCount;
-        // #949 S11H U1: the round this crate was built in. See IsLiveThisRound.
+        // The round this crate was built in. See IsLiveThisRound.
         private int _roundToken;
         private float _fallbackOpenProgress;
         private float _nextInteractionRefreshAt;
@@ -85,7 +100,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private float _nextRuntimeComponentRetryAt;
 
         internal ulong NetworkId => _networkObject != null ? _networkObject.NetworkObjectId : 0UL;
-        // #949 S11H U1: the crate carries the same round token its container does, so
+        // The crate carries the same round token its container does, so
         // BreachContainerController.TryGetEmbeddedHardDriveTarget answers one question rather
         // than two. Stamped in Awake on every peer; nothing about the crate's deck, its audio
         // or its interaction changes with it.
@@ -108,16 +123,22 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 ResetCrateVisualRefreshState();
             }
         }
+        // What the visual pass applies - the owner's flag above, or this crate riding a hidden
+        // Blacksite hull. Two reasons kept apart, so neither writer can clear the other's.
+        // Internal so the CCTV crate marker (MoonContractState) hides with the crate.
+        internal bool VisualRenderersSuppressed => _suppressVisualRenderers || _ridesHiddenHull;
 
         private void Awake()
         {
-            // #949 S11H U1: stamped before anything can read it. OnEnable is not the hook: a
+            // Stamped before anything can read it. OnEnable is not the hook: a
             // crate that is disabled and re-enabled inside its own round is the same crate.
             _roundToken = ShadowRaidRoundRegistry.CurrentRound;
         }
 
         private void OnEnable()
         {
+            if (!LiveCrates.Contains(this))
+                LiveCrates.Add(this);
             SceneManager.sceneLoaded -= OnSceneLoaded;
             SceneManager.sceneLoaded += OnSceneLoaded;
             ResetContainedItemPerformanceState();
@@ -127,10 +148,36 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private void OnDisable()
         {
+            LiveCrates.Remove(this);
             SceneManager.sceneLoaded -= OnSceneLoaded;
             ResetContainedItemPerformanceState();
             ResetCrateVisualRefreshState();
             ResetRuntimeComponentRetryState();
+        }
+
+        public override void OnDestroy()
+        {
+            LiveCrates.Remove(this);
+            base.OnDestroy();
+        }
+
+        /// <summary>
+        /// Drops the ending round's crates from <see cref="Live"/> at run reset. Called
+        /// from ShadowRaidContract.ResetRunState beside BreachContainerController.PurgeRound, on
+        /// every peer, before the round token advances; the same token filter keeps a crate
+        /// stamped after the advance. A purged crate can never read IsLiveThisRound again, so the
+        /// objective markers lose nothing.
+        /// </summary>
+        internal static void PurgeRound()
+        {
+            for (int i = LiveCrates.Count - 1; i >= 0; i--)
+            {
+                ShadowRaidCargoCrate crate = LiveCrates[i];
+                if (crate != null && crate._roundToken > ShadowRaidRoundRegistry.CurrentRound)
+                    continue;
+
+                LiveCrates.RemoveAt(i);
+            }
         }
 
         private void OnSceneLoaded(Scene _, LoadSceneMode __)
@@ -166,7 +213,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             _crateVisualOk = false;
             _crateVisualRenderers = null;
             _crateVisualOpenedState = Opened;
-            _crateVisualSuppressedState = SuppressVisualRenderers;
+            _crateVisualSuppressedState = VisualRenderersSuppressed;
             _nextCrateVisualRefreshAt = 0f;
             _runtimeComponentsResolved = false;
         }
@@ -253,14 +300,17 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             _containedItemUnlocked.OnValueChanged += OnContainedItemUnlockedChanged;
 
             if (_openedState.Value)
-                ApplyOpenedLocal();
+                ApplyOpenedLocal(restoring: true);
             ApplyContainedItemLockLocal();
+            RefreshHullRide();
         }
 
         public override void OnNetworkDespawn()
         {
             _openedState.OnValueChanged -= OnOpenedStateChanged;
             _containedItemNetworkId.OnValueChanged -= OnContainedItemChanged;
+            _additionalLootItem = null;
+            _lootCopies.Cancel();
             _containedItemUnlocked.OnValueChanged -= OnContainedItemUnlockedChanged;
             ResetContainedItemPerformanceState();
             ResetRuntimeComponentRetryState();
@@ -269,6 +319,8 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private void Update()
         {
+            ReleaseNextLootCopyServer();
+            RefreshHullRide();
             EnsureRuntimeComponents();
             if (Time.unscaledTime >= _nextInteractionRefreshAt)
             {
@@ -277,13 +329,47 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             }
 
             UpdateFallbackOpenAnimation();
-            TryHandleLocalInteractFallback();
+            TryHandleHeldInteractFallback();
 
             if (ShouldRefreshContainedItemLock() && Time.time >= _nextContainedItemRefreshAt)
             {
                 _nextContainedItemRefreshAt = Time.time + ContainedItemRefreshInterval;
                 ApplyContainedItemLockLocal();
             }
+        }
+
+        // A retrieval crate standing on its hull's deck stand, or on its rope, rides that hull, and the
+        // hull hides on every peer while it waits Offsite and from the top of its departure climb. The crate is not
+        // the hull's child, so the hull's own pass never reaches it; it hides itself here through the same visual
+        // pass SuppressVisualRenderers drives, re-read every frame, so the recall draws it again with no edge to miss.
+        // A crate standing on the moon is the ground cache and stays drawn.
+        private void RefreshHullRide()
+        {
+            bool ridesHiddenHull = RidesHiddenHull();
+            if (ridesHiddenHull == _ridesHiddenHull)
+                return;
+
+            _ridesHiddenHull = ridesHiddenHull;
+            ResetCrateVisualRefreshState();
+        }
+
+        // Every input is replicated, so a client and a late joiner answer as the host does: the crate's own
+        // retrieval flag, the active mission's hull whose cargo container id names this crate, that hull's cable
+        // phase for where the crate stands, and its HullHidden rule (phase, hide instant, server clock).
+        private bool RidesHiddenHull()
+        {
+            if (!IsRetrievalCargo)
+                return false;
+            if (_hullShip == null)
+            {
+                BlacksiteRetrievalMissionController mission = BlacksiteHardDriveObjectiveService.ActiveMission;
+                BlacksiteShipController ship = mission != null ? mission.GetComponent<BlacksiteShipController>() : null;
+                if (ship == null || ship.CargoContainer != this)
+                    return false;
+                _hullShip = ship;
+            }
+
+            return !BlacksiteCablePhase.OnMoon(_hullShip.CargoMotion) && _hullShip.HullHidden;
         }
 
         internal void OpenFromServer(PlayerControllerB opener = null)
@@ -342,24 +428,89 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return Opened;
         }
 
-        internal bool ConfigureRandomContainedRewardServer()
+        internal bool ConfigureContainedLootServer(Item item, int count, BreachContainerController container)
         {
-            Item reward = ChooseRewardItem();
-            if (reward == null)
-            {
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.Blacksite] Military cache configured empty.");
-                ForceInteractionRefreshLocal();
+            if (!IsServerRuntime() || container == null)
+                return false;
+            if (_lootCopies.Configured)
                 return true;
-            }
-
-            return ConfigureContainedItemServer(reward, objectiveHardDrive: false);
+            if (count <= 0 || !ConfigureContainedItemServer(item, objectiveHardDrive: false))
+                return false;
+            _lootContainer = container;
+            _additionalLootItem = item;
+            _lootCopies.Configure(count);
+            if (count > 1)
+                _lootColliderScratch = new List<Collider>();
+            return true;
         }
+
+        // One extra copy per update avoids a count-sized allocation or a long opening frame.
+        private void ReleaseNextLootCopyServer()
+        {
+            if (_lootCopies.Remaining <= 0 || !Opened || !IsSpawned || !IsLiveThisRound
+                || !IsServerRuntime() || NetworkManager.Singleton == null || !NetworkManager.Singleton.IsListening
+                || _lootContainer == null
+                || StartOfRound.Instance == null || !StartOfRound.Instance.shipHasLanded
+                || StartOfRound.Instance.inShipPhase || StartOfRound.Instance.shipIsLeaving)
+                return;
+
+            BreachContainerController.ResolveContainerDimensions(_lootContainer.SizeName,
+                out float width, out _, out float length);
+            Vector3 cacheLocal = _lootContainer.transform.InverseTransformPoint(transform.position);
+            float side = cacheLocal.x <= 0f ? 1f : -1f;
+            Vector3 local = new Vector3(side * width * 0.22f, 0.12f,
+                Mathf.Clamp(cacheLocal.z + (_lootCopies.Released % 3 - 1) * 0.35f, -length + 0.6f, -0.6f));
+            GameObject spawned = Instantiate(_additionalLootItem.spawnPrefab,
+                _lootContainer.transform.TransformPoint(local), _lootContainer.transform.rotation,
+                StartOfRound.Instance.propsContainer);
+            spawned.SetActive(true);
+            PlaceLootOnContainerFloor(spawned, width, length);
+            PrepareContainedItem(spawned, _additionalLootItem, unlocked: true);
+            NetworkObject networkObject = spawned.GetComponent<NetworkObject>();
+            networkObject.Spawn();
+            _lootCopies.CommitSpawn();
+            GrabbableObject containedScrap = spawned.GetComponent<GrabbableObject>();
+            if (containedScrap != null && _additionalLootItem.isScrap)
+                ContractScrapValueSync.PublishServer(containedScrap, containedScrap.scrapValue, true);
+            if (StartOfRound.Instance.propsContainer != null)
+                networkObject.TrySetParent(StartOfRound.Instance.propsContainer);
+        }
+        private void PlaceLootOnContainerFloor(GameObject itemObject, float width, float length)
+        {
+            itemObject.GetComponentsInChildren<Collider>(true, _lootColliderScratch);
+            Vector3 min = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 max = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            bool found = false;
+            foreach (Collider collider in _lootColliderScratch)
+            {
+                if (!collider.enabled || collider.isTrigger) continue;
+                Bounds bounds = collider.bounds;
+                for (int corner = 0; corner < 8; corner++)
+                {
+                    Vector3 point = bounds.center + Vector3.Scale(bounds.extents,
+                        new Vector3((corner & 1) == 0 ? -1 : 1, (corner & 2) == 0 ? -1 : 1, (corner & 4) == 0 ? -1 : 1));
+                    point = _lootContainer.transform.InverseTransformPoint(point);
+                    min = Vector3.Min(min, point);
+                    max = Vector3.Max(max, point);
+                    found = true;
+                }
+            }
+            if (!found) return;
+            Vector3 shift = new Vector3(
+                Mathf.Clamp(0f, -width * 0.5f + 0.2f - min.x, width * 0.5f - 0.2f - max.x),
+                0.03f - min.y,
+                Mathf.Clamp(0f, -length + 0.2f - min.z, -0.2f - max.z));
+            itemObject.transform.position += _lootContainer.transform.TransformVector(shift);
+        }
+
+
 
         internal bool ConfigureContainedItemServer(Item item, bool objectiveHardDrive)
         {
             if (!IsServerRuntime())
                 return false;
-            if (item?.spawnPrefab == null)
+            if (item?.spawnPrefab == null || item.spawnPrefab.GetComponent<NetworkObject>() == null
+                || item.spawnPrefab.GetComponent<GrabbableObject>() == null)
                 return false;
 
             EnsureRuntimeComponents();
@@ -393,9 +544,12 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             PrepareContainedItem(spawned, item, unlocked: false);
 
             NetworkObject networkObject = spawned.GetComponent<NetworkObject>();
+            GrabbableObject containedScrap = spawned.GetComponent<GrabbableObject>();
             if (networkObject != null && !networkObject.IsSpawned)
             {
                 networkObject.Spawn();
+                if (containedScrap != null && item.isScrap)
+                    ContractScrapValueSync.PublishServer(containedScrap, containedScrap.scrapValue, true);
                 if (StartOfRound.Instance?.propsContainer != null)
                     networkObject.TrySetParent(StartOfRound.Instance.propsContainer);
             }
@@ -434,11 +588,10 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 : null;
             drive?.ConfigureObjectiveServer(
                 MoonContractType.ShadowRaid,
-                missionNetworkId: 0UL,
-                eventCreated: false);
+                missionNetworkId: 0UL);
         }
 
-        internal void ApplyOpenedLocal()
+        internal void ApplyOpenedLocal(bool restoring = false)
         {
             if (_opened)
                 return;
@@ -463,8 +616,8 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             if (_scanNode != null)
                 _scanNode.subText = "cache opened";
 
-            StartOpenVisualLocal();
-            PlayOpenSound();
+            StartOpenVisualLocal(restoring);
+            if (!restoring) PlayOpenSound();
             ApplyContainedItemLockLocal();
         }
 
@@ -481,18 +634,13 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 return networkObject.GetComponent<ShadowRaidCargoCrate>();
             }
 
-            foreach (ShadowRaidCargoCrate crate in FindObjectsOfType<ShadowRaidCargoCrate>())
+            foreach (ShadowRaidCargoCrate crate in LiveCrates)
             {
-                if (crate != null && crate.NetworkId == networkObjectId)
+                if (crate != null && crate.IsLiveThisRound && crate.IsSpawned && crate.NetworkId == networkObjectId)
                     return crate;
             }
 
             return null;
-        }
-
-        internal static Item ChooseRewardItemForBlacksite()
-        {
-            return ChooseRewardItem();
         }
 
         private void OnOpenedStateChanged(bool _, bool isOpen)
@@ -568,7 +716,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
             if (_trigger == null)
                 BuildInteraction();
-            ApplyInteractionIcons();
+            InteractTriggerSetup.ApplyInteractionIcons(_trigger);
             if (_scanNode == null)
                 BuildScanNode();
             if (_trigger != null && !_listenerBound)
@@ -592,13 +740,13 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 RegisterRuntimeComponentResolutionFailure();
         }
 
-        private void TryHandleLocalInteractFallback()
+        private void TryHandleHeldInteractFallback()
         {
             if (Opened || Time.time < _manualInteractCooldownUntil)
                 return;
 
-            Keyboard keyboard = Keyboard.current;
-            if (keyboard == null || !keyboard.eKey.isPressed)
+            InputAction interact = InteractPrompt.Action;
+            if (interact == null || !interact.IsPressed())
             {
                 _manualInteractHoldStartedAt = 0f;
                 return;
@@ -625,7 +773,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             if (!_loggedManualInteractFallback)
             {
                 _loggedManualInteractFallback = true;
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.Blacksite] Military cache accepted local held-E fallback interaction.");
+                ContractsBootstrap.Log?.LogInfo("[MoonContracts.Blacksite] Military cache accepted held Interact fallback interaction.");
             }
 
             OnInteract(player);
@@ -679,31 +827,13 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 _trigger = triggerObject.AddComponent<InteractTrigger>();
             _interactionColliders = null;
 
+            InteractTriggerSetup.ConfigureCommonTrigger(_trigger, holdInteraction: true, CacheOpenHoldSeconds);
             _trigger.interactable = !Opened;
-            _trigger.oneHandedItemAllowed = true;
-            _trigger.twoHandedItemAllowed = true;
-            _trigger.holdInteraction = true;
-            _trigger.timeToHold = CacheOpenHoldSeconds;
-            _trigger.timeToHoldSpeedMultiplier = 1f;
-            _trigger.interactCooldown = true;
             _trigger.cooldownTime = 0.65f;
-            _trigger.hoverTip = "Open military cache : [E]";
-            _trigger.holdTip = "Opening military cache";
-            _trigger.disabledHoverTip = "[ Cache opened ]";
-            _trigger.disableTriggerMesh = true;
-            ApplyInteractionIcons();
-            if (_trigger.onInteract == null)
-                _trigger.onInteract = new InteractEvent();
-            if (_trigger.onInteractEarly == null)
-                _trigger.onInteractEarly = new InteractEvent();
-            if (_trigger.onInteractEarlyOtherClients == null)
-                _trigger.onInteractEarlyOtherClients = new InteractEvent();
-            if (_trigger.onStopInteract == null)
-                _trigger.onStopInteract = new InteractEvent();
-            if (_trigger.onCancelAnimation == null)
-                _trigger.onCancelAnimation = new InteractEvent();
-            if (_trigger.holdingInteractEvent == null)
-                _trigger.holdingInteractEvent = new InteractEventFloat();
+            // B2-F15: disclose the 10 s hold duration on the unopened cache prompt.
+            RefreshLatchPrompt();
+            // NEW-24: unopened caches show "[ Hands full ]" when a player carries a two-handed item.
+            _trigger.disabledHoverTip = Opened ? "[ Cache opened ]" : "[ Hands full ]";
         }
 
         private void ForceInteractionRefreshLocal()
@@ -716,7 +846,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             if (_trigger == null)
                 return;
 
-            ApplyInteractionIcons();
+            InteractTriggerSetup.ApplyInteractionIcons(_trigger);
             if (Opened)
             {
                 if (_trigger.interactable)
@@ -734,9 +864,8 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             bool reachable = player == null || PlayerCanReachCache(player);
             if (_trigger.interactable != reachable)
                 _trigger.interactable = reachable;
-            if (!string.Equals(_trigger.hoverTip, "Open military cache : [E]", StringComparison.Ordinal))
-                _trigger.hoverTip = "Open military cache : [E]";
-            string disabledHoverTip = reachable ? "[ Cache opened ]" : "Move inside the opened container";
+            RefreshLatchPrompt();
+            string disabledHoverTip = reachable ? "[ Hands full ]" : "Move inside the opened container";
             if (!string.Equals(_trigger.disabledHoverTip, disabledHoverTip, StringComparison.Ordinal))
                 _trigger.disabledHoverTip = disabledHoverTip;
             SetInteractionColliderEnabled(reachable);
@@ -781,20 +910,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return false;
         }
 
-        private void ApplyInteractionIcons()
-        {
-            if (_trigger == null || _trigger.hoverIcon != null)
-                return;
-
-            PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController
-                                       ?? StartOfRound.Instance?.localPlayerController;
-            if (player?.grabItemIcon == null)
-                return;
-
-            _trigger.hoverIcon = player.grabItemIcon;
-            _trigger.disabledHoverIcon = player.grabItemIcon;
-        }
-
         private void BuildScanNode()
         {
             Transform existing = transform.Find("BlacksiteCacheScanNode");
@@ -803,7 +918,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 : new GameObject("BlacksiteCacheScanNode");
             scanObject.transform.SetParent(transform, false);
             scanObject.transform.localPosition = new Vector3(0f, 0.95f, 0f);
-            scanObject.layer = ScanNodeLayer;
 
             SphereCollider collider = scanObject.GetComponent<SphereCollider>();
             if (collider == null)
@@ -814,12 +928,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             _scanNode = scanObject.GetComponent<ScanNodeProperties>();
             if (_scanNode == null)
                 _scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            _scanNode.headerText = "MILITARY CACHE";
-            _scanNode.subText = Opened ? "cache opened" : "sealed cargo";
-            _scanNode.maxRange = 28;
-            _scanNode.minRange = 1;
-            _scanNode.requiresLineOfSight = false;
-            _scanNode.nodeType = 0;
+            ScanNodePolicy.Apply(_scanNode, ScanNodeRole.Objective, ScanNodePolicy.PointOfInterest, "MILITARY CACHE", Opened ? "cache opened" : "sealed cargo");
             _scanNode.scrapValue = 0;
         }
 
@@ -854,7 +963,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 return false;
 
             BreachContainerController container = _retrievalCargo.Value ? null : FindAssociatedBreachContainer();
-            if (container != null && !container.IsOpen)
+            if (!IsRetrievalCargo && (container == null || !container.IsOpen))
                 return false;
 
             Vector3 bodyPoint = player.transform.position + Vector3.up * 0.65f;
@@ -886,29 +995,16 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private BreachContainerController FindAssociatedBreachContainer()
         {
-            List<BreachContainerController> containers = BreachContainerController.GetActiveContainersSnapshot();
-            BreachContainerController best = null;
-            float bestSqr = BreachContainerAssociationRange * BreachContainerAssociationRange;
-            Vector3 position = transform.position;
+            var container = BreachContainerController.FindObjective();
+            return container != null && container.ObjectiveCacheId == NetworkId ? container : null;
+        }
 
-            for (int i = 0; i < containers.Count; i++)
-            {
-                BreachContainerController container = containers[i];
-                if (container == null)
-                    continue;
-
-                Vector3 anchorPosition = container.LootAnchor != null
-                    ? container.LootAnchor.position
-                    : container.transform.position;
-                float sqr = (anchorPosition - position).sqrMagnitude;
-                if (sqr >= bestSqr)
-                    continue;
-
-                bestSqr = sqr;
-                best = container;
-            }
-
-            return best;
+        private void RefreshLatchPrompt()
+        {
+            bool raid = IsRaidCache;
+            _trigger.timeToHold = raid ? ShadowRaidRules.LatchSeconds : 10f;
+            InteractPrompt.Set(_trigger, raid ? "Unlatch drive cache" : "Open military cache (10s)");
+            _trigger.holdTip = raid ? "Unlatching drive cache" : "Opening military cache";
         }
 
         private static Vector3 GetPlayerReachOrigin(PlayerControllerB player)
@@ -1015,7 +1111,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 if (IsBlacksiteHardDriveItem(itemObject, item))
                 {
                     grabbable.SetScrapValue(BreachHardDriveItemRegistry.ScrapValue);
-                    AddContainedScrapValueToLevel(BreachHardDriveItemRegistry.ScrapValue);
                 }
                 else if (item.isScrap)
                 {
@@ -1023,7 +1118,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                     int max = Mathf.Max(min + 15, item.maxValue);
                     int value = Mathf.RoundToInt(UnityEngine.Random.Range(min, max) * Mathf.Max(1f, RoundManager.Instance != null ? RoundManager.Instance.scrapValueMultiplier : 1f));
                     grabbable.SetScrapValue(value);
-                    AddContainedScrapValueToLevel(grabbable.scrapValue);
                 }
             }
 
@@ -1041,10 +1135,24 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 return;
 
             bool unlocked = Opened || _containedItemUnlocked.Value;
+            // Late snapshots of the crate must never move a recovered or stolen drive.
+            var drive = itemObject.GetComponent<BreachHardDriveItem>();
+            if (drive != null && (drive.Found || drive.SoldierCarrierNetworkId != 0 || drive.Extracted
+                || HasContainedItemBeenTaken(itemObject.GetComponent<GrabbableObject>())))
+            {
+                _containedItemLockRefreshDone = true;
+                _containedItemLockRefreshDoneNetworkId = id;
+                return;
+            }
             bool keepDisplayedInCache = unlocked && ShouldKeepContainedItemDisplayed(itemObject);
             if (!unlocked || keepDisplayedInCache)
             {
                 Transform anchor = GetItemAnchor();
+                if (drive != null && keepDisplayedInCache && !IsRetrievalCargo)
+                {
+                    anchor.localPosition = _driveDisplayPosition;
+                    anchor.localRotation = Quaternion.Euler(-12f, 0f, 0f);
+                }
                 itemObject.transform.position = anchor.position;
                 itemObject.transform.rotation = anchor.rotation;
             }
@@ -1113,12 +1221,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private static bool ShouldKeepContainedItemDisplayed(GameObject itemObject)
         {
             GrabbableObject grabbable = itemObject != null ? itemObject.GetComponent<GrabbableObject>() : null;
-            return grabbable != null
-                   && !grabbable.hasBeenHeld
-                   && !grabbable.isHeld
-                   && !grabbable.isPocketed
-                   && !grabbable.heldByPlayerOnServer
-                   && grabbable.playerHeldBy == null;
+            return grabbable != null && !HasContainedItemBeenTaken(grabbable);
         }
 
         private static bool HasContainedItemBeenTaken(GrabbableObject grabbable)
@@ -1143,17 +1246,12 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                    || string.Equals(item?.itemName, "Blacksite Hard Drive", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void AddContainedScrapValueToLevel(int value)
-        {
-            if (RoundManager.Instance != null)
-                RoundManager.Instance.totalScrapValueInLevel += Mathf.Max(0, value);
-        }
 
         private bool ShouldRefreshCrateVisual()
         {
             if (!_crateVisualOk)
                 return true;
-            if (_crateVisualOpenedState != Opened || _crateVisualSuppressedState != SuppressVisualRenderers)
+            if (_crateVisualOpenedState != Opened || _crateVisualSuppressedState != VisualRenderersSuppressed)
                 return true;
             if (ContainsMissingRenderer(_crateVisualRenderers))
             {
@@ -1264,14 +1362,14 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private void EnsureCrateVisualVisible()
         {
             Renderer[] renderers = GetCrateVisualRenderers();
-            if (SuppressVisualRenderers)
+            if (VisualRenderersSuppressed)
             {
                 int suppressedRenderers = SetAuthoredRenderersSuppressed(renderers);
                 if (suppressedRenderers > 0)
                 {
                     _crateVisualOk = true;
                     _crateVisualOpenedState = Opened;
-                    _crateVisualSuppressedState = SuppressVisualRenderers;
+                    _crateVisualSuppressedState = VisualRenderersSuppressed;
                 }
                 return;
             }
@@ -1306,7 +1404,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             {
                 _crateVisualOk = true;
                 _crateVisualOpenedState = Opened;
-                _crateVisualSuppressedState = SuppressVisualRenderers;
+                _crateVisualSuppressedState = VisualRenderersSuppressed;
             }
 
             if (!_loggedVisualState)
@@ -1397,7 +1495,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private void MaybeLogDebugHierarchy(Bounds authoredBounds, int usableRenderers)
         {
-            if (_loggedDebugHierarchy || !BlacksiteDebugLogsEnabled())
+            if (_loggedDebugHierarchy || !BlacksiteDiagnostics.Enabled)
                 return;
 
             _loggedDebugHierarchy = true;
@@ -1405,57 +1503,50 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             Renderer[] renderers = GetComponentsInChildren<Renderer>(true);
             NetworkObject networkObject = _networkObject != null ? _networkObject : NetworkObject;
 
-            ContractsBootstrap.Log?.LogInfo(
-                $"[MoonContracts.Blacksite][Debug] Military cache runtime hierarchy '{name}': transforms={transforms.Length}, renderers={renderers.Length}, usableRenderers={usableRenderers}, " +
-                $"networkId={(networkObject != null ? networkObject.NetworkObjectId : 0UL)}, opened={Opened}, suppressVisuals={SuppressVisualRenderers}, " +
-                $"containedItem='{GetContainedItemDebugName()}', scene='{gameObject.scene.name}', rootFullPath='{GetTransformPath(transform)}', " +
-                $"rootPos={FormatDebugVector(transform.position)}, rootRot={FormatDebugVector(transform.eulerAngles)}, " +
-                $"rootScale={FormatDebugVector(transform.lossyScale)}, localAuthoredBounds={FormatDebugBounds(authoredBounds)}.");
-
+            // One summary line: a line per transform and per renderer (with bounds and
+            // material names) would make this one-shot a long frame.
+            int inactiveTransforms = 0;
             for (int i = 0; i < transforms.Length; i++)
             {
-                Transform child = transforms[i];
-                if (child == null)
-                    continue;
-
-                ContractsBootstrap.Log?.LogInfo(
-                    $"[MoonContracts.Blacksite][Debug] Cache transform[{i}] fullPath='{GetTransformPath(child)}', activeSelf={child.gameObject.activeSelf}, " +
-                    $"localPos={FormatDebugVector(child.localPosition)}, localEuler={FormatDebugVector(child.localEulerAngles)}, localScale={FormatDebugVector(child.localScale)}, " +
-                    $"worldPos={FormatDebugVector(child.position)}, worldEuler={FormatDebugVector(child.eulerAngles)}.");
+                if (transforms[i] != null && !transforms[i].gameObject.activeSelf)
+                    inactiveTransforms++;
             }
 
+            int meshRenderers = 0, skinnedRenderers = 0, particleRenderers = 0, otherRenderers = 0;
+            int enabledRenderers = 0, forcedOffRenderers = 0, screenRenderers = 0, scanNodeRenderers = 0;
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer renderer = renderers[i];
                 if (renderer == null)
                     continue;
 
-                MeshFilter filter = renderer.GetComponent<MeshFilter>();
-                Mesh mesh = filter != null ? filter.sharedMesh : null;
-                SkinnedMeshRenderer skinned = renderer as SkinnedMeshRenderer;
-                if (mesh == null && skinned != null)
-                    mesh = skinned.sharedMesh;
-
-                string localBoundsText = mesh != null
-                    ? FormatDebugBounds(skinned != null ? skinned.localBounds : mesh.bounds)
-                    : "none";
-                string meshText = mesh != null
-                    ? $"mesh='{mesh.name}', vertices={mesh.vertexCount}, submeshes={mesh.subMeshCount}, meshBounds={FormatDebugBounds(mesh.bounds)}"
-                    : "mesh=none";
-                if (skinned != null)
-                    meshText += $", updateWhenOffscreen={skinned.updateWhenOffscreen}";
-
-                bool isParticle = renderer is ParticleSystemRenderer;
-                bool isScanNode = renderer.GetComponentInParent<ScanNodeProperties>() != null;
-                bool isScreen = RendererLooksScreenLike(renderer);
-                bool isCandidateBit = false;
-                ContractsBootstrap.Log?.LogInfo(
-                    $"[MoonContracts.Blacksite][Debug] Cache renderer[{i}] fullPath='{GetTransformPath(renderer.transform)}', type={renderer.GetType().Name}, " +
-                    $"enabled={renderer.enabled}, forceOff={renderer.forceRenderingOff}, shadow={renderer.shadowCastingMode}, " +
-                    $"isScreen={isScreen}, isParticle={isParticle}, isScanNode={isScanNode}, isCandidateBit={isCandidateBit}, " +
-                    $"materials=[{FormatMaterialNames(renderer.sharedMaterials)}], " +
-                    $"localBounds={localBoundsText}, worldBounds={FormatDebugBounds(renderer.bounds)}, {meshText}.");
+                if (renderer is MeshRenderer)
+                    meshRenderers++;
+                else if (renderer is SkinnedMeshRenderer)
+                    skinnedRenderers++;
+                else if (renderer is ParticleSystemRenderer)
+                    particleRenderers++;
+                else
+                    otherRenderers++;
+                if (renderer.enabled)
+                    enabledRenderers++;
+                if (renderer.forceRenderingOff)
+                    forcedOffRenderers++;
+                if (RendererLooksScreenLike(renderer))
+                    screenRenderers++;
+                if (renderer.GetComponentInParent<ScanNodeProperties>() != null)
+                    scanNodeRenderers++;
             }
+
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.Blacksite][Debug] Military cache runtime hierarchy '{name}': transforms={transforms.Length}, renderers={renderers.Length}, usableRenderers={usableRenderers}, " +
+                $"networkId={(networkObject != null ? networkObject.NetworkObjectId : 0UL)}, opened={Opened}, suppressVisuals={SuppressVisualRenderers}, " +
+                $"containedItem='{GetContainedItemDebugName()}', scene='{gameObject.scene.name}', rootFullPath='{GetTransformPath(transform)}', " +
+                $"rootPos={FormatDebugVector(transform.position)}, rootRot={FormatDebugVector(transform.eulerAngles)}, " +
+                $"rootScale={FormatDebugVector(transform.lossyScale)}, localAuthoredBounds={FormatDebugBounds(authoredBounds)}, " +
+                $"inactiveTransforms={inactiveTransforms}, meshRenderers={meshRenderers}, skinnedRenderers={skinnedRenderers}, " +
+                $"particleRenderers={particleRenderers}, otherRenderers={otherRenderers}, enabledRenderers={enabledRenderers}, " +
+                $"forceRenderingOff={forcedOffRenderers}, screens={screenRenderers}, scanNodeRenderers={scanNodeRenderers}.");
         }
 
         private static int SetAuthoredRenderersSuppressed(Renderer[] renderers)
@@ -1594,13 +1685,26 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 ? new Vector3(bounds.center.x, bounds.min.y + 0.11f, bounds.center.z)
                 : new Vector3(0f, 0.11f, 0f);
             anchor.localRotation = Quaternion.identity;
+            // Measure while closed so the moving lid cannot raise the pickup.
+            _driveDisplayPosition = anchor.localPosition;
+            if (bounds.size.sqrMagnitude > 0.001f)
+            {
+                _driveDisplayPosition.y = bounds.min.y + Mathf.Clamp(bounds.size.y * 0.55f, 0.11f, 0.36f);
+                _driveDisplayPosition.z += Mathf.Min(0.10f, bounds.extents.z * 0.25f);
+            }
         }
 
-        private void StartOpenVisualLocal()
+        private void StartOpenVisualLocal(bool restoring)
         {
-            bool playedAuthoredClip = PlayAuthoredOpenAnimation();
-            if (_lidPivot != null && !playedAuthoredClip)
+            if (PlayAuthoredOpenAnimation(restoring) || _lidPivot == null) return;
+            if (!restoring)
+            {
                 StartFallbackOpenAnimation();
+                return;
+            }
+            CaptureFallbackLidPose();
+            _fallbackOpening = false;
+            _lidPivot.localRotation = _lidOpenRotation;
         }
 
         private void StartFallbackOpenAnimation()
@@ -1618,7 +1722,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             }
         }
 
-        private bool PlayAuthoredOpenAnimation()
+        private bool PlayAuthoredOpenAnimation(bool restoring)
         {
             if (_legacyAnimation != null)
             {
@@ -1631,7 +1735,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                     if (state == null)
                         continue;
 
-                    state.wrapMode = WrapMode.Once;
+                    state.wrapMode = WrapMode.ClampForever;
                     int score = ScoreOpenAnimationState(state);
                     if (bestState == null || score > bestScore || (score == bestScore && state.length > bestState.length))
                     {
@@ -1647,6 +1751,11 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                     bestState.speed = 1f;
                     _legacyAnimation.clip = bestState.clip;
                     _legacyAnimation.Play(bestState.name, PlayMode.StopAll);
+                    if (restoring)
+                    {
+                        bestState.normalizedTime = 1f;
+                        _legacyAnimation.Sample();
+                    }
                     if (!_loggedOpenAnimation)
                     {
                         _loggedOpenAnimation = true;
@@ -1662,6 +1771,17 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 {
                     _animator.enabled = true;
                     _animator.SetTrigger("Open");
+                    if (restoring)
+                    {
+                        _animator.Update(0f);
+                        var state = _animator.IsInTransition(0)
+                            ? _animator.GetNextAnimatorStateInfo(0) : _animator.GetCurrentAnimatorStateInfo(0);
+                        if (state.fullPathHash != 0)
+                        {
+                            _animator.Play(state.fullPathHash, 0, 1f);
+                            _animator.Update(0f);
+                        }
+                    }
                     if (!_loggedOpenAnimation)
                     {
                         _loggedOpenAnimation = true;
@@ -1836,89 +1956,12 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return null;
         }
 
-        private static Item ChooseRewardItem()
-        {
-            var items = StartOfRound.Instance?.allItemsList?.itemsList;
-            if (items == null || items.Count == 0)
-                return null;
-
-            if (UnityEngine.Random.value < 0.26f)
-                return null;
-
-            List<Item> weaponCandidates = items
-                .Where(item => IsSpawnable(item) && IsWeaponLike(item))
-                .ToList();
-            List<Item> valuableCandidates = items
-                .Where(item => IsSpawnable(item) && item.isScrap && IsValuableLike(item))
-                .ToList();
-            List<Item> fallbackScrap = items
-                .Where(item => IsSpawnable(item) && item.isScrap)
-                .OrderByDescending(item => item.maxValue)
-                .Take(24)
-                .ToList();
-
-            bool preferWeapon = UnityEngine.Random.value < 0.55f;
-            if (preferWeapon && weaponCandidates.Count > 0)
-                return weaponCandidates[UnityEngine.Random.Range(0, weaponCandidates.Count)];
-            if (valuableCandidates.Count > 0)
-                return valuableCandidates[UnityEngine.Random.Range(0, valuableCandidates.Count)];
-            if (weaponCandidates.Count > 0)
-                return weaponCandidates[UnityEngine.Random.Range(0, weaponCandidates.Count)];
-            if (fallbackScrap.Count > 0)
-                return fallbackScrap[UnityEngine.Random.Range(0, fallbackScrap.Count)];
-
-            return items.FirstOrDefault(IsSpawnable);
-        }
-
-        private static bool IsSpawnable(Item item)
-        {
-            return item != null
-                && item.spawnPrefab != null
-                && item.spawnPrefab.GetComponent<GrabbableObject>() != null;
-        }
-
-        private static bool IsWeaponLike(Item item)
-        {
-            string name = item?.itemName ?? string.Empty;
-            return Contains(name, "gun")
-                || Contains(name, "rifle")
-                || Contains(name, "shotgun")
-                || Contains(name, "revolver")
-                || Contains(name, "pistol")
-                || Contains(name, "smg")
-                || Contains(name, "ammo")
-                || Contains(name, "grenade")
-                || Contains(name, "weapon")
-                || Contains(name, "g15")
-                || Contains(name, "boom");
-        }
-
-        private static bool IsValuableLike(Item item)
-        {
-            string name = item?.itemName ?? string.Empty;
-            return Contains(name, "gold")
-                || Contains(name, "bar")
-                || Contains(name, "cash")
-                || Contains(name, "diamond")
-                || Contains(name, "ingot")
-                || Contains(name, "coin")
-                || Contains(name, "gem")
-                || item.maxValue >= 95;
-        }
-
-        private static bool Contains(string value, string fragment)
-        {
-            return value.IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
         private void PlayOpenSound()
         {
             if (_audioSource == null)
                 return;
 
-            // #943 S11 U5: a crate lid opening is an opening sound. This played vanilla's
-            // shutDoorMetal - a metal door being SHUT - dropped to pitch 0.72, which is why the
-            // cache read as a wrong, slowed-down thud. StartOfRound.creakOpenDoorMetal is the
+            // A crate lid opening is an opening sound. StartOfRound.creakOpenDoorMetal is the
             // game's own metal-latch-opening cue for exactly this, and it needs no pitch shift.
             AudioClip clip = StartOfRound.Instance != null && StartOfRound.Instance.creakOpenDoorMetal != null && StartOfRound.Instance.creakOpenDoorMetal.Length > 0
                 ? StartOfRound.Instance.creakOpenDoorMetal.FirstOrDefault(sound => sound != null)
@@ -2094,17 +2137,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return $"center={FormatDebugVector(bounds.center)}, size={FormatDebugVector(bounds.size)}, extents={FormatDebugVector(bounds.extents)}";
         }
 
-        private static string FormatMaterialNames(Material[] materials)
-        {
-            if (materials == null || materials.Length == 0)
-                return string.Empty;
-
-            string[] names = new string[materials.Length];
-            for (int i = 0; i < materials.Length; i++)
-                names[i] = materials[i] != null ? materials[i].name : "null";
-            return string.Join(", ", names);
-        }
-
         private static bool RendererLooksScreenLike(Renderer renderer)
         {
             if (renderer == null)
@@ -2141,20 +2173,20 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return false;
         }
 
-        private static bool BlacksiteDebugLogsEnabled()
-        {
-            return ContractsBootstrap.ShadowRaidDebugEnabled != null && ContractsBootstrap.ShadowRaidDebugEnabled.Value;
-        }
-
         private static void SetTagSafe(GameObject obj, string tag)
         {
             try
             {
                 obj.tag = tag;
             }
-            catch
+            catch (Exception e)
             {
-                ContractsBootstrap.Log?.LogDebug($"[MoonContracts.Blacksite] Tag '{tag}' was not available for cache interaction.");
+                if (LogGate.Once("Contracted.Blacksite.tagMissing." + tag, LogScope.Session))
+                {
+                    ContractsBootstrap.Log?.LogWarning(
+                        $"[MoonContracts.Blacksite] Could not set tag '{tag}' on '{obj.name}': {e.GetType().Name}: {e.Message}; " +
+                        "the cache's interaction trigger keeps its tag, so players may not be able to open it; check that this game version defines the tag.");
+                }
             }
         }
     }

@@ -12,6 +12,7 @@ namespace Y4NGZCompany.Contracts.ContainmentBreach
         private readonly RiskTierTable<int> _waveCount;
         private readonly RiskTierTable<int> _waveDurationSeconds;
         private readonly ConfigEntry<int> _enemiesPerWave;
+        internal readonly ConfigEntry<string> ExcludedWaveEnemies;
 
         internal ContainmentBalanceConfig(ConfigFile config)
         {
@@ -25,6 +26,9 @@ namespace Y4NGZCompany.Contracts.ContainmentBreach
                 new ConfigDescription(
                     "Host only. Enemies spawned at the start of each wave.",
                     new AcceptableValueRange<int>(1, 8)));
+            ExcludedWaveEnemies = config.Bind(ContractedConfigSections.ContainmentBreach, "Excluded Wave Enemies",
+                ContainmentBreachRules.DefaultExcludedWaveEnemies,
+                "Host only. Comma-separated indoor enemy names or prefab names excluded from Containment Breach wave spawns so lockdown-breaking enemies (e.g. Jester, Coil-Head, Ghost Girl, Barber) do not trap the crew behind sealed doors. If no eligible enemy can spawn, the host releases lockdown and switches to Salvage.");
         }
 
         internal RiskConfig ForRisk(char risk) => new RiskConfig(this, risk);

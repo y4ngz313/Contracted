@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCompany.Contracts._Shared;
 
 namespace Y4NGZCompany.Contracts.PestControl
 {
@@ -26,11 +27,24 @@ namespace Y4NGZCompany.Contracts.PestControl
             Raising
         }
 
+        /// <summary>
+        /// Who started a lever throw, which decides which pull its <see cref="LeverContact"/> belongs to.
+        /// </summary>
+        internal enum LeverThrowOrigin
+        {
+            /// <summary>A pull this machine did not predict: another player's, or any unmatched server throw.</summary>
+            Remote,
+
+            /// <summary>This machine's own pull, started on the press before the server confirms it.</summary>
+            LocalPrediction,
+
+            /// <summary>The server's echo of this machine's predicted pull: the same pull, on the server's clock.</summary>
+            LocalEcho
+        }
+
         internal const float DropSeconds = 0.35f;
 
-        /// <summary>
-        /// Winch travel. Was 4 s, which read as a stall rather than a machine doing work.
-        /// </summary>
+        /// <summary>Winch travel.</summary>
         internal const float RaiseSeconds = 2.0f;
 
         /// <summary>
@@ -45,13 +59,10 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// Where in the throw the operator's hand reaches the handle and the lever bottoms out,
         /// as a fraction of <see cref="LeverAnimationSeconds"/>.
         ///
-        /// Measured from the clips rather than guessed: the animated left-arm IK target in both
-        /// third-person clips (<c>Y4NGZ_PestLever_TP_Push</c> and <c>_TP_Pull</c>) peaks at its
-        /// furthest excursion from the rest pose at frame 10 of 15 — t = 0.333 s of 0.5 s — and
-        /// travels back toward rest after it. The previous constants put contact at 0.175/0.188 s,
-        /// roughly a third of the way in, so the handle finished its swing while the arm was still
-        /// reaching. That is exactly the reported "the lever is down before the arm is even fully
-        /// extended".
+        /// Measured from the clips: the animated left-arm IK target in both third-person clips
+        /// (<c>Y4NGZ_PestLever_TP_Push</c> and <c>_TP_Pull</c>) peaks at its furthest excursion from
+        /// the rest pose at frame 10 of 15 — t = 0.333 s of 0.5 s — and travels back toward rest
+        /// after it, so the handle bottoms out as the arm is fully extended.
         /// </summary>
         internal const float LeverContactNormalized = 0.667f;
 
@@ -77,10 +88,32 @@ namespace Y4NGZCompany.Contracts.PestControl
 
         private Coroutine _motion;
         private Coroutine _leverMotion;
+
+        /// <summary>One pull's contact bookkeeping. A predicted throw and its echo share one.</summary>
+        private sealed class LeverThrow
+        {
+            internal bool ContactDelivered;
+        }
+
+        /// <summary>
+        /// This machine's predicted pull, held until the server's echo of it consumes it. Throws by
+        /// other players never touch it, so one landing in between cannot speak for this pull.
+        /// </summary>
+        private LeverThrow _localThrow;
         private float _swaySeed;
 
         /// <summary>Rest height of the corral's bottom edge — adaptive, derived from the measured ceiling.</summary>
         private float _restBottom = 1.70f;
+
+        /// <summary>The zap visuals, added on the first zap.</summary>
+        private PestControlZapEffects _zapEffects;
+
+        /// <summary>
+        /// <c>Winch0</c>..<c>Winch3</c> by index, resolved once on the first zap; null when
+        /// the build has fewer than four, and the arcs then start at the cage's top corners.
+        /// </summary>
+        private Transform[] _winchHeads;
+        private bool _winchHeadsResolved;
 
         internal TrapMotionState State { get; private set; } = TrapMotionState.Rest;
 
@@ -96,25 +129,46 @@ namespace Y4NGZCompany.Contracts.PestControl
 
         internal Vector3 LeverPosition { get; set; }
 
-        internal bool LeverValidated { get; set; }
-
         internal bool HasLeverTrigger => _trigger != null;
 
         /// <summary>Raised on the LOCAL machine the instant the corral reaches the platform.</summary>
-        internal Action FenceLanded;
+        internal event Action FenceLanded;
 
         /// <summary>Raised on the LOCAL machine when the winch finishes returning the corral to rest.</summary>
-        internal Action FenceRaised;
+        internal event Action FenceRaised;
 
         /// <summary>
         /// Raised on the LOCAL machine when the winch actually engages — after the lever's throw
         /// completes, not on the interact frame. Cues that belong to the motion hang off this
         /// rather than off the state change, the same way the slam hangs off <see cref="FenceLanded"/>.
         /// </summary>
-        internal Action FenceRaiseBegan;
+        internal event Action FenceRaiseBegan;
+
+        /// <summary>
+        /// Raised on the LOCAL machine on the frame the lever arm bottoms out
+        /// (<see cref="LeverContactSeconds"/> into the throw); the argument is the throw direction
+        /// (true = pushing down to drop). The lever's clack hangs off this so it lands with the
+        /// visible hit rather than on the press or the RPC. Never raised by <see cref="SnapTo"/> or a
+        /// throw that is already over, and at most once per pull: the puller's machine restarts its
+        /// predicted throw when the server's echo arrives (<see cref="LeverThrowOrigin.LocalEcho"/>),
+        /// and that restart stays silent if the predicted throw already sounded.
+        /// </summary>
+        internal event Action<bool> LeverContact;
+
+        /// <summary>
+        /// Raised on the LOCAL machine when a pest zap starts drawing (<see cref="PlayZap"/>); the
+        /// argument is the world-space centre of the zapped body. The zap crackle hangs off this.
+        /// </summary>
+        internal event Action<Vector3> ZapStarted;
 
         /// <summary>Raised on the machine of the player who pulled the lever. Route it to the server.</summary>
         internal Action<PlayerControllerB> LeverPulled;
+
+        /// <summary>The moving corral; its origin is the centre of the fence's bottom edge.</summary>
+        internal Transform Fence => _fence;
+
+        /// <summary>The swinging lever arm; its origin is the pivot it rotates about. Null without a lever.</summary>
+        internal Transform LeverArm => _leverArm;
 
         internal void Initialize(
             Transform fence,
@@ -147,9 +201,8 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// Registers the world-rooted lamp fixture. It deliberately does not inherit cage motion,
         /// but the preview owns its lifetime so a despawn cannot orphan ceiling fixtures.
         ///
-        /// The lamps are room lighting and nothing else. An earlier revision also drove them, and
-        /// every renderer carrying a Trap_LED or Trap_StatusLight material, from a per-state colour
-        /// palette; see <see cref="SetSealed"/> for why that is gone.
+        /// The lamps are room lighting and nothing else: no state drives their colour, and neither
+        /// do the LED lenses (see <see cref="SetSealed"/>).
         /// </summary>
         internal void RegisterLighting(Transform externalFixtureRoot)
         {
@@ -163,6 +216,11 @@ namespace Y4NGZCompany.Contracts.PestControl
             if (_externalFixtureRoot != null)
                 Destroy(_externalFixtureRoot.gameObject);
             _externalFixtureRoot = null;
+            // The pooled arcs, impacts and ash piles are children of this root and go with it;
+            // StopAll first gives every strobing creature its own materials back.
+            if (_zapEffects != null)
+                _zapEffects.StopAll();
+            _zapEffects = null;
         }
         /// <summary>
         /// Poses the lever arm. 0 is armed (authored upright), 1 is fully thrown
@@ -192,10 +250,31 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>Where the operator is planted for the throw. Null on a collider-free preview.</summary>
         internal Transform LeverStandNode => _trigger != null ? _trigger.playerPositionNode : null;
 
-        internal void BeginLeverVisual(bool pushingDown, float elapsedSeconds)
+        /// <param name="origin">
+        /// <see cref="LeverThrowOrigin.Remote"/> starts a pull of its own.
+        /// <see cref="LeverThrowOrigin.LocalPrediction"/> starts this machine's pull and holds it for
+        /// its echo. <see cref="LeverThrowOrigin.LocalEcho"/> restarts that held pull on the server's
+        /// clock and consumes it, so its <see cref="LeverContact"/> is raised at most once in total.
+        /// </param>
+        internal void BeginLeverVisual(bool pushingDown, float elapsedSeconds, LeverThrowOrigin origin = LeverThrowOrigin.Remote)
         {
             if (_leverMotion != null)
                 StopCoroutine(_leverMotion);
+
+            LeverThrow leverThrow;
+            switch (origin)
+            {
+                case LeverThrowOrigin.LocalPrediction:
+                    leverThrow = _localThrow = new LeverThrow();
+                    break;
+                case LeverThrowOrigin.LocalEcho:
+                    leverThrow = _localThrow ?? new LeverThrow();
+                    _localThrow = null;
+                    break;
+                default:
+                    leverThrow = new LeverThrow();
+                    break;
+            }
 
             elapsedSeconds = Mathf.Max(0f, elapsedSeconds);
             if (elapsedSeconds >= LeverAnimationSeconds)
@@ -205,10 +284,10 @@ namespace Y4NGZCompany.Contracts.PestControl
                 return;
             }
 
-            _leverMotion = StartCoroutine(LeverVisualRoutine(pushingDown, elapsedSeconds));
+            _leverMotion = StartCoroutine(LeverVisualRoutine(pushingDown, elapsedSeconds, leverThrow));
         }
 
-        private IEnumerator LeverVisualRoutine(bool pushingDown, float elapsedSeconds)
+        private IEnumerator LeverVisualRoutine(bool pushingDown, float elapsedSeconds, LeverThrow leverThrow)
         {
             float from = pushingDown ? 0f : 1f;
             float to = pushingDown ? 1f : 0f;
@@ -218,12 +297,26 @@ namespace Y4NGZCompany.Contracts.PestControl
                 float contactT = Mathf.Clamp01(elapsedSeconds / Mathf.Max(0.001f, contact));
                 contactT = contactT * contactT * (3f - 2f * contactT);
                 SetLeverPull(Mathf.Lerp(from, to, contactT));
+                if (elapsedSeconds >= contact)
+                    DeliverLeverContact(leverThrow, pushingDown);
+
                 elapsedSeconds += Time.deltaTime;
                 yield return null;
             }
 
             SetLeverPull(to);
             _leverMotion = null;
+            // A hitch that jumped straight past the bottom-out still bottomed out on this frame.
+            DeliverLeverContact(leverThrow, pushingDown);
+        }
+
+        private void DeliverLeverContact(LeverThrow leverThrow, bool pushingDown)
+        {
+            if (leverThrow.ContactDelivered)
+                return;
+
+            leverThrow.ContactDelivered = true;
+            LeverContact?.Invoke(pushingDown);
         }
 
         private void OnLeverInteract(PlayerControllerB player)
@@ -231,15 +324,15 @@ namespace Y4NGZCompany.Contracts.PestControl
             LeverPulled?.Invoke(player);
         }
 
-        /// <summary>Hover text while the authored art is still being instantiated (#716).</summary>
+        /// <summary>Hover text while the authored art is still being instantiated.</summary>
         private const string AssemblingTip = "[ Assembling rig... ]";
 
         private bool _assemblyPending;
-        private string _requestedTip = "Drop cage : [LMB]";
+        private string _requestedTip = "Drop cage";
         private bool _requestedInteractable = true;
 
         /// <summary>
-        /// #716. The rig's shape is final the moment the build returns, but its meshes arrive over
+        /// The rig's shape is final the moment the build returns, but its meshes arrive over
         /// the next few frames. The lever is held shut for that window so nobody drops a cage whose
         /// panels are still appearing; the tip the controller asked for in the meantime is
         /// remembered and applied when the last part lands.
@@ -275,9 +368,11 @@ namespace Y4NGZCompany.Contracts.PestControl
                 return;
 
             _trigger.interactable = interactable;
-            _trigger.hoverTip = tip;
-            _trigger.disabledHoverTip = tip;
-            PestControlTrapAssembler.ApplyLeverHoverIcon(_trigger);
+            if (interactable)
+                InteractPrompt.Set(_trigger, tip);
+            else
+                _trigger.hoverTip = _trigger.disabledHoverTip = tip;
+            InteractTriggerSetup.ApplyInteractionIcons(_trigger);
         }
 
         internal bool TryDrop(out string reason)
@@ -347,20 +442,9 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>
         /// Arms or disarms the physical cage: solid side colliders plus carving NavMesh obstacles.
         ///
-        /// This used to drive a per-state colour palette as well — blue at rest, orange in motion,
-        /// red when dropped — applied two ways, either of which alone tinted the whole trap:
-        ///
-        /// 1. The four ceiling spots were recoloured. They are authored warm white in
-        ///    <c>BuildAuthoredCeilingLights</c> and they are the trap's ONLY light source, so
-        ///    repainting them repainted every surface they reached, posts and floor included.
-        /// 2. Every renderer holding a Trap_LED or Trap_StatusLight material was driven through
-        ///    <c>SetPropertyBlock</c> with no material index, which applies to all of a renderer's
-        ///    submeshes. The post carries its LED channel alongside its body material, so the whole
-        ///    post glowed rather than the lens.
-        ///
-        /// Both are removed. The lamps keep their authored warm white and the LED lenses keep the
-        /// authored cold blue-white the art kit gives them; nothing about the trap changes colour
-        /// with state any more.
+        /// The trap never changes colour with state: the four ceiling spots, the trap's only light
+        /// source, keep their authored warm white, and the Trap_LED and Trap_StatusLight lenses
+        /// keep the authored cold blue-white the art kit gives them.
         /// </summary>
         internal void SetSealed(bool value)
         {
@@ -397,11 +481,9 @@ namespace Y4NGZCompany.Contracts.PestControl
         {
             State = TrapMotionState.Dropping;
 
-            // The ropes let go when the handle bottoms out, not when the operator first touches it.
-            // Without this the cage, the lever and the player animation all started together at the
-            // interact frame, so the trap had already slammed while the arm was still reaching.
-            // Capture resolves at the landing, so this also gives the specimen the extra beat the
-            // throw visibly buys it.
+            // The ropes let go when the handle bottoms out, not when the operator first touches it,
+            // so the cage does not slam while the arm is still reaching. Capture resolves at the
+            // landing, so this also gives the specimen the extra beat the throw visibly buys it.
             yield return new WaitForSeconds(LeverContactSeconds);
 
             float from = _fence.localPosition.y;
@@ -461,10 +543,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                 elapsed += Time.deltaTime;
                 float t = Mathf.Clamp01(elapsed / RaiseSeconds);
 
-                // Continuous, eased at both ends: the drum spins up, pulls, and settles. This used
-                // to quantize t to eighteen notches and blend only 35% of the smooth value back,
-                // meant to read as a winch pawl. It snapped ~3.6% of the travel instantly at every
-                // notch and read as a stutter instead.
+                // Continuous, eased at both ends: the drum spins up, pulls, and settles.
                 SetFenceHeight(Mathf.Lerp(from, _restBottom, Mathf.SmoothStep(0f, 1f, t)));
                 yield return null;
             }
@@ -495,6 +574,99 @@ namespace Y4NGZCompany.Contracts.PestControl
                     continue;
 
                 rope.SetPosition(1, _ropeAnchors[i].position);
+            }
+        }
+
+        // ------------------------------------------------------------------ zap
+
+        /// <summary>
+        /// Zaps <paramref name="body"/> on this machine: four authored arcs from the
+        /// winch heads, a black-and-white strobe on the body, then the body shrinks to nothing while an
+        /// ash pile grows where it stood, over <paramref name="durationSeconds"/>.
+        /// Visual only; the host removes the creature. Takes a Transform rather than an enemy so a
+        /// native fixture can drive it. Raises <see cref="ZapStarted"/> once the effect is drawing.
+        /// </summary>
+        internal void PlayZap(Transform body, float durationSeconds)
+        {
+            if (body == null)
+                return;
+
+            if (_zapEffects == null)
+            {
+                _zapEffects = gameObject.AddComponent<PestControlZapEffects>();
+                _zapEffects.Initialize(this);
+            }
+
+            if (!_zapEffects.Play(body, durationSeconds, out Vector3 bodyCentre))
+                return;
+
+            ZapStarted?.Invoke(bodyCentre);
+        }
+
+        /// <summary>
+        /// World-space start of each zap arc: <c>Winch&lt;i&gt;</c>'s pivot, the sheave's
+        /// inner tangent where the hoist cable leaves (doc 35, "Socket convention"). A build without
+        /// all four heads uses the cage's four top corners instead, in the same corner order.
+        /// </summary>
+        internal void GetZapBeamOrigins(Vector3[] origins)
+        {
+            ResolveWinchHeads();
+            float half = FootprintMeters * 0.5f;
+            float top = RestBottomMeters + CageHeightMeters;
+            int count = Mathf.Min(origins.Length, PestControlZapTimeline.BeamsPerZap);
+            for (int i = 0; i < count; i++)
+            {
+                Transform head = _winchHeads != null ? _winchHeads[i] : null;
+                if (head != null)
+                {
+                    origins[i] = head.position;
+                    continue;
+                }
+
+                // Same order as the assembler's corners: (+,+), (+,-), (-,+), (-,-).
+                float x = i < 2 ? half : -half;
+                float z = i % 2 == 0 ? half : -half;
+                origins[i] = transform.TransformPoint(new Vector3(x, top, z));
+            }
+        }
+
+        /// <summary>Exact-name lookup, the same rule as <c>PestControlTrapSoundRig.IsWinchHeadName</c>.</summary>
+        private void ResolveWinchHeads()
+        {
+            if (_winchHeadsResolved)
+                return;
+
+            _winchHeadsResolved = true;
+            var heads = new Transform[PestControlZapTimeline.BeamsPerZap];
+            int found = 0;
+            Transform[] descendants = GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < descendants.Length; i++)
+            {
+                int index = WinchHeadIndex(descendants[i].name);
+                if (index < 0 || heads[index] != null)
+                    continue;
+
+                heads[index] = descendants[i];
+                found++;
+            }
+
+            _winchHeads = found == heads.Length ? heads : null;
+        }
+
+        private static int WinchHeadIndex(string name)
+        {
+            switch (name)
+            {
+                case "Winch0":
+                    return 0;
+                case "Winch1":
+                    return 1;
+                case "Winch2":
+                    return 2;
+                case "Winch3":
+                    return 3;
+                default:
+                    return -1;
             }
         }
 

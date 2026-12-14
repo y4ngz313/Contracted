@@ -1,8 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
 using Unity.Netcode;
 using Unity.Netcode.Components;
 using UnityEngine;
@@ -34,10 +31,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         // BreachDrillItem centres the drill between HoldForward's animated hands in each view,
         // bit forward. UpdateCarriedRepresentation scales
         // the visual root down while a player carries it so the ~1.5 m body does not swallow the
-        // camera (#455). Blind hand-frame offsets (2026-09-02, -0.15/-0.35/0.55: mesh off screen)
-        // and a camera-frame pose (2026-09-03: "floats in front of the player") both failed for a
-        // full-size body; HeldItemFrameDiagnostics now logs the anchor frame so any future offset
-        // is authored from a measurement.
+        // camera.
         private static readonly Vector3 DrillRestingRotation = Vector3.zero;
         // ------------------------------------------------------------------------------------------
 
@@ -51,7 +45,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         /// <summary>Name of the visual root instantiated under the pickup root; the carried representation scales this transform.</summary>
         internal const string VisualRootName = "BreachDrillVisual";
 
-        /// <summary>Full-size renderer bounds of the centred visual in the pickup root's frame (#455: sizes the carried representation).</summary>
+        /// <summary>Full-size renderer bounds of the centred visual in the pickup root's frame; sizes the carried representation.</summary>
         internal static Vector3 VisualSize { get; private set; } = new Vector3(1.7f, 1.35f, 2.05f);
 
         internal static bool Register()
@@ -90,7 +84,9 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             }
             catch (Exception e)
             {
-                ContractsBootstrap.Log?.LogError($"[MoonContracts.ShadowRaid] Failed to register Shadow Raid drill item prefab: {e}");
+                ContractsBootstrap.Log?.LogError(
+                    $"[MoonContracts.ShadowRaid] Failed to register Shadow Raid drill item prefab: {e}; " +
+                    "the drill is unavailable this session; check the exception, the DawnLib registration and the bundled drill visual.");
                 if (Prefab != null)
                     UnityEngine.Object.DestroyImmediate(Prefab);
                 Prefab = null;
@@ -117,16 +113,9 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         {
             GameObject root = ContractAssetLoader.CreateHiddenPrefabRoot(PrefabName);
             root.transform.localScale = Vector3.one;
-            SetTagSafe(root, "PhysicsProp");
-            root.layer = ResolvePropsLayer();
+            ContractItemPrefabBuilder.MarkAsProp(root);
 
-            NetworkObject networkObject = root.AddComponent<NetworkObject>();
-            networkObject.SynchronizeTransform = true;
-            networkObject.SceneMigrationSynchronization = true;
-            networkObject.SpawnWithObservers = true;
-            networkObject.DontDestroyWithOwner = true;
-            networkObject.AutoObjectParentSync = true;
-            AssignStableNetworkHash(networkObject);
+            ContractItemPrefabBuilder.AddNetworkObject(root, "Blacksite", PrefabName);
 
             Rigidbody body = root.AddComponent<Rigidbody>();
             body.isKinematic = false;
@@ -211,7 +200,10 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             item.syncUseFunction = true;
             item.syncDiscardFunction = true;
             item.syncInteractLRFunction = true;
-            item.toolTips = new[] { "Drop near Shadow Raid container" };
+            item.toolTips = new[] { "Drop in front of the container lock" };
+            item.meshVariants ??= Array.Empty<Mesh>();
+            item.materialVariants ??= Array.Empty<Material>();
+            item.clinkAudios ??= Array.Empty<AudioClip>();
             item.verticalOffset = GroundVerticalOffset;
             item.floorYOffset = 0;
             item.allowDroppingAheadOfPlayer = true;
@@ -227,18 +219,18 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         }
 
         // Vanilla scrap keeps its mesh centred on the pickup root and lets Item.verticalOffset raise the
-        // root off the floor when the item rests. This used to bake the whole ground offset into the
-        // visual's local Y instead, which left the mesh hanging ~1.2m under the hand anchor while held.
+        // root off the floor when the item rests. Baking the whole ground offset into the visual's
+        // local Y instead would leave the mesh hanging ~1.2m under the hand anchor while held.
         private static void CenterVisualOnPickupRoot(GameObject root, GameObject visual)
         {
             if (root == null || visual == null)
                 return;
 
-            if (!TryGetLocalRendererBounds(root.transform, visual, out Bounds bounds))
+            if (!ContractItemPrefabBuilder.TryGetLocalRendererBounds(root.transform, visual, out Bounds bounds))
                 return;
 
             visual.transform.localPosition -= bounds.center;
-            if (!TryGetLocalRendererBounds(root.transform, visual, out bounds))
+            if (!ContractItemPrefabBuilder.TryGetLocalRendererBounds(root.transform, visual, out bounds))
                 return;
 
             // With the mesh centred on the root, the root has to sit half a mesh height (measured in the
@@ -273,15 +265,8 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private static BoxCollider CreatePickupCollider(GameObject root, GameObject visual)
         {
-            foreach (Collider collider in root.GetComponentsInChildren<Collider>(true))
-            {
-                if (collider != null)
-                    UnityEngine.Object.DestroyImmediate(collider);
-            }
-
-            BoxCollider colliderRoot = root.AddComponent<BoxCollider>();
-            colliderRoot.isTrigger = false;
-            if (TryGetLocalRendererBounds(root.transform, visual, out Bounds bounds))
+            BoxCollider colliderRoot = ContractItemPrefabBuilder.ReplaceCollidersWithPickupBox(root);
+            if (ContractItemPrefabBuilder.TryGetLocalRendererBounds(root.transform, visual, out Bounds bounds))
             {
                 colliderRoot.center = bounds.center;
                 colliderRoot.size = new Vector3(
@@ -298,34 +283,21 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 colliderRoot.size = new Vector3(MinimumRootPickupWidth, MinimumRootPickupHeight, MinimumRootPickupDepth);
             }
 
-            colliderRoot.gameObject.layer = ResolvePropsLayer();
-            SetTagSafe(colliderRoot.gameObject, "PhysicsProp");
+            ContractItemPrefabBuilder.MarkAsProp(colliderRoot.gameObject);
             return colliderRoot;
         }
 
         private static void SetupScanNode(GameObject root, BoxCollider pickupCollider)
         {
-            var scanObject = new GameObject("ScanNode");
-            scanObject.transform.SetParent(root.transform, false);
-            scanObject.layer = ResolveLayer("ScanNode", 22);
-            scanObject.transform.localPosition = pickupCollider != null
-                ? pickupCollider.center + Vector3.up * 0.2f
-                : new Vector3(0f, 0.75f, 0f);
-
-            BoxCollider scanCollider = scanObject.AddComponent<BoxCollider>();
-            scanCollider.isTrigger = true;
-            scanCollider.size = pickupCollider != null
-                ? pickupCollider.size + new Vector3(0.15f, 0.15f, 0.15f)
-                : new Vector3(1.3f, 0.9f, 1.3f);
-
-            ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = ItemName;
-            scanNode.subText = "drop near Shadow Raid container";
-            scanNode.maxRange = 30;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 0;
-            scanNode.creatureScanID = -1;
+            ScanNodeProperties scanNode = ContractItemPrefabBuilder.AddPickupScanNode(
+                root,
+                pickupCollider,
+                upOffset: 0.2f,
+                fallbackPosition: new Vector3(0f, 0.75f, 0f),
+                sizePad: 0.15f,
+                fallbackSize: new Vector3(1.3f, 0.9f, 1.3f),
+                headerText: ItemName,
+                subText: "drop near Shadow Raid container");
             scanNode.scrapValue = 0;
         }
 
@@ -364,53 +336,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return null;
         }
 
-        private static bool TryGetLocalRendererBounds(Transform root, GameObject source, out Bounds bounds)
-        {
-            bounds = default;
-            if (root == null || source == null)
-                return false;
-
-            Renderer[] renderers = source.GetComponentsInChildren<Renderer>(true);
-            bool initialized = false;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (renderer == null)
-                    continue;
-
-                Bounds world = renderer.bounds;
-                Vector3 min = world.min;
-                Vector3 max = world.max;
-                Vector3[] corners =
-                {
-                    new Vector3(min.x, min.y, min.z),
-                    new Vector3(min.x, min.y, max.z),
-                    new Vector3(min.x, max.y, min.z),
-                    new Vector3(min.x, max.y, max.z),
-                    new Vector3(max.x, min.y, min.z),
-                    new Vector3(max.x, min.y, max.z),
-                    new Vector3(max.x, max.y, min.z),
-                    new Vector3(max.x, max.y, max.z),
-                };
-
-                for (int corner = 0; corner < corners.Length; corner++)
-                {
-                    Vector3 local = root.InverseTransformPoint(corners[corner]);
-                    if (!initialized)
-                    {
-                        bounds = new Bounds(local, Vector3.zero);
-                        initialized = true;
-                    }
-                    else
-                    {
-                        bounds.Encapsulate(local);
-                    }
-                }
-            }
-
-            return initialized;
-        }
-
         private static void StripNonVisualItemComponents(GameObject root)
         {
             if (root == null)
@@ -433,60 +358,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 {
                     UnityEngine.Object.DestroyImmediate(component);
                 }
-            }
-        }
-
-        private static int ResolvePropsLayer()
-        {
-            return ResolveLayer("Props", ResolveLayer("InteractableObject", 6));
-        }
-
-        private static int ResolveLayer(string name, int fallback)
-        {
-            int layer = LayerMask.NameToLayer(name);
-            return layer >= 0 ? layer : fallback;
-        }
-
-        private static void SetTagSafe(GameObject obj, string tag)
-        {
-            if (obj == null)
-                return;
-
-            try
-            {
-                obj.tag = tag;
-            }
-            catch
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.ShadowRaid] Tag '{tag}' was not available for {obj.name}.");
-            }
-        }
-
-        private static void AssignStableNetworkHash(NetworkObject networkObject)
-        {
-            if (networkObject == null)
-                return;
-
-            try
-            {
-                uint hash;
-                using (MD5 md5 = MD5.Create())
-                {
-                    byte[] bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(ContractsBootstrap.PLUGIN_GUID + ".Blacksite." + PrefabName));
-                    hash = BitConverter.ToUInt32(bytes, 0);
-                }
-
-                FieldInfo field = typeof(NetworkObject).GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                    ?? typeof(NetworkObject).GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (field != null)
-                {
-                    field.SetValue(networkObject, hash);
-                    ContractsBootstrap.Log?.LogInfo($"[MoonContracts.ShadowRaid] Drill NetworkObject hash set: {hash}.");
-                }
-            }
-            catch (Exception e)
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.ShadowRaid] Failed to assign drill NetworkObject hash: {e.Message}");
             }
         }
 

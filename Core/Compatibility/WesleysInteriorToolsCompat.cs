@@ -10,11 +10,12 @@ using HarmonyLib;
 using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Core.Compatibility
 {
     /// <summary>
-    /// #1195. Read-only reflection bridge to Wesley's Interiors secondary objectives
+    /// Read-only reflection bridge to Wesley's Interiors secondary objectives
     /// (<c>WesleysInteriorTools.dll</c>, shipped in Wesley's Shenanigans).
     ///
     /// One <c>OptionalObjectiveController</c> NetworkBehaviour lives in every Wesley interior. About
@@ -120,37 +121,20 @@ namespace Y4NGZCompany.Core.Compatibility
 
             try
             {
-                // #874 Q11 (F11): the controller is a spawned NetworkBehaviour, so it is looked for
+                // The controller is a spawned NetworkBehaviour, so it is looked for
                 // among the spawned network objects, not by a scene-wide FindObjectOfType: that scan
-                // walks every object in a generated interior, and the 23 September log put
-                // SideObjectiveRuntime at 16-44 ms on its search frames (up to eight a round while
-                // the controller is still waking). An unspawned controller was never readable
-                // anyway (TryReadHost needs IsSpawned). Once found, SideObjectiveWesleyInteriorSource
+                // walks every object in a generated interior and costs tens of milliseconds on each
+                // search frame (up to eight a round while the controller is still waking). An
+                // unspawned controller is never readable anyway (TryReadHost needs IsSpawned).
+                // Once found, SideObjectiveWesleyInteriorSource
                 // keeps it for the round.
-                NetworkManager manager = NetworkManager.Singleton;
-                if (manager == null || manager.SpawnManager == null)
-                    return null;
-                foreach (NetworkObject spawned in manager.SpawnManager.SpawnedObjectsList)
-                {
-                    if (spawned == null)
-                        continue;
-                    if (spawned.GetComponentInChildren(_controllerType) is NetworkBehaviour controller)
-                        return controller;
-                }
-
-                return null;
+                return SpawnedNetworkSearch.FindFirst(_controllerType) as NetworkBehaviour;
             }
             catch (Exception e)
             {
                 Fail("finding the objective controller", e);
                 return null;
             }
-        }
-
-        /// <summary>True when <paramref name="behaviour"/> is a Wesley objective controller.</summary>
-        internal static bool IsController(NetworkBehaviour behaviour)
-        {
-            return behaviour != null && _controllerType != null && _controllerType.IsInstanceOfType(behaviour);
         }
 
         /// <summary>
@@ -351,7 +335,9 @@ namespace Y4NGZCompany.Core.Compatibility
         /// <c>__rpc_handler_*</c> body for its call to the RPC. On the host NGO runs a host-sent
         /// ServerRpc synchronously through the same handler with sender 0, so the postfix sees every
         /// step. A failure logs once and leaves attribution to the crew-wide fallback; the side
-        /// objective itself is unaffected.
+        /// objective itself is unaffected. The plugin installs it at startup through
+        /// <see cref="InstallAttributionIfLoaded"/>; the side objective poll repeats the call only to
+        /// cover a Wesley plugin that registered later.
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static void EnsureAttributionPatches()
@@ -360,6 +346,7 @@ namespace Y4NGZCompany.Core.Compatibility
                 return;
 
             _attributionAttempted = true;
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 MethodInfo increaseHandler = FindRpcHandler(IncreaseRpcName);
@@ -378,13 +365,45 @@ namespace Y4NGZCompany.Core.Compatibility
                 _attributionHarmony = new Harmony(ContractsBootstrap.PLUGIN_GUID + ".wesley.sideobjective");
                 _attributionHarmony.Patch(increaseHandler, postfix: new HarmonyMethod(increasePostfix));
                 _attributionHarmony.Patch(caseHandler, postfix: new HarmonyMethod(casePostfix));
-                ContractsBootstrap.Log?.LogInfo($"{LogPrefix} Attributing side objective steps from {increaseHandler.Name} and {caseHandler.Name}.");
+                ContractsBootstrap.Log?.LogInfo(
+                    $"{LogPrefix} Attributing side objective steps from {increaseHandler.Name} and {caseHandler.Name} "
+                    + $"(installed in {(System.Diagnostics.Stopwatch.GetTimestamp() - startedAt) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0.0} ms).");
             }
             catch (Exception e)
             {
                 ContractsBootstrap.Log?.LogWarning($"{LogPrefix} Attribution patches failed; side objective credits go to the whole crew: {e.Message}");
                 try { _attributionHarmony?.UnpatchSelf(); }
                 catch { }
+            }
+        }
+
+        /// <summary>Startup entry: installs the attribution patches when Wesley's tools are already
+        /// registered. Otherwise it does nothing and leaves the plugin lookup to its first use, so a
+        /// plugin that registers later is not ruled out.</summary>
+        internal static void InstallAttributionIfLoaded()
+        {
+            if (Chainloader.PluginInfos.TryGetValue(PluginGuid, out var info) && info != null && info.Instance != null)
+                EnsureAttributionPatches();
+        }
+
+        internal static void Unpatch()
+        {
+            try { _attributionHarmony?.UnpatchSelf(); }
+            catch { }
+            _attributionHarmony = null;
+            _attributionAttempted = false;
+        }
+
+        internal static void ResetSessionState()
+        {
+            // A runtime error in one lobby latches _usable false for that session; restore it
+            // across lobby boundaries if reflection resolved all required members cleanly.
+            if (_resolved && _controllerType != null && _entriesField != null && _currentIndex != null
+                && _searched != null && _prefabsField != null && _entryNameField != null
+                && _entryRequired != null && _entryAmount != null && _prefabNameField != null
+                && _prefabEnableObject != null)
+            {
+                _usable = true;
             }
         }
 
@@ -434,7 +453,12 @@ namespace Y4NGZCompany.Core.Compatibility
             }
             catch (Exception e)
             {
-                ContractsBootstrap.Log?.LogDebug($"{LogPrefix} Side objective attribution skipped: {e.Message}");
+                if (LogGate.Once("Contracted.Wesley.attributionFailed", LogScope.Session))
+                {
+                    ContractsBootstrap.Log?.LogWarning(
+                        $"{LogPrefix} Crediting a side objective step to its player failed ({e.GetType().Name}: {e.Message}); " +
+                        "that step is credited to the whole crew; later failures are not logged; check the side objective attribution handlers.");
+                }
             }
         }
 

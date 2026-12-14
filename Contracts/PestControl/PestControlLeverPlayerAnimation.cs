@@ -20,8 +20,9 @@ namespace Y4NGZCompany.Contracts.PestControl
     ///    approximation and it looks it.
     ///
     /// Neither route goes through <c>InteractTrigger.specialCharacterAnimation</c>. The trap's
-    /// trigger is built after <c>NetworkObject.Spawn</c>, so it is missing from the NetworkObject's
-    /// cached ChildNetworkBehaviours and the RPC that path opens with would be misrouted (see
+    /// trigger is added during the controller's <c>OnNetworkSpawn</c>, after NGO has cached the
+    /// NetworkObject's child NetworkBehaviours (it does so before any <c>OnNetworkSpawn</c>, on host
+    /// and client), so it is missing from that cache and the RPC that path opens with would be misrouted (see
     /// PestControlTrapAssembler.BuildLeverTrigger). Both instead ride
     /// <see cref="PlayerControllerB.UpdateSpecialAnimationValue"/>, which is PlayerControllerB's own
     /// registered RPC pair and therefore replicates the pose to every peer correctly — the same call
@@ -126,14 +127,21 @@ namespace Y4NGZCompany.Contracts.PestControl
             if (players == null)
                 return null;
 
+            // A6-F2: PullLeverServerRpc passes rpcParams.Receive.SenderClientId, which is NGO's
+            // actualClientId rather than the slot index playerClientId (which drifts after joins/leaves).
+            PlayerControllerB slotFallback = null;
             for (int i = 0; i < players.Length; i++)
             {
                 PlayerControllerB player = players[i];
-                if (player != null && player.playerClientId == playerClientId)
+                if (player == null)
+                    continue;
+                if (player.actualClientId == playerClientId && (player.isPlayerControlled || player.IsOwner))
                     return player;
+                if (slotFallback == null && player.isPlayerControlled && player.playerClientId == playerClientId)
+                    slotFallback = player;
             }
 
-            return null;
+            return slotFallback;
         }
 
         private void Begin(
@@ -299,13 +307,10 @@ namespace Y4NGZCompany.Contracts.PestControl
                 ? animator.GetLayerIndex(PestControlLeverInteractionsBridge.FirstPersonArmsLayer)
                 : -1;
 
-            PestControlLeverFirstPersonDiagnostics.BeginCrossfade(
-                _player, animator, layer, stateName, _armsForced, _savedArmsEnabled);
             if (animator == null || layer < 0)
                 return;
 
             animator.CrossFadeInFixedTime(stateName, FirstPersonCrossfadeSeconds, layer);
-            PestControlLeverFirstPersonDiagnostics.CrossfadeQueued();
         }
 
         /// <summary>
@@ -462,8 +467,6 @@ namespace Y4NGZCompany.Contracts.PestControl
             // so applying the glue earlier would leave the rendered arms one frame behind it.
             if (_armsForced)
                 ApplyCameraMatchedArmsPose();
-
-            PestControlLeverFirstPersonDiagnostics.Tick(_player, _armsForced, _savedArmsEnabled);
         }
 
         private void UpdateAim()
@@ -510,11 +513,6 @@ namespace Y4NGZCompany.Contracts.PestControl
             // Before the early-out: the arms lease is the one piece of borrowed state that
             // outlives a null player reference badly, since vanilla would keep them forced on.
             RestoreArmsPresentation();
-            PestControlLeverFirstPersonDiagnostics.End(
-                _player,
-                _armsForced,
-                _savedArmsEnabled,
-                _player == null || _player.isPlayerDead ? "interrupted" : "released");
 
             if (_player == null)
                 return;

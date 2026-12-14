@@ -1,7 +1,9 @@
 using System.Collections.Generic;
 using UnityEngine;
 
+using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -103,7 +105,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // 36 m is WhistleblowerEnemyAI.ConfigureSpatialAudio's voice range: a human shout that has
         // to stay trackable across a facility. An unsuppressed rifle report is never quieter than a
         // shout, so 36 m is a floor and not a target. When vanilla's own ShotgunItem prefab can be
-        // read at bind, its gunShootAudio range is the game's own answer for a gun going off
+        // read during catalog preparation, its gunShootAudio range is the game's own answer for a gun going off
         // indoors and wins outright; BlacksiteSoldierAI logs which of the two it used.
         internal const float WeaponVoiceCarryFloor = 36f;
         internal const float WeaponSourceMinDistance = 2f;
@@ -130,39 +132,357 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private static readonly Dictionary<AudioClip, AudioClip> ScaledShots = new Dictionary<AudioClip, AudioClip>();
         private static readonly HashSet<AudioClip> Unscalable = new HashSet<AudioClip>();
 
+        // The bridge may hand out the same mutable array or a fresh array with the same clips.
+        // Snapshot its ordered clip identities, and publish our own read-only-by-convention result.
+        // Only one MX16A4 clip set is current on this peer; both arrays expire at round reset.
+        private static AudioClip[] _hostedShotSources;
+        private static AudioClip[] _hostedShots;
+        private static AudioClip[] _pendingShotSources;
+        private static AudioClip[] _pendingShots;
+        private static int _nextShot;
+        // #1788 R5: the current variation between its frame units: whether its load was asked for,
+        // and the PCM its measure unit read, with the gain, waiting for its scale unit.
+        private static bool _pendingLoadIssued;
+        private static float[] _pendingSamples;
+        private static float _pendingGain;
+        private static BlacksitePreparationUnit _hostedUnit = BlacksitePreparationUnit.None;
+        private static readonly HostedShotWork HostedShotUnits = new HostedShotWork();
+        private static float _nextHostedProbeAt;
+
+        // Only scalars survive rounds. Catalog identity (not a retained Unity object) invalidates
+        // the session reference; a bootstrap miss remains retryable until a populated catalog exists.
+        private static int _vanillaGunCatalogId;
+        private static bool _vanillaGunResolved;
+        private static float _vanillaGunRange;
+        private static string _vanillaGunName = "none";
+
         internal static void ResetRunState()
         {
             // Bundle clips and their scaled copies both belong to the previous round's asset
             // lifetime; a cached copy of a destroyed clip is a destroyed Unity object.
             ScaledShots.Clear();
             Unscalable.Clear();
+            _hostedShotSources = null;
+            _hostedShots = null;
+            _pendingShotSources = null;
+            _pendingShots = null;
+            StartPendingShot(0);
+            _nextHostedProbeAt = 0f;
+            BlacksitePreparationLane.Shared.ResetRound();
         }
 
         /// <summary>
-        /// Measure a clip's linear sample peak and RMS. False when the clip cannot be read (a
-        /// streaming or still-loading clip), which is the caller's signal to play it unscaled.
+        /// Runs before the host-only escalation branch, so scheduled clients and late joiners
+        /// prepare locally too. #1788 R5: every piece is a unit of the Audio owner in
+        /// <see cref="BlacksitePreparationLane"/>, so it never shares a frame with a prewarm unit:
+        /// the bridge probe (every 1.5 seconds between sets), then each variation's load, measure
+        /// and scale, a set in flight continuing on the sources it started from.
         /// </summary>
-        internal static bool Measure(AudioClip clip, out float peak, out float rms)
+        internal static void PrepareRuntimeAudio(bool prepareHostedShots)
         {
-            peak = 0f; rms = 0f;
-            if (clip == null || clip.samples <= 0 || clip.channels <= 0)
-                return false;
-            if (clip.loadState != AudioDataLoadState.Loaded && !clip.LoadAudioData())
-                return false;
-
-            var data = new float[clip.samples * clip.channels];
-            if (!clip.GetData(data, 0))
-                return false;
-
-            double sum = 0d;
-            for (int i = 0; i < data.Length; i++)
+            PrepareVanillaGunRange();
+            if (!prepareHostedShots)
+                return;
+            int frame = Time.frameCount;
+            if (_pendingShotSources != null)
             {
-                float magnitude = data[i] < 0f ? -data[i] : data[i];
-                if (magnitude > peak) peak = magnitude;
-                sum += (double)data[i] * data[i];
+                if (PrepareHostedShotsStep(_pendingShotSources, frame))
+                    _nextHostedProbeAt = Time.unscaledTime + 1.5f;
+                return;
             }
-            rms = data.Length > 0 ? (float)System.Math.Sqrt(sum / data.Length) : 0f;
+            if (Time.unscaledTime < _nextHostedProbeAt)
+                return;
+            BlacksitePreparationLane lane = BlacksitePreparationLane.Shared;
+            if (!lane.TryAdmit(BlacksitePreparationOwner.Audio, BlacksitePreparationUnit.AudioProbe, frame))
+                return;
+
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            AudioClip[] sources;
+            bool probed;
+            using (new MoonContractTimingScope("Soldier.Audio.Prepare.HostedBridge"))
+                probed = BlacksiteUpgradesWeaponBridge.TryGetFireClips(out sources);
+            lane.Charge(BlacksitePreparationUnit.AudioProbe, frame, ContractRuntimeFrameBudget.ElapsedMilliseconds(start));
+            if (!probed)
+            {
+                _nextHostedProbeAt = Time.unscaledTime + 1.5f;
+                return;
+            }
+            bool complete = PrepareHostedShotsStep(sources, frame);
+            _nextHostedProbeAt = complete ? Time.unscaledTime + 1.5f : 0f;
+        }
+
+        internal static bool TryGetPreparedHostedShots(AudioClip[] sources, out AudioClip[] shots)
+        {
+            shots = null;
+            if (sources == null)
+                return false;
+            if (sources.Length == 0)
+            {
+                shots = System.Array.Empty<AudioClip>();
+                return true;
+            }
+            if (!SameShotSources(_hostedShotSources, sources))
+                return false;
+            shots = _hostedShots;
             return true;
+        }
+
+        /// <summary>
+        /// #1788 R5: <paramref name="frame"/>'s hosted-shot units through the preparation lane: none
+        /// when the frame is the prewarm's or deferred, else the next unit and more while their
+        /// measured cost fits. True once the whole set is published; an incomplete set never is.
+        /// </summary>
+        internal static bool PrepareHostedShotsStep(AudioClip[] sources, int frame)
+        {
+            if (TryGetPreparedHostedShots(sources, out _))
+                return true;
+            if (sources == null)
+                return false;
+            EnsurePendingShots(sources);
+            BlacksitePreparationLane.Shared.Advance(BlacksitePreparationOwner.Audio, HostedShotUnits, frame);
+            SettlePendingShots();
+            if (_nextShot < _pendingShots.Length)
+                return false;
+            PublishPendingShots();
+            return true;
+        }
+
+        /// <summary>Shared per-round MX16A4 shots. Callers must never modify the returned array.</summary>
+        internal static AudioClip[] NormalizedHostedShots(AudioClip[] sources)
+        {
+            if (TryGetPreparedHostedShots(sources, out AudioClip[] shots))
+                return shots;
+            if (sources == null)
+                return null;
+            // A late join or attachment before staged preparation completes must still get the
+            // complete, ceiling-capped set. Only this exceptional path pays synchronous PCM work,
+            // and it says so: a staged set already in flight keeps what its units finished.
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool staged = SameShotSources(_pendingShotSources, sources);
+            int prepared = staged ? _nextShot : 0;
+            using (new MoonContractTimingScope("Soldier.Audio.HostedShots.SynchronousFallback"))
+            {
+                EnsurePendingShots(sources);
+                for (SettlePendingShots(); _nextShot < _pendingShots.Length; SettlePendingShots())
+                {
+                    if (_pendingSamples != null)
+                        ScalePendingShot();
+                    else
+                        CompletePendingShot(NormalizedShot(_pendingShotSources[_nextShot]));
+                }
+                PublishPendingShots();
+            }
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.Blacksite] Hosted MX16A4 shots normalised synchronously ("
+                + (staged ? "attached before staged preparation finished" : "attached before staged preparation started")
+                + $"): {sources.Length - prepared} of {sources.Length} variation(s) in {ContractRuntimeFrameBudget.ElapsedMilliseconds(start):0.00}ms.");
+            return _hostedShots;
+        }
+
+        private static bool SameShotSources(AudioClip[] snapshot, AudioClip[] sources)
+        {
+            if (snapshot == null || snapshot.Length != sources.Length)
+                return false;
+            for (int i = 0; i < sources.Length; i++)
+                if (!ReferenceEquals(snapshot[i], sources[i]))
+                    return false;
+            return true;
+        }
+
+        private static void EnsurePendingShots(AudioClip[] sources)
+        {
+            if (SameShotSources(_pendingShotSources, sources))
+                return;
+            _pendingShotSources = (AudioClip[])sources.Clone();
+            _pendingShots = new AudioClip[sources.Length];
+            StartPendingShot(0);
+        }
+
+        private static void PublishPendingShots()
+        {
+            _hostedShotSources = _pendingShotSources;
+            _hostedShots = _pendingShots;
+            _pendingShotSources = null;
+            _pendingShots = null;
+            StartPendingShot(0);
+        }
+
+        private static void StartPendingShot(int index)
+        {
+            _nextShot = index;
+            _pendingLoadIssued = false;
+            _pendingSamples = null;
+        }
+
+        private static void CompletePendingShot(AudioClip shot)
+        {
+            _pendingShots[_nextShot] = shot;
+            StartPendingShot(_nextShot + 1);
+        }
+
+        /// <summary>Resolves, without a unit, every next variation that needs no PCM work: a missing one, a cached copy, a known unscalable clip.</summary>
+        private static void SettlePendingShots()
+        {
+            if (_pendingShots == null)
+                return;
+            while (_nextShot < _pendingShots.Length && _pendingSamples == null)
+            {
+                AudioClip source = _pendingShotSources[_nextShot];
+                if (source == null)
+                {
+                    CompletePendingShot(null);
+                    continue;
+                }
+                if (!TryCachedShot(source, out AudioClip shot))
+                    return;
+                CompletePendingShot(shot);
+            }
+        }
+
+        /// <summary>The hosted set's units as the lane drives them.</summary>
+        private sealed class HostedShotWork : IBlacksitePreparationWork
+        {
+            public BlacksitePreparationUnit NextUnit() => _hostedUnit = NextHostedUnit();
+
+            public double RunNextUnit() => RunHostedUnit(_hostedUnit);
+        }
+
+        private static BlacksitePreparationUnit NextHostedUnit()
+        {
+            SettlePendingShots();
+            if (_pendingShots == null || _nextShot >= _pendingShots.Length)
+                return BlacksitePreparationUnit.None;
+            if (_pendingSamples != null)
+                return BlacksitePreparationUnit.AudioScale;
+            AudioClip source = _pendingShotSources[_nextShot];
+            if (!_pendingLoadIssued && source.loadState == AudioDataLoadState.Unloaded)
+                return BlacksitePreparationUnit.AudioLoad;
+            // Asynchronous decoding is transient, not an unscalable source. Keep this slot pending
+            // until PCM is available; attachment retains its synchronous fallback.
+            return source.loadState == AudioDataLoadState.Loading
+                ? BlacksitePreparationUnit.None
+                : BlacksitePreparationUnit.AudioMeasure;
+        }
+
+        private static double RunHostedUnit(BlacksitePreparationUnit unit)
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            switch (unit)
+            {
+                case BlacksitePreparationUnit.AudioLoad:
+                    using (new MoonContractTimingScope("Soldier.Audio.Prepare.HostedClip.Load"))
+                        _pendingShotSources[_nextShot].LoadAudioData();
+                    _pendingLoadIssued = true;
+                    break;
+                case BlacksitePreparationUnit.AudioMeasure:
+                    using (new MoonContractTimingScope("Soldier.Audio.Prepare.HostedClip.Measure"))
+                        MeasurePendingShot();
+                    break;
+                case BlacksitePreparationUnit.AudioScale:
+                    using (new MoonContractTimingScope("Soldier.Audio.Prepare.HostedClip.Scale"))
+                        ScalePendingShot();
+                    break;
+            }
+            return ContractRuntimeFrameBudget.ElapsedMilliseconds(start);
+        }
+
+        private static void MeasurePendingShot()
+        {
+            AudioClip source = _pendingShotSources[_nextShot];
+            if (!MeasureShot(source, out float[] samples, out float gain))
+            {
+                CompletePendingShot(source);
+                return;
+            }
+            _pendingSamples = samples;
+            _pendingGain = gain;
+        }
+
+        private static void ScalePendingShot()
+        {
+            AudioClip source = _pendingShotSources[_nextShot];
+            float[] samples = _pendingSamples;
+            _pendingSamples = null;
+            // A source destroyed since its measure unit is a missing variation, as NormalizedShot(null) is.
+            CompletePendingShot(source == null ? null : ScaledCopy(source, samples, _pendingGain));
+        }
+
+        /// <summary>A clip already decided this round: its cached scaled copy, or the clip itself when it is known unscalable.</summary>
+        private static bool TryCachedShot(AudioClip clip, out AudioClip shot)
+        {
+            if (ScaledShots.TryGetValue(clip, out shot))
+            {
+                if (shot != null)
+                    return true;
+                ScaledShots.Remove(clip);
+            }
+            shot = clip;
+            return Unscalable.Contains(clip);
+        }
+
+        /// <summary>
+        /// Reads a clip's PCM once and decides its gain from the linear sample peak. False, with the
+        /// clip recorded unscalable (played as authored), when it cannot be read (a streaming or
+        /// still-loading clip), is silent, or already sits within the deadband of the ceiling; true
+        /// hands the read samples to <see cref="ScaledCopy"/> so the clip is never read twice.
+        /// </summary>
+        private static bool MeasureShot(AudioClip clip, out float[] samples, out float gain)
+        {
+            gain = 1f;
+            samples = ReadSamples(clip);
+            if (samples == null)
+            {
+                Unscalable.Add(clip);
+                return false;
+            }
+
+            float peak = 0f;
+            double sum = 0d;
+            for (int i = 0; i < samples.Length; i++)
+            {
+                float magnitude = samples[i] < 0f ? -samples[i] : samples[i];
+                if (magnitude > peak) peak = magnitude;
+                sum += (double)samples[i] * samples[i];
+            }
+            float rms = samples.Length > 0 ? (float)System.Math.Sqrt(sum / samples.Length) : 0f;
+            if (peak <= 0.0001f)
+            {
+                Unscalable.Add(clip);
+                samples = null;
+                return false;
+            }
+
+            gain = ShotPeakCeiling / peak;
+            LogShotMeasurement(clip, peak, rms, gain);
+            if (Mathf.Abs(gain - 1f) <= ShotGainDeadband)
+            {
+                Unscalable.Add(clip);
+                samples = null;
+                return false;
+            }
+            return true;
+        }
+
+        private static float[] ReadSamples(AudioClip clip)
+        {
+            if (clip == null || clip.samples <= 0 || clip.channels <= 0)
+                return null;
+            if (clip.loadState != AudioDataLoadState.Loaded && !clip.LoadAudioData())
+                return null;
+            var data = new float[clip.samples * clip.channels];
+            return clip.GetData(data, 0) ? data : null;
+        }
+
+        /// <summary>The scaled copy of <paramref name="clip"/> from its measured samples (scaled in place), cached per source clip.</summary>
+        private static AudioClip ScaledCopy(AudioClip clip, float[] data, float gain)
+        {
+            for (int i = 0; i < data.Length; i++)
+                data[i] = Mathf.Clamp(data[i] * gain, -ShotPeakCeiling, ShotPeakCeiling);
+
+            var scaled = AudioClip.Create(clip.name + " (#929 -1dBFS)", clip.samples, clip.channels, clip.frequency, stream: false);
+            scaled.SetData(data, 0);
+            ScaledShots[clip] = scaled;
+            return scaled;
         }
 
         /// <summary>
@@ -175,42 +495,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (clip == null)
                 return null;
-            if (ScaledShots.TryGetValue(clip, out AudioClip cached))
-            {
-                if (cached != null)
-                    return cached;
-                ScaledShots.Remove(clip);
-            }
-            if (Unscalable.Contains(clip))
-                return clip;
-
-            if (!Measure(clip, out float peak, out float rms) || peak <= 0.0001f)
-            {
-                Unscalable.Add(clip);
-                return clip;
-            }
-
-            float gain = ShotPeakCeiling / peak;
-            LogShotMeasurement(clip, peak, rms, gain);
-            if (Mathf.Abs(gain - 1f) <= ShotGainDeadband)
-            {
-                Unscalable.Add(clip);
-                return clip;
-            }
-
-            var data = new float[clip.samples * clip.channels];
-            if (!clip.GetData(data, 0))
-            {
-                Unscalable.Add(clip);
-                return clip;
-            }
-            for (int i = 0; i < data.Length; i++)
-                data[i] = Mathf.Clamp(data[i] * gain, -ShotPeakCeiling, ShotPeakCeiling);
-
-            var scaled = AudioClip.Create(clip.name + " (#929 -1dBFS)", clip.samples, clip.channels, clip.frequency, stream: false);
-            scaled.SetData(data, 0);
-            ScaledShots[clip] = scaled;
-            return scaled;
+            if (TryCachedShot(clip, out AudioClip shot))
+                return shot;
+            return MeasureShot(clip, out float[] samples, out float gain) ? ScaledCopy(clip, samples, gain) : clip;
         }
 
         private static void LogShotMeasurement(AudioClip clip, float peak, float rms, float gain)
@@ -236,7 +523,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (source == null)
                 return null;
 
-            float vanillaReference = ReadVanillaGunRange(out string vanillaName);
+            using var timing = new MoonContractTimingScope("Soldier.Audio.ConfigureWeaponSource");
+            float vanillaReference = _vanillaGunRange;
+            string vanillaName = _vanillaGunName;
             float maxDistance = ResolveWeaponMaxDistance(vanillaReference);
 
             string mixerBefore = source.outputAudioMixerGroup != null ? source.outputAudioMixerGroup.name : "none";
@@ -246,6 +535,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
             ContractAudioPropagation propagation = ContractSpatialAudio.ApplyFacilityCarryProfile(
                 source, maxDistance, WeaponSourceMinDistance, WeaponSourceSpread, WeaponSourcePriority);
+
+            if (!BlacksiteDiagnostics.Enabled)
+                return propagation;
 
             OccludeAudio occlude = source.GetComponent<OccludeAudio>();
             BlacksiteDiagnostics.Log(
@@ -259,25 +551,55 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// The vanilla reference for "how far a gun going off carries indoors": the ShotgunItem
-        /// prefab's own shoot source. Zero when no shotgun prefab is loaded, which is the caller's
-        /// signal to fall back to the shout floor.
+        /// Resolve the vanilla gun's reference from the loaded catalog before soldier stow. The
+        /// global scan is a once-per-catalog fallback, never a weapon-source configuration step.
         /// </summary>
-        private static float ReadVanillaGunRange(out string name)
+        internal static void PrepareVanillaGunRange()
         {
-            name = "none";
-            ShotgunItem[] shotguns = Resources.FindObjectsOfTypeAll<ShotgunItem>();
-            if (shotguns == null)
-                return 0f;
-            for (int i = 0; i < shotguns.Length; i++)
+            var catalog = StartOfRound.Instance?.allItemsList;
+            if (catalog == null || catalog.itemsList == null || catalog.itemsList.Count == 0)
+                return;
+            int catalogId = catalog.GetInstanceID();
+            if (_vanillaGunResolved && _vanillaGunCatalogId == catalogId)
+                return;
+
+            using var timing = new MoonContractTimingScope("Soldier.Audio.Prepare.VanillaGunLookup");
+            _vanillaGunName = "none";
+            _vanillaGunRange = 0f;
+            using (new MoonContractTimingScope("Soldier.Audio.Prepare.VanillaGunCatalog"))
             {
-                ShotgunItem shotgun = shotguns[i];
-                if (shotgun == null || shotgun.gunShootAudio == null)
-                    continue;
-                name = shotgun.name;
-                return shotgun.gunShootAudio.maxDistance;
+                for (int i = 0; i < catalog.itemsList.Count; i++)
+                {
+                    Item item = catalog.itemsList[i];
+                    if (item == null || item.spawnPrefab == null)
+                        continue;
+                    ShotgunItem shotgun = item.spawnPrefab.GetComponent<ShotgunItem>();
+                    if (shotgun == null || shotgun.gunShootAudio == null)
+                        continue;
+                    _vanillaGunName = shotgun.name;
+                    _vanillaGunRange = shotgun.gunShootAudio.maxDistance;
+                    break;
+                }
             }
-            return 0f;
+            if (_vanillaGunName == "none")
+            {
+                using var fallbackTiming = new MoonContractTimingScope("Soldier.Audio.Prepare.VanillaGunFallbackScan");
+                ShotgunItem[] shotguns = Resources.FindObjectsOfTypeAll<ShotgunItem>();
+                if (shotguns != null)
+                {
+                    for (int i = 0; i < shotguns.Length; i++)
+                    {
+                        ShotgunItem shotgun = shotguns[i];
+                        if (shotgun == null || shotgun.gunShootAudio == null)
+                            continue;
+                        _vanillaGunName = shotgun.name;
+                        _vanillaGunRange = shotgun.gunShootAudio.maxDistance;
+                        break;
+                    }
+                }
+            }
+            _vanillaGunCatalogId = catalogId;
+            _vanillaGunResolved = true;
         }
     }
 }

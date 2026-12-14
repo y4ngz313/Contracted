@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // Physical evidence, not terrain names or distant navigation samples, accepts a landing.
@@ -23,20 +24,24 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static Transform ShipGeometry { get; private set; }
         internal static bool ConfigureShip(Transform ship, out string reason)
         {
-            reason = "requires the BlacksiteGeometryV2 ship bundle with measured feet and extended player ladders";
             LowerHullSamples = null; ShipGeometry = null;
-            if (ship == null || ship.Find("BlacksiteGeometryV2") == null) return false;
+            if (ship == null) { reason = "the BlacksiteShip prefab is missing, so there are no measured feet or ladders"; return false; }
+            if (ship.Find("BlacksiteGeometryV2") == null) { reason = "'BlacksiteGeometryV2' is missing from the ship prefab (this bundle predates the V2 geometry)"; return false; }
             for (int i = 0; i < BlacksiteLandingGearPolicy.Feet.Length; i++)
             {
                 var anchor = ship.Find("LandingFoot" + i);
                 var foot = BlacksiteLandingGearPolicy.Feet[i];
-                if (anchor == null || Vector3.Distance(anchor.localPosition, new Vector3(foot.X, -BlacksiteLandingGearPolicy.FootDepths[i], foot.Z)) > .01f) return false;
+                if (anchor == null) { reason = "anchor 'LandingFoot" + i + "' is missing from the ship prefab"; return false; }
+                var expected = new Vector3(foot.X, -BlacksiteLandingGearPolicy.FootDepths[i], foot.Z);
+                float off = Vector3.Distance(anchor.localPosition, expected);
+                if (off > .01f) { reason = "anchor 'LandingFoot" + i + "' sits at " + anchor.localPosition + ", " + off.ToString("0.000") + " m from the measured " + expected; return false; }
             }
             for (int i = 0; i < 2; i++)
                 foreach (string name in new[] { "LadderRungBottom", "LadderBottom", "LadderTop", "LadderNode", "LadderHorizontal", "LadderTrigger" })
-                    if (ship.Find(name + i) == null) return false;
+                    if (ship.Find(name + i) == null) { reason = "ladder part '" + name + i + "' is missing from the ship prefab"; return false; }
             var samples = ship.Find("LandingHullSamples");
-            if (samples == null || samples.childCount == 0 || samples.childCount > 192) return false;
+            if (samples == null) { reason = "'LandingHullSamples' is missing from the ship prefab"; return false; }
+            if (samples.childCount == 0 || samples.childCount > 192) { reason = "'LandingHullSamples' has " + samples.childCount + " children, expected 1 to 192"; return false; }
             LowerHullSamples = new Vector3[samples.childCount];
             for (int i = 0; i < samples.childCount; i++) LowerHullSamples[i] = samples.GetChild(i).localPosition;
             ShipGeometry = ship; reason = null; return true;
@@ -146,6 +151,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // #1305 C7: enabled carving obstacles off any Blacksite hull, as world bounds of centre +/- size/2 through the transform (size: a capsule's height reads back halved).
         internal static (Bounds bounds, string name)[] WorldCarvers()
         {
+            using var timing = new MoonContractTimingScope("Blacksite.Landing.NavMeshObstacleSweep");
             var carvers = new List<(Bounds, string)>();
             foreach (var o in UnityEngine.Object.FindObjectsOfType<NavMeshObstacle>())
             {
@@ -348,6 +354,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private const int ApproachRings = 4, ApproachHeadings = 12;
         internal static BlacksiteEntranceApproach ResolveEntranceApproach(Vector3 entrance, int mask, Func<Predicate<Vector3>> reachability = null)
         {
+            using var timing = new MoonContractTimingScope("Blacksite.Landing.EntranceNav");
             bool floored = Ground(entrance, 1.5f, mask, null, out var under);
             Vector3 door = floored ? under.point : entrance;
             string floor = floored ? DescribeCollider(under.collider) : "none";

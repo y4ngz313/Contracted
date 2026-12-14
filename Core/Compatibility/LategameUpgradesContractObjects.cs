@@ -5,9 +5,12 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
+using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts.Lgu;
+using Y4NGZCompany.Experience.Scan;
+using Y4NGZCompany.Facility.Interior.Placement;
 
 namespace Y4NGZCompany.Core.Compatibility
 {
@@ -42,9 +45,9 @@ namespace Y4NGZCompany.Core.Compatibility
     {
         private const string LogPrefix = "[MoonContracts.LGU]";
 
-        /// <summary>How long a failed scan is trusted before another one is allowed. The scan
-        /// is a <c>FindObjectsOfType</c>, so it must not run every frame while the object has
-        /// not spawned yet.</summary>
+        /// <summary>How long a failed scan is trusted before another one is allowed. The scan walks
+        /// the spawned network objects, so it must not run every frame while the object has not
+        /// spawned yet.</summary>
         private const float RescanIntervalSeconds = 1f;
 
         private static bool _resolved;
@@ -55,6 +58,13 @@ namespace Y4NGZCompany.Core.Compatibility
         private static Type _scavengerType;
         private static Type _pentagramType;
         private static Type _deviceType;
+        private static Type _contractObjectType;
+        private static FieldInfo _contractObjectContractTypeField;
+        private static FieldInfo _contractObjectSetPositionField;
+        private static Type _contractManagerType;
+        private static PropertyInfo _contractManagerInstanceProperty;
+        private static FieldInfo _contractManagerContractTypeField;
+        private static FieldInfo _contractManagerContractLevelField;
 
         private static FieldInfo _currentRitualField;
         private static FieldInfo _demonInstructionsField;
@@ -104,14 +114,13 @@ namespace Y4NGZCompany.Core.Compatibility
 
             try
             {
-                UnityEngine.Object[] found = UnityEngine.Object.FindObjectsOfType(type);
-                for (int i = 0; i < found.Length; i++)
+                // Every LGU contract object is a spawned NetworkBehaviour, so a spawned network
+                // object holds the live instance.
+                Component component = SpawnedNetworkSearch.FindFirst(type);
+                if (component != null)
                 {
-                    if (found[i] is Component component && component != null)
-                    {
-                        Cached[slot] = component;
-                        return component;
-                    }
+                    Cache(kind, component);
+                    return component;
                 }
             }
             catch (Exception e)
@@ -123,7 +132,7 @@ namespace Y4NGZCompany.Core.Compatibility
         }
 
         /// <summary>#1197. The cached live object of this kind, or null. Never scans: the pity
-        /// timer reads at its own cadence and must not add a <c>FindObjectsOfType</c>; the
+        /// timer reads at its own cadence and must not add a scan; the
         /// runtime's per-frame locate tracking is what keeps this cache filled.</summary>
         internal static Component GetCachedObject(LguContractObject kind)
         {
@@ -136,7 +145,30 @@ namespace Y4NGZCompany.Core.Compatibility
         internal static void Seed(LguContractObject kind, Component instance)
         {
             if (instance != null)
-                Cached[(int)kind] = instance;
+                Cache(kind, instance);
+        }
+
+        /// <summary>Caches a live object; a newly cached object other than the pentagram gets the
+        /// contract objective scan range once.</summary>
+        private static void Cache(LguContractObject kind, Component instance)
+        {
+            int slot = (int)kind;
+            if (Cached[slot] == instance)
+                return;
+
+            Cached[slot] = instance;
+            if (kind != LguContractObject.Pentagram)
+                ApplyObjectiveScanRange(instance);
+        }
+
+        /// <summary>Gives the scan node LGU's bundle puts under its contract object the contract objective
+        /// range and line of sight; LGU's header, sub text and node type stay.</summary>
+        internal static void ApplyObjectiveScanRange(Component contractObject)
+        {
+            if (contractObject == null)
+                return;
+
+            ScanNodePolicy.ApplyRange(contractObject.GetComponentInChildren<ScanNodeProperties>(true), ScanNodeRole.Objective);
         }
 
         /// <summary>Drops every cached component and re-arms the scans. Called from the
@@ -316,6 +348,201 @@ namespace Y4NGZCompany.Core.Compatibility
             Patch(harmony, _pentagramType, LategameUpgradesMembers.FailRitualClientRpcMethod, nameof(FailRitual_Postfix));
             Patch(harmony, _deviceType, LategameUpgradesMembers.SyncBombDetailsClientRpcMethod, nameof(SyncBombDetails_Postfix));
             Patch(harmony, _deviceType, LategameUpgradesMembers.BombStateChangeClientRpcMethod, nameof(BombStateChange_Postfix));
+            PatchPrefix(harmony, _contractObjectType, LategameUpgradesMembers.ContractObjectStartMethod, nameof(ContractObjectStart_Prefix));
+        }
+
+        private static void PatchPrefix(Harmony harmony, Type declaring, string method, string prefixName)
+        {
+            if (declaring == null)
+                return;
+
+            MethodInfo target = AccessTools.Method(declaring, method);
+            if (target == null)
+                return;
+
+            try
+            {
+                harmony.Patch(target, prefix: new HarmonyMethod(AccessTools.Method(typeof(LategameUpgradesContractObjects), prefixName)));
+                ContractsBootstrap.Log?.LogInfo($"{LogPrefix} Placement prefix attached to {declaring.Name}.{method}.");
+            }
+            catch (Exception e)
+            {
+                ContractsBootstrap.Log?.LogWarning($"{LogPrefix} Could not patch placement prefix {declaring.Name}.{method}: {e.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Host-only prefix on LGU's <c>ContractObject.Start()</c>: when the spawned object matches
+        /// the active LGU contract and is one of LGU's five primary contract objectives, places it
+        /// via Y4NGZCore's shared room/wall placement engine and claims its footprint in
+        /// <see cref="FixtureReservationRegistry"/>, then clears <c>SetPosition</c> so LGU skips
+        /// its random EnemyVent teleport while still running Exterminator bug spawning at the new
+        /// room pose. Falls back transparently to LGU's native placement on any failure.
+        /// </summary>
+        private static void ContractObjectStart_Prefix(Component __instance)
+        {
+            Guard(() => TryPlaceLguContractObject(__instance), "LGU contract objective placement");
+        }
+
+        private static void TryPlaceLguContractObject(Component instance)
+        {
+            if (instance == null
+                || _contractObjectSetPositionField == null
+                || _contractObjectContractTypeField == null
+                || _contractManagerInstanceProperty == null
+                || _contractManagerContractTypeField == null
+                || _contractManagerContractLevelField == null)
+                return;
+
+            if (!(instance is NetworkBehaviour nb) || !nb.IsServer)
+                return;
+
+            if (instance.TryGetComponent<GrabbableObject>(out GrabbableObject shipCheck)
+                && (shipCheck.isInShipRoom || shipCheck.isInElevator))
+                return;
+
+            object manager = _contractManagerInstanceProperty.GetValue(null);
+            if (manager == null)
+                return;
+
+            string activeType = _contractManagerContractTypeField.GetValue(manager) as string;
+            string activeLevel = _contractManagerContractLevelField.GetValue(manager) as string;
+            string objectContractType = _contractObjectContractTypeField.GetValue(instance) as string;
+            string currentPlanet = StartOfRound.Instance?.currentLevel?.PlanetName;
+
+            if (string.IsNullOrEmpty(objectContractType)
+                || !string.Equals(activeType, objectContractType, StringComparison.Ordinal)
+                || !string.Equals(activeLevel, currentPlanet, StringComparison.Ordinal))
+                return;
+
+            InteriorPlacementRequest request = BuildLguPlacementRequest(instance, objectContractType);
+            if (request == null)
+                return;
+
+            if (!InteriorPlacementService.TryBuildPlan(request, out InteriorPlacementPlan plan) || plan == null)
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    $"{LogPrefix} Y4NGZCore placement fell back to LGU native placement for '{objectContractType}'.");
+                return;
+            }
+
+            Vector3 position = plan.Pose.Position;
+            Quaternion rotation = plan.Pose.Rotation;
+            instance.transform.SetPositionAndRotation(position, rotation);
+
+            if (shipCheck != null)
+            {
+                shipCheck.startFallingPosition = position;
+                shipCheck.targetFloorPosition = position;
+                shipCheck.hasHitGround = true;
+            }
+
+            FixtureReservationRegistry.TryReserve(
+                "lgu:" + objectContractType.ToLowerInvariant(),
+                "LguContractPlacement",
+                request.Footprint,
+                position,
+                rotation,
+                out _,
+                out _);
+
+            _contractObjectSetPositionField.SetValue(instance, false);
+            ContractsBootstrap.Log?.LogInfo(
+                $"{LogPrefix} Placed LGU '{objectContractType}' objective via Y4NGZCore in tile '{plan.Pose.TileName}' " +
+                $"({plan.Pose.Source}) at ({position.x:0.00},{position.y:0.00},{position.z:0.00}).");
+        }
+
+        private static bool HasComponentOfType(Component host, Type componentType)
+            => host != null && componentType != null && host.GetComponent(componentType) != null;
+
+        private static InteriorPlacementRequest BuildLguPlacementRequest(Component instance, string contractType)
+        {
+            // ContractObject subclasses (DataRetrievalContract, DefusalContract, ExorcismContract,
+            // ExterminatorContract, ExtractionContract) sit on the same GameObject as the primary
+            // objective behaviour (DataPCScript, BombDefusalScript, PentagramScript, BugNestScript,
+            // ExtractPlayerScript). Secondary items (e.g., Medkit, ritual candles) lack these
+            // components and are intentionally left alone.
+            if (HasComponentOfType(instance, _dataPcType) || HasComponentOfType(instance, _deviceType))
+            {
+                // Laptop and Defusal bomb read best against a real room wall rather than beside a hallway vent.
+                var footprint = new FixtureFootprint(
+                    Vector3.forward, Vector3.back, Vector3.up,
+                    new Vector3(0.95f, 1.1f, 0.8f),
+                    0.45f, 0f, 0.85f, 1.0f);
+                return new InteriorPlacementRequest
+                {
+                    Role = InteriorPlacementRole.VaultWallOrFloorSafe,
+                    Footprint = footprint,
+                    MinEntranceDistance = 24f,
+                    AllowEntranceRoom = false,
+                    DisallowHallway = true,
+                    HardDisallowHallway = true,
+                    PreferDeadEndRoom = true,
+                    RequireWallContact = true,
+                    RequireStructuralWallPatch = true,
+                    RequireDoorwayApproachPath = true,
+                    RequireFloorContact = true,
+                    RequireBodyClearance = true,
+                    RequireReachableInteractionPoint = true,
+                    DebugLabel = "LGU:" + contractType,
+                };
+            }
+
+            if (HasComponentOfType(instance, _pentagramType))
+            {
+                // Exorcism pentagram needs open room floor space so players can place ritual items cleanly around it.
+                var footprint = new FixtureFootprint(
+                    Vector3.forward, Vector3.back, Vector3.up,
+                    new Vector3(2.4f, 2.0f, 2.4f),
+                    0f, 0f, 0.8f, 1.0f);
+                return new InteriorPlacementRequest
+                {
+                    Role = InteriorPlacementRole.FreeStandingFloorProp,
+                    Footprint = footprint,
+                    FreeStandingClearanceRadiusMeters = 0.85f,
+                    MinTileAreaSquareMeters = 36f,
+                    MinEntranceDistance = 28f,
+                    AllowEntranceRoom = false,
+                    DisallowHallway = true,
+                    HardDisallowHallway = true,
+                    PreferDeadEndRoom = true,
+                    RequireWallContact = false,
+                    RequireFloorContact = true,
+                    RequireBodyClearance = true,
+                    RequireReachableInteractionPoint = true,
+                    DebugLabel = "LGU:" + contractType,
+                };
+            }
+
+            bool isNest = HasComponentOfType(instance, _nestType);
+            bool isScavenger = HasComponentOfType(instance, _scavengerType);
+            if (isNest || isScavenger)
+            {
+                // Extermination bug nest (+ spawned hoarding bugs) and Extraction scavenger sit cleanly on room floor.
+                var footprint = new FixtureFootprint(
+                    Vector3.forward, Vector3.back, Vector3.up,
+                    new Vector3(1.4f, 1.8f, 1.4f),
+                    0f, 0f, 0.8f, 1.0f);
+                return new InteriorPlacementRequest
+                {
+                    Role = InteriorPlacementRole.FreeStandingFloorProp,
+                    Footprint = footprint,
+                    FreeStandingClearanceRadiusMeters = 0.75f,
+                    MinTileAreaSquareMeters = 28f,
+                    MinEntranceDistance = 24f,
+                    AllowEntranceRoom = false,
+                    DisallowHallway = true,
+                    HardDisallowHallway = true,
+                    PreferDeadEndRoom = isScavenger,
+                    RequireWallContact = false,
+                    RequireFloorContact = true,
+                    RequireBodyClearance = true,
+                    RequireReachableInteractionPoint = true,
+                    DebugLabel = "LGU:" + contractType,
+                };
+            }
+
+            return null;
         }
 
         private static void Patch(Harmony harmony, Type declaring, string method, string postfixName)
@@ -449,6 +676,22 @@ namespace Y4NGZCompany.Core.Compatibility
                 _scavengerType = Resolve(assembly, LategameUpgradesMembers.ExtractPlayerType, missing);
                 _pentagramType = Resolve(assembly, LategameUpgradesMembers.PentagramType, missing);
                 _deviceType = Resolve(assembly, LategameUpgradesMembers.BombDefusalType, missing);
+                _contractObjectType = Resolve(assembly, LategameUpgradesMembers.ContractObjectType, missing);
+                if (_contractObjectType != null)
+                {
+                    _contractObjectContractTypeField = _contractObjectType.GetField(LategameUpgradesMembers.ContractObjectContractTypeField, Any | BindingFlags.Instance);
+                    _contractObjectSetPositionField = _contractObjectType.GetField(LategameUpgradesMembers.ContractObjectSetPositionField, Any | BindingFlags.Instance);
+                    Require(missing, _contractObjectContractTypeField, LategameUpgradesMembers.ContractObjectType, LategameUpgradesMembers.ContractObjectContractTypeField);
+                    Require(missing, _contractObjectSetPositionField, LategameUpgradesMembers.ContractObjectType, LategameUpgradesMembers.ContractObjectSetPositionField);
+                }
+
+                _contractManagerType = Resolve(assembly, LategameUpgradesMembers.ContractManagerType, missing);
+                if (_contractManagerType != null)
+                {
+                    _contractManagerInstanceProperty = _contractManagerType.GetProperty(LategameUpgradesMembers.InstanceProperty, Any | BindingFlags.Static);
+                    _contractManagerContractTypeField = _contractManagerType.GetField(LategameUpgradesMembers.ContractTypeField, Any | BindingFlags.Instance);
+                    _contractManagerContractLevelField = _contractManagerType.GetField(LategameUpgradesMembers.ContractLevelField, Any | BindingFlags.Instance);
+                }
 
                 if (_pentagramType != null)
                 {

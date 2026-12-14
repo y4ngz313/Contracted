@@ -1,14 +1,11 @@
-﻿using System;
-using System.Collections;
+﻿using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
+using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -35,7 +32,8 @@ public abstract partial class BundyAIBase
             agent != null &&
             agent.enabled &&
             agent.isOnNavMesh &&
-            !IsActionLocked())
+            !IsActionLocked() &&
+            !PortalSequenceActive)
         {
             ReconcileOutsideStateWithPhysicalPosition();
             UpdateMovementDestination(target);
@@ -51,10 +49,27 @@ public abstract partial class BundyAIBase
             IsLivingPlayer(_strangerTarget) &&
             target != _strangerTarget)
         {
+            // #1396 D3: the director hands a living real primary over to a Y4NGZDebugTools dummy,
+            // and only that; every other switch away from a living primary stays refused.
+            if (!BundyDummyVictimPolicy.ShouldReselectStrangerTarget(
+                    currentTargetLiving: true,
+                    BundyDummyVictims.IsLivingHostDummy(_strangerTarget),
+                    BundyDummyVictims.IsLivingHostDummy(target)))
+            {
+                LogInfo(
+                    $"Ignored Stranger retarget from living primary={PlayerLabel(_strangerTarget)} " +
+                    $"to candidate={PlayerLabel(target)}.");
+                return;
+            }
+
+            // The old primary is alive, so nothing has cleared its estimate the way a death does
+            // (HandleKilledTarget); drop it here so he does not path to the old player's last spot.
+            _hasStrangerLastKnownPosition = false;
+            ClearStrangerDestinationOverride();
+            ResetStrangerExitLurk();
             LogInfo(
-                $"Ignored Stranger retarget from living primary={PlayerLabel(_strangerTarget)} " +
-                $"to candidate={PlayerLabel(target)}.");
-            return;
+                $"Stranger retarget from living primary={PlayerLabel(_strangerTarget)} " +
+                $"to DebugTools dummy={PlayerLabel(target)}.");
         }
 
         bool targetChanged = target != _strangerTarget;
@@ -71,10 +86,16 @@ public abstract partial class BundyAIBase
             // #307: a new target means the stored estimate and heading describe someone else.
             _strangerRecentMemoryUntil = float.NegativeInfinity;
             _strangerLastKnownVelocity = Vector3.zero;
+            // #1396 D3: a newly assigned dummy always starts with the finisher.
+            _dummyFinisherFallbackPlayerIndex = -1;
             BeginStrangerSearch(transform.position, targetChanged ? "primary target assigned" : "telegraphed arrival");
-            QueueVocal(BundyAudioCue.Search, 0.2f, "Stranger arrival");
-            if (IsServer)
-                TryStartMovementLoopAudioWindow("Stranger arrival idle");
+            _strangerContactAnchorAt = Time.time;
+            if (!PortalSequenceActive)
+            {
+                QueueVocal(BundyAudioCue.Search, 0.2f, "Stranger arrival");
+                if (IsServer)
+                    TryStartMovementLoopAudioWindow("Stranger arrival idle");
+            }
         }
 
         LogInfo(
@@ -127,7 +148,7 @@ public abstract partial class BundyAIBase
         MaybeRecoverStalledSaw();
 
         if (!_strangerTargetingActive ||
-            _actionKind == ActionKind.Stagger ||
+            !BundyGameplayPolishPolicy.PerceptionTicksDuringAction(ToPerceptionActionKind(_actionKind)) ||
             !IsLivingPlayer(_strangerTarget))
         {
             return;
@@ -399,144 +420,6 @@ public abstract partial class BundyAIBase
             ElevatorSuspensionMaxHeldSeconds);
     }
 
-    // ---- Pursuit stall watchdog (2026-07-31) ---------------------------------------------------
-    // "He wanders around his spawn and never comes to the ship" was reported after four sessions of
-    // work whose diagnostics all sit behind DebugLogs AND a BepInEx disk log level that excludes
-    // Info — so the round that produced the report contains not one line about what he was doing.
-    // Every other Bundy diagnostic is opt-in on purpose (they are per-tick and they flood). This one
-    // is not: it fires only when he has demonstrably failed to close on the player he is assigned to
-    // hunt, and it fires at WARNING, so the failure puts its own evidence in the log the user
-    // already has. It reports state, not a guess — whatever is actually holding him is named here.
-    private const float PursuitStallGraceSeconds = 45f;      // clears a full SEARCH window + a ping cycle
-    private const float PursuitStallReportIntervalSeconds = 15f;
-    private const float PursuitStallProgressEpsilon = 3f;    // metres of closing that count as progress
-    private const float PursuitStallMinDistance = 8f;        // already on top of them = not a stall
-
-    // #496: the baseline used to be a best-EVER distance that was only cleared when targeting stopped.
-    // One close-quarters engagement wrote 2.1m into it and every later pursuit in the same assignment
-    // was measured against that, so a fresh 68m re-acquisition read as "no progress since the moment he
-    // was standing on them" and warned immediately while he was actively closing to 12.9m.
-    //
-    // The baseline is now a TRAILING-window best, kept in two buckets: the best of the bucket being
-    // filled and the best of the one before it. The effective baseline is the smaller of the two, so a
-    // reading survives between one and two window lengths and then expires. A reading that expires makes
-    // the baseline rise, and a rising baseline is exactly the re-arm case -- the old, better distance
-    // stopped being evidence about the present -- so the clock is restarted there. A genuine stall never
-    // trips that: a Bundy pinned at 50m fills every bucket with 50m and the baseline never moves.
-    private const float PursuitStallBaselineWindowSeconds = 30f;
-    private const float PursuitStallBaselineRearmEpsilon = 1f;
-    // Slow but real closing (a long corridor route, a lift, a detour) can advance less than the 3m
-    // epsilon between samples for a long time. The trend anchor catches it: any net closing over its
-    // window counts as progress, which is ~0.1m/s -- far under a walk, far over positional jitter.
-    private const float PursuitStallTrendWindowSeconds = 10f;
-    private const float PursuitStallTrendProgressMeters = 1f;
-
-    private void UpdateStrangerPursuitStallWatchdog()
-    {
-        if (!IsOwner || isEnemyDead || !_strangerTargetingActive || !IsLivingPlayer(_strangerTarget))
-        {
-            ResetStrangerPursuitStallWatchdog();
-            return;
-        }
-
-        float now = Time.time;
-        float distance = Vector3.Distance(transform.position, _strangerTarget.transform.position);
-
-        if (float.IsNegativeInfinity(_pursuitStallBestAt))
-        {
-            _pursuitStallBestDistance = distance;
-            _pursuitStallPreviousBestDistance = distance;
-            _pursuitStallBucketStartedAt = now;
-            _pursuitStallTrendDistance = distance;
-            _pursuitStallTrendAt = now;
-            _pursuitStallBestAt = now;
-            return;
-        }
-
-        // Read the baseline BEFORE folding this sample in -- folding first would make the baseline the
-        // minimum including the current distance, and "closer than the best" could never be true.
-        float baseline = Mathf.Min(_pursuitStallBestDistance, _pursuitStallPreviousBestDistance);
-        bool closedOnBaseline = distance < baseline - PursuitStallProgressEpsilon;
-
-        // Trailing-window roll.
-        bool rearmed = false;
-        if (now - _pursuitStallBucketStartedAt >= PursuitStallBaselineWindowSeconds)
-        {
-            _pursuitStallPreviousBestDistance = _pursuitStallBestDistance;
-            _pursuitStallBestDistance = distance;
-            _pursuitStallBucketStartedAt = now;
-            float rolledBaseline = Mathf.Min(_pursuitStallBestDistance, _pursuitStallPreviousBestDistance);
-            rearmed = rolledBaseline > baseline + PursuitStallBaselineRearmEpsilon;
-        }
-        else
-        {
-            _pursuitStallBestDistance = Mathf.Min(_pursuitStallBestDistance, distance);
-        }
-
-        // Slow-closing trend, evaluated on its own window.
-        bool closingTrend = false;
-        if (now - _pursuitStallTrendAt >= PursuitStallTrendWindowSeconds)
-        {
-            closingTrend = distance <= _pursuitStallTrendDistance - PursuitStallTrendProgressMeters;
-            _pursuitStallTrendDistance = distance;
-            _pursuitStallTrendAt = now;
-        }
-        // The anchor is deliberately NOT tracked between rolls: it is the distance at the start of the
-        // window, and the comparison is a net-displacement test over that window. Tracking it downward
-        // would turn it into a second best-so-far and reintroduce the ratchet this issue is about.
-
-        if (distance <= PursuitStallMinDistance || closedOnBaseline || closingTrend || rearmed)
-        {
-            _pursuitStallBestAt = now;
-            if (rearmed)
-            {
-                _pursuitStallTrendDistance = distance;
-                _pursuitStallTrendAt = now;
-            }
-
-            return;
-        }
-
-        float stalledFor = now - _pursuitStallBestAt;
-        if (stalledFor < PursuitStallGraceSeconds || Time.time < _nextPursuitStallReportAt)
-            return;
-
-        _nextPursuitStallReportAt = now + PursuitStallReportIntervalSeconds;
-        string destinationOwner = _hasStrangerDestinationOverride
-            ? _strangerDestinationOverrideKind
-            : "last-known";
-        float destinationDistance = HasStrangerSnapshotDestination(_strangerTarget)
-            ? Vector3.Distance(transform.position, GetStrangerSnapshotDestination())
-            : -1f;
-
-        LogWarning(
-            "[BundyPursuitStall] no progress toward the hunted player for " +
-            $"{stalledFor:F0}s: distance={distance:F1}m " +
-            $"(window best {Mathf.Min(_pursuitStallBestDistance, _pursuitStallPreviousBestDistance):F1}m " +
-            $"over {PursuitStallBaselineWindowSeconds:F0}s, trend anchor {_pursuitStallTrendDistance:F1}m), " +
-            $"state={_strangerPerceptionState.ToString().ToUpperInvariant()}, " +
-            $"destOwner={destinationOwner}, destDistance={destinationDistance:F1}m, " +
-            $"lastSource={(_moveAuthHasRecord ? _moveAuthLastSource : "<none>")}, " +
-            $"action={_actionKind}, lurk={(Time.time < _strangerExitLurkCommittedUntil ? "held" : "no")}, " +
-            $"siegeFallback={_shipSiegeFallbackActive}, sawStalled={_sawStalled}, " +
-            $"bundyOutside={isOutside}, targetInside={_strangerTarget.isInsideFactory}, " +
-            $"boundaryLinks={(ShouldAllowBoundarySmartLinks(_strangerTarget.transform.position) ? "allowed" : "withheld")}, " +
-            $"agent={DescribeAgentDriveState()}, " +
-            $"failsafe=(best={_boundaryEntryBestEntranceDistance:F1}m, " +
-            $"heldFor={(float.IsNegativeInfinity(_boundaryEntryLastProgressAt) ? 0f : Time.time - _boundaryEntryLastProgressAt):F0}s), " +
-            $"nextPing={Mathf.Max(0f, _nextStrangerPingAt - Time.time):F1}s.");
-    }
-
-    private void ResetStrangerPursuitStallWatchdog()
-    {
-        _pursuitStallBestDistance = float.PositiveInfinity;
-        _pursuitStallPreviousBestDistance = float.PositiveInfinity;
-        _pursuitStallBucketStartedAt = float.NegativeInfinity;
-        _pursuitStallTrendDistance = float.PositiveInfinity;
-        _pursuitStallTrendAt = float.NegativeInfinity;
-        _pursuitStallBestAt = float.NegativeInfinity;
-    }
-
     // The ship teleporter is the loudest, least ambiguous event on the map -- the beam is audible and
     // every player knows it. Design says noise feeds him, but the 14m hearing radius meant a cross-map
     // yank left no trail at all, making the teleporter a silent hard counter. Revealing the ship here
@@ -579,10 +462,12 @@ public abstract partial class BundyAIBase
         float confidenceOverride = -1f)
     {
         if (!IsOwner ||
+            _isAfterlifePossessed ||
+            PortalSequenceActive ||
             !WorldNoiseBusEnabled ||
             !_strangerTargetingActive ||
             _pursuitMode == PursuitMode.NonTargetInterrupt ||
-            _actionKind == ActionKind.Stagger ||
+            !BundyGameplayPolishPolicy.PerceptionTicksDuringAction(ToPerceptionActionKind(_actionKind)) ||
             !IsLivingPlayer(_strangerTarget))
         {
             return;
@@ -697,6 +582,7 @@ public abstract partial class BundyAIBase
     {
         if (!_strangerTargetingActive || !IsLivingPlayer(_strangerTarget))
             return;
+        _strangerLastSenseContactAt = Time.time;
 
         Vector3 resolvedContact = ResolveSnapshotToNavMesh(contactPosition);
         // #307: measured against the PREVIOUS last-known, so it has to happen before the overwrite.
@@ -712,12 +598,18 @@ public abstract partial class BundyAIBase
         ClearStrangerDestinationOverride();
         EndStrangerExitLurk();
 
-        // Deliberately NOT contact-typed. Every consumer of live tracking -- the live-vs-snapshot
-        // destination, target.isInsideFactory in GetNavigationNodesForTarget, attack eligibility,
-        // manual facing -- reads _strangerLiveTargetUntil through CanUseLiveHuntTarget. Granting an
-        // inferred contact extra frames here would turn one footstep at HearingRadiusMeters into a
-        // wallhack. The dwell below buys commitment, never knowledge.
-        _strangerLiveTargetUntil = Time.time + Mathf.Max(0f, SightMemoryGraceSeconds);
+        // #2210 D6: only direct-sight / live contacts grant _strangerLiveTargetUntil. Every
+        // consumer of live tracking -- live-vs-snapshot destination, target.isInsideFactory in
+        // GetNavigationNodesForTarget, attack eligibility, manual facing -- reads
+        // _strangerLiveTargetUntil through CanUseLiveHuntTarget. Granting an inferred contact live
+        // frames turns one footstep at HearingRadiusMeters into a wallhack. The dwell below buys
+        // commitment, never knowledge; Math.Max ensures an inferred sound never shortens an
+        // existing direct-sight live window.
+        _strangerLiveTargetUntil = BundyGameplayPolishPolicy.ResolveLiveTargetUntil(
+            _strangerLiveTargetUntil,
+            Time.time,
+            SightMemoryGraceSeconds,
+            isDirectContact: quality == StrangerContactQuality.Live);
 
         // #307. The third tier. Contact-agnostic on purpose -- an inferred contact is a worse ESTIMATE
         // (it is jittered, and it carries no velocity), not a shorter-lived one, and the whole failure
@@ -851,7 +743,7 @@ public abstract partial class BundyAIBase
         if (isEnemyDead ||
             !_strangerTargetingActive ||
             !_strangerPerceptionInitialized ||
-            _actionKind == ActionKind.Stagger ||
+            !BundyGameplayPolishPolicy.PerceptionTicksDuringAction(ToPerceptionActionKind(_actionKind)) ||
             (_strangerPerceptionState != StrangerPerceptionState.Hunt &&
              _strangerPerceptionState != StrangerPerceptionState.Track) ||
             !IsLivingPlayer(_strangerTarget))
@@ -950,18 +842,12 @@ public abstract partial class BundyAIBase
 
         if (state == StrangerPerceptionState.Hunt)
         {
-            QueueVocal(BundyAudioCue.Spot, DialogueAfterEventDelaySeconds, $"perception acquire: {reason}");
+            if (!BundyPortalPolicy.HuntLineHeld(PortalStage, Time.time, _portalArrivalLineAt))
+                QueueVocal(BundyAudioCue.Spot, DialogueAfterEventDelaySeconds, $"perception acquire: {reason}");
             if (IsServer)
             {
+                // Entering Hunt plays no pull or rev cue; the running loop's start ramp carries it.
                 TryStartMovementLoopAudioWindow("Stranger HUNT acquire");
-                if (UsesPerceptionAcquireRev && PullStartAudioCue.HasValue)
-                {
-                    PlayRandomBundyAudio(
-                        PullStartAudioCue.Value,
-                        ChainsawAudioVolume,
-                        0.98f,
-                        1.02f);
-                }
             }
             return;
         }
@@ -1116,7 +1002,7 @@ public abstract partial class BundyAIBase
     // actually works -- which means a roam point he can never reach costs him the entire window:
     // arrival never fires, the roam never advances or exhausts, and nothing restores the ping
     // clock. Field evidence: state=SEARCH destOwner=search-roam destDistance=6.1m with
-    // hasPath=False pending=False, held past the 45s stall grace. TryCalculateCompletePath
+    // hasPath=False pending=False. TryCalculateCompletePath
     // validates the point when it is chosen, so what this catches is the route dying afterwards
     // (door state, an off-mesh link, a destination hijacked further down the movement stack).
     // It measures OBSERVED pathless time -- time accumulated on ticks where it actually ran and
@@ -1543,6 +1429,7 @@ public abstract partial class BundyAIBase
     {
         if (!_strangerTargetingActive || !IsLivingPlayer(_strangerTarget))
             return;
+        _strangerContactAnchorAt = Time.time;
 
         if (_pursuitMode == PursuitMode.NonTargetInterrupt)
         {
@@ -1624,11 +1511,7 @@ public abstract partial class BundyAIBase
             return false;
         }
 
-        if (TryEnterShipSiege(_strangerTarget))
-        {
-            ExitStrangerShipSiegeFallback("battery siege took over");
-            return true;
-        }
+        // The battery route already declined this AI interval.
 
         // Job 3a. Everything below used to be StopMovement() + MotionIdle: a Bundy standing perfectly
         // still outside the ship for as long as the player cared to wait, logging "holding for TODO
@@ -1954,15 +1837,6 @@ public abstract partial class BundyAIBase
             $"[BundySiege] fallback exited reason={reason}, pounds={_shipSiegePoundCount}");
     }
 
-    internal bool IsActivelyPursuingStrangerTarget(PlayerControllerB target)
-    {
-        return _strangerTargetingActive &&
-            IsLivingPlayer(target) &&
-            target == _strangerTarget &&
-            _strangerPerceptionState == StrangerPerceptionState.Hunt &&
-            CanUseLiveHuntTarget(target);
-    }
-
     private Vector3 ResolveSnapshotToNavMesh(Vector3 position)
     {
         if (NavMesh.SamplePosition(position, out NavMeshHit hit, NavigationTargetApproachSampleDistance, NavMesh.AllAreas))
@@ -2005,7 +1879,7 @@ public abstract partial class BundyAIBase
         if (!_strangerTargetingActive || !IsLivingPlayer(target) || target != _strangerTarget)
             return CanUseLiveHuntTarget(target);
 
-        if (_actionKind == ActionKind.Stagger)
+        if (!BundyGameplayPolishPolicy.PerceptionTicksDuringAction(ToPerceptionActionKind(_actionKind)))
             return false;
         if (_pursuitMode == PursuitMode.NonTargetInterrupt)
         {
@@ -2034,6 +1908,7 @@ public abstract partial class BundyAIBase
     {
         if (!CanLocallyAcquireStrangerTarget(target))
             return;
+        _strangerLastSenseContactAt = Time.time;
 
         Vector3 resolved = ResolveSnapshotToNavMesh(target.transform.position);
         UpdateStrangerLastKnownVelocity(resolved, StrangerContactQuality.Live);
@@ -2112,6 +1987,33 @@ public abstract partial class BundyAIBase
             : _strangerLastKnownPosition;
     }
 
+    /// <summary>
+    /// #1746: where pursuit believes <paramref name="target"/> is, for the door opener's locked-door
+    /// route gate. The live position only while he may track it live (<see cref="CanUseLiveHuntTarget"/>,
+    /// the same test GetPursuitDestination uses); otherwise his knowledge of the assigned target, the
+    /// #307 prediction else the last-known, which is what <see cref="GetStrangerSnapshotDestination"/>
+    /// feeds pursuit when no override (search centre, roam point, exit lurk) stands in for it
+    /// (destOwner=last-known). An override is where he walks, not where the target is, so it is never
+    /// returned. False when he holds no belief. Read-only apart from the prediction's own memo cache.
+    /// </summary>
+    internal bool TryGetBelievedHuntTargetPosition(PlayerControllerB target, out Vector3 position)
+    {
+        position = Vector3.zero;
+        if (CanUseLiveHuntTarget(target))
+        {
+            position = target.transform.position;
+            return true;
+        }
+
+        if (!IsAssignedStrangerTarget(target) || !_hasStrangerLastKnownPosition)
+            return false;
+
+        position = TryGetPredictedPursuitPosition(out Vector3 predicted)
+            ? predicted
+            : _strangerLastKnownPosition;
+        return true;
+    }
+
     private void SetStrangerDestinationOverride(Vector3 destination, string kind)
     {
         _strangerDestinationOverride = destination;
@@ -2159,7 +2061,7 @@ public abstract partial class BundyAIBase
         var candidates = new List<PlayerControllerB>();
         foreach (PlayerControllerB player in players)
         {
-            if (IsReachableHuntTarget(player) && player != excluded)
+            if (IsHuntCandidate(player) && player != excluded)
                 candidates.Add(player);
         }
 
@@ -2179,7 +2081,7 @@ public abstract partial class BundyAIBase
         float closestDistance = EffectiveNonTargetInterruptRange;
         foreach (PlayerControllerB player in players)
         {
-            if (!IsReachableHuntTarget(player) || player == _primaryTarget)
+            if (!IsHuntCandidate(player) || player == _primaryTarget)
                 continue;
 
             float distance = Vector3.Distance(transform.position, player.transform.position);
@@ -2279,9 +2181,14 @@ public abstract partial class BundyAIBase
         return IsLivingPlayer(player);
     }
 
-    private bool IsPlayerAtHalfHealthOrLower(PlayerControllerB player)
+    /// <summary>
+    /// A player Bundy may newly choose (y4ngz313/Y4NGZPerformance#48). The host's mob ignore
+    /// applies to choosing, never to a target already held or mid-action, and asks about the
+    /// player object, so a DebugTools dummy sharing the host's id is still chosen.
+    /// </summary>
+    private bool IsHuntCandidate(PlayerControllerB player)
     {
-        return IsLivingPlayer(player) && player.health <= 50;
+        return IsReachableHuntTarget(player) && !MobIgnoreBridge.IsIgnored(player);
     }
 
     private PlayerControllerB GetCurrentHuntTarget()
@@ -2292,14 +2199,14 @@ public abstract partial class BundyAIBase
     // Locomotion-only head/upper-body look-at target for BundyChainsawHandIK.
     // Returns a world point (chest/head height of the chased player) ONLY while
     // freely chasing. Suppressed during any locked action (attack/finisher/emote/
-    // contextual/stagger/pull) and during paired root locks, so the look-at IK
-    // never fights authored attack/finisher facing or paired playables.
+    // stagger/pull) and during paired root locks, so the look-at IK
+    // never fights authored attack/finisher facing or the paired finisher's pose.
     // Does not modify any state and does not touch root rotation.
     internal bool TryGetChaseLookAtPoint(out Vector3 point)
     {
         point = Vector3.zero;
 
-        if (_pairedActionRootLockActive || IsActionLocked())
+        if (_pairedActionRootLockActive || IsActionLocked() || _isAfterlifePossessed)
             return false;
 
         // #319: turn clips are classified as locomotion by the IK solver, so without this
@@ -2324,20 +2231,4 @@ public abstract partial class BundyAIBase
         point = target.transform.position + Vector3.up * 1.45f;
         return true;
     }
-
-    internal bool TryGetBasicAttackPropAimPoint(out Vector3 point)
-    {
-        point = Vector3.zero;
-
-        if (_actionKind != ActionKind.Attack || _activeBasicVictimPaired)
-            return false;
-
-        PlayerControllerB target = _activeBasicVictim ?? _actionTarget ?? GetCurrentHuntTarget();
-        if (!IsLivingPlayer(target))
-            return false;
-
-        point = target.transform.position + Vector3.up * 1.1f;
-        return true;
-    }
-
 }

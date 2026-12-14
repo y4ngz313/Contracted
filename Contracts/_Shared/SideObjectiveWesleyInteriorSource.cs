@@ -8,13 +8,14 @@ using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compatibility;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
     /// #1195. Wesley's Interiors as a side-objective source: the host's controller poll, the host's
     /// attributed progression credits, and every peer's sight targets for the published entry.
     ///
-    /// The controller is found by a bounded scene search at the start of each round and cached; a
+    /// The controller is found by a bounded search of the spawned network objects at the start of each round and cached; a
     /// round without one stops looking after <see cref="MaxControllerSearches"/>. Its props come off
     /// the controller's own <c>Prefabs</c> list, and the target set is rebuilt only when the entry
     /// or that list changes. Clients never read the host-only fields: they look for whatever entry
@@ -28,7 +29,7 @@ namespace Y4NGZCompany.Contracts._Shared
     internal static class SideObjectiveWesleyInteriorSource
     {
         /// <summary>The source token in progression event ids.</summary>
-        private const string CreditSource = "wesley";
+        private const string CreditSource = ContractProgressionEventIds.SideObjectiveSourceInterior;
         private const int MaxControllerSearches = 8;
         private const float ControllerSearchIntervalSeconds = 2f;
         private const int MaxRewardSearches = 6;
@@ -59,6 +60,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static readonly List<Component> PropScratch = new List<Component>(16);
         private static readonly List<MonoBehaviour> BehaviourScratch = new List<MonoBehaviour>(16);
+        private static readonly List<Component> ItemScratch = new List<Component>(64);
         private static readonly Dictionary<Type, SpawnerFields> SpawnerFieldCache = new Dictionary<Type, SpawnerFields>();
         private static NetworkBehaviour _targetsController;
         private static string _targetsEntry;
@@ -105,7 +107,8 @@ namespace Y4NGZCompany.Contracts._Shared
         /// <see cref="SideObjectiveRuntime"/> to publish (#1198: one source at a time).</summary>
         internal static SideObjectiveSnapshot PollHost(float now)
         {
-            EnsureAttribution();
+            using (new MoonContractTimingScope("SideObjective.Interior.Attribution"))
+                EnsureAttribution();
             NetworkBehaviour controller = EnsureController(now);
             SideObjectiveSnapshot reading = SideObjectiveSnapshot.None;
             var host = default(WesleysInteriorToolsCompat.HostReading);
@@ -114,6 +117,8 @@ namespace Y4NGZCompany.Contracts._Shared
                 && host.Chosen
                 && !string.IsNullOrEmpty(host.EntryName))
             {
+                // #1702: idempotent; claims props that appeared since the last poll.
+                WesleyPropReservations.OnObjectivePropsPolled(controller, host.EntryName);
                 if (host.TriggerColliderEnabled == 1)
                     _triggerSeenEnabled = true;
 
@@ -185,6 +190,7 @@ namespace Y4NGZCompany.Contracts._Shared
             int enemyTypes = 0;
             for (int i = 0; i < PropScratch.Count; i++)
             {
+                using var timing = new MoonContractTimingScope("SideObjective.Interior.Target");
                 Component prop = PropScratch[i];
                 // A spawner entry's props carry no renderer; sighting the empty spawn point would
                 // reveal an enemy nobody has seen, so those entries look at the enemies instead.
@@ -197,6 +203,51 @@ namespace Y4NGZCompany.Contracts._Shared
                 $"[MoonContracts.Side] Sight targets for '{current.Entry}' ({current.Scope}): {PropScratch.Count} prop(s)"
                 + (spawnedEnemies ? $", {enemyTypes} spawned enemy type(s)." : "."));
             PropScratch.Clear();
+        }
+
+        /// <summary>
+        /// #1614. Every peer, on the card's reveal edge (the sight refresh stops once the objective is
+        /// revealed, so this resolves on demand): the published entry's objective prop nearest to
+        /// <paramref name="near"/> and the point to mark on it. Reads only the controller the round's
+        /// bounded search already cached: it runs from the HUD, outside the contract runtime's frame
+        /// budget (#1433 S3), so it never starts a scene search. False with no cached controller, for a
+        /// finished or spawner entry (its props are empty spawn points, never a target), or when no prop
+        /// is live.
+        /// </summary>
+        internal static bool TryResolvePinSubject(Vector3 near, out Transform subject, out Vector3 point)
+        {
+            subject = null;
+            point = default;
+            SideObjectiveSnapshot current = SideObjectiveNetwork.Current;
+            if (current.Source != SideObjectiveSource.WesleyInterior || !current.HasObjective || current.Completed
+                || SideObjectiveCopyTable.Lookup(current.Scope, current.Entry).Sight == SideObjectiveSightKind.SpawnedEnemy)
+                return false;
+
+            NetworkBehaviour controller = _controller;
+            if (controller == null)
+                return false;
+
+            PropScratch.Clear();
+            WesleysInteriorToolsCompat.CollectObjectiveProps(controller, current.Entry, PropScratch);
+            float bestSqrDistance = float.MaxValue;
+            for (int i = 0; i < PropScratch.Count; i++)
+            {
+                Component prop = PropScratch[i];
+                if (prop == null || !prop.gameObject.activeInHierarchy)
+                    continue;
+                float sqrDistance = (prop.transform.position - near).sqrMagnitude;
+                if (sqrDistance < bestSqrDistance)
+                {
+                    bestSqrDistance = sqrDistance;
+                    subject = prop.transform;
+                }
+            }
+
+            PropScratch.Clear();
+            if (subject == null)
+                return false;
+            point = SideObjectiveScanPins.SubjectPoint(subject);
+            return true;
         }
 
         private static void EnsureAttribution()
@@ -234,7 +285,7 @@ namespace Y4NGZCompany.Contracts._Shared
             ulong actor = ResolveActor(controller, host.EntryName, sender);
             _lastStepActor = actor;
             Credits.Begin(SideObjectiveSource.WesleyInterior, scope, host.EntryName);
-            string title = SideObjectiveCopyTable.Lookup(scope, host.EntryName).Title;
+            string title = SideObjectiveCopyTable.DisplayName(scope);
             while (Credits.TryTakeStep(host.Count, host.Required, out int step))
                 ContractProgressionEvents.PublishSideObjectiveStepCompleted(CreditSource, host.EntryName, title, step, actor);
 
@@ -263,7 +314,7 @@ namespace Y4NGZCompany.Contracts._Shared
         private static void ReconcileCredits(in SideObjectiveSnapshot reading)
         {
             Credits.Begin(reading.Source, reading.Scope, reading.Entry);
-            string title = SideObjectiveCopyTable.Lookup(reading.Scope, reading.Entry).Title;
+            string title = SideObjectiveCopyTable.DisplayName(reading.Scope);
             while (Credits.TryTakeStep(reading.Count, reading.Required, out int step))
             {
                 ContractProgressionEvents.PublishSideObjectiveStepCompleted(
@@ -325,9 +376,16 @@ namespace Y4NGZCompany.Contracts._Shared
             if (_controllerFound || _controllerSearches >= MaxControllerSearches || now < _nextControllerSearchAt)
                 return null;
 
+            // #1433 S3: no search, and no attempt spent, while the floor generates (the controller is
+            // not spawned yet). Raw flag, never latched; host only: vanilla sets it on the server alone.
+            RoundManager round = RoundManager.Instance;
+            if (round != null && !round.dungeonFinishedGeneratingForAllPlayers && SideObjectiveNetwork.IsServer)
+                return null;
+
             _controllerSearches++;
             _nextControllerSearchAt = now + ControllerSearchIntervalSeconds;
-            _controller = WesleysInteriorToolsCompat.FindController();
+            using (new MoonContractTimingScope("SideObjective.Interior.ControllerSearch"))
+                _controller = WesleysInteriorToolsCompat.FindController();
             if (_controller != null)
             {
                 _controllerFound = true;
@@ -385,9 +443,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>
         /// Bounded: the reward is instantiated under the controller's spawn point, so the children
-        /// are asked first; a scene search is the fallback for a spawn netcode re-parented, and runs
-        /// at most <see cref="MaxRewardSearches"/> times a round. An attempt is only spent once the
-        /// spawn point is readable.
+        /// are asked first; a search of the spawned network objects is the fallback for a spawn
+        /// netcode re-parented, and runs at most <see cref="MaxRewardSearches"/> times a round. An
+        /// attempt is only spent once the spawn point is readable.
         /// </summary>
         private static GrabbableObject FindReward(NetworkBehaviour controller, float now)
         {
@@ -407,10 +465,11 @@ namespace Y4NGZCompany.Contracts._Shared
             Vector3 origin = spawn.position;
             float bestSqrDistance = RewardSearchRadiusMeters * RewardSearchRadiusMeters;
             GrabbableObject best = null;
-            GrabbableObject[] items = UnityEngine.Object.FindObjectsOfType<GrabbableObject>();
-            for (int i = 0; i < items.Length; i++)
+            using var timing = new MoonContractTimingScope("SideObjective.Interior.RewardSearch");
+            SpawnedNetworkSearch.FindAll(typeof(GrabbableObject), ItemScratch);
+            for (int i = 0; i < ItemScratch.Count; i++)
             {
-                GrabbableObject item = items[i];
+                GrabbableObject item = (GrabbableObject)ItemScratch[i];
                 if (item == null || item.isInShipRoom || !WesleysInteriorToolsCompat.IsRewardItem(controller, item.itemProperties))
                     continue;
 
@@ -422,6 +481,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 }
             }
 
+            ItemScratch.Clear();
             return best;
         }
 

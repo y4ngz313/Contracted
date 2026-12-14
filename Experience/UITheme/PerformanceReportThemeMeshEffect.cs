@@ -100,6 +100,9 @@ namespace Y4NGZCompany.Experience.UITheme
         {
             base.OnEnable();
             UiTheme.ThemeChanged += OnThemeChanged;
+            // #1523 (H3): ModifyMesh reads the active theme's RoundReport renderer, so a theme change
+            // rebuilds the vertices once instead of keeping the previous theme's tint.
+            HudThemePackages.Changed += Refresh;
             CaptureLiveSprite();
             ApplySpriteForCurrentTheme();
             Refresh();
@@ -108,13 +111,17 @@ namespace Y4NGZCompany.Experience.UITheme
         public override void OnDisable()
         {
             UiTheme.ThemeChanged -= OnThemeChanged;
+            HudThemePackages.Changed -= Refresh;
             RestoreSourceSprite();
             base.OnDisable();
         }
 
         public override void ModifyMesh(VertexHelper vertexHelper)
         {
-            if (!IsActive() || vertexHelper == null || UiTheme.CurrentPreset == HudColorPreset.Default)
+            // #1523 (H3): while a HUD theme draws the round-end report, the report's vanilla subtree is
+            // the theme's and keeps the colours the theme gives it.
+            if (!IsActive() || vertexHelper == null || UiTheme.CurrentPreset == HudColorPreset.Default
+                || HudThemePackages.RendererFor(HudSurface.RoundReport) != null)
                 return;
 
             Color target = ResolveTargetColor();
@@ -141,7 +148,7 @@ namespace Y4NGZCompany.Experience.UITheme
             switch (_role)
             {
                 case PerformanceReportThemeRole.Dim:
-                    return UiTheme.BlueMode ? UiTheme.White : UiTheme.Dim;
+                    return UiTheme.Dim;
                 case PerformanceReportThemeRole.Danger:
                     return UiTheme.Danger;
                 case PerformanceReportThemeRole.DynamicGrade:
@@ -265,6 +272,7 @@ namespace Y4NGZCompany.Experience.UITheme
                     wrapMode = TextureWrapMode.Clamp,
                 };
                 neutralTexture.ReadPixels(new Rect(0f, 0f, width, height), 0, 0, false);
+                Y4NGZCompany.Contracts._Shared.PerformanceReportSpriteWarmup.Shared.RecordReadback();
 
                 Color32[] pixels = neutralTexture.GetPixels32();
                 for (int i = 0; i < pixels.Length; i++)
@@ -372,7 +380,7 @@ namespace Y4NGZCompany.Experience.UITheme
             return PerformanceReportThemeRole.Accent;
         }
 
-        private static bool ShouldNeutralizeSprite(Sprite sprite)
+        internal static bool ShouldNeutralizeSprite(Sprite sprite)
         {
             string name = sprite != null ? sprite.name : string.Empty;
             return ContainsIgnoreCase(name, "endgameStats")

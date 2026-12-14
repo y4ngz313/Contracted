@@ -1,14 +1,11 @@
-using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -82,6 +79,27 @@ public abstract partial class BundyAIBase
         if (resolution != PursuitResolutionKind.HoldSmartPending)
             ClearSmartPathHoldClock();
 
+        // #1746 SP5: the blocked-pursuit escalation clock is read on EVERY tick of a blocked episode, not
+        // only on Blocked ones. Test 3's stall cycle was Blocked for the 1.5 s failure cache, then seconds
+        // of HoldFallbackPending while the sliced re-search ran, then Blocked again; a warp tier read only
+        // on Blocked ticks waits for the next Blocked window and stretches the bound by the re-search.
+        // The resolver clears the episode on a real re-path, so one still standing here means he has no
+        // route to the target yet.
+        bool blockedEpisode = TryGetBlockedPursuitSeconds(target, resolution, out float blockedFor);
+        bool targetSameSide = IsLivingPlayer(target) && isOutside != target.isInsideFactory;
+        bool strangerSearchState = _strangerTargetingActive && _strangerPerceptionState == StrangerPerceptionState.Search;
+        if (blockedEpisode &&
+            BundyBlockedPursuitPolicy.WarpDue(blockedFor, targetSameSide, IsPlayerShelteredInClosedShip(target)) &&
+            TryBlockedPursuitWarp(target, pursuitDestination, blockedFor))
+        {
+            // The warp ended the episode, so this re-resolve starts a fresh clock and cannot warp again;
+            // it hands him the destination the landing was proven to connect to, as the stuck AI-node
+            // warp does after its own commit. A portal relocation owns him instead until it ends.
+            if (!PortalSequenceActive)
+                UpdateMovementDestination(target);
+            return;
+        }
+
         switch (resolution)
         {
             case PursuitResolutionKind.HoldThreshold:
@@ -92,38 +110,90 @@ public abstract partial class BundyAIBase
                 HoldAssignedStrangerSmartPathPending(target);
                 return;
             case PursuitResolutionKind.HoldFallbackPending:
+                // #1746 SP5: past the roam bound, the sliced re-search of an open blocked episode roams
+                // instead of holding. Test 3's cycle spends most ticks here (the re-search walks ~130
+                // ring points and every AI node at 8 per interval, then Blocked serves only for the
+                // 1.5 s failure cache), so a roam that started on Blocked ticks only would wait up to a
+                // whole re-search past the bound. The re-search keeps advancing underneath and its answer
+                // still wins: a route ends the episode, Blocked keeps him roaming.
+                if (blockedEpisode &&
+                    BundyBlockedPursuitPolicy.RoamArmOpen(blockedFor, strangerSearchState, targetSameSide) &&
+                    StartOrContinuePursuitSearch(target, pursuitDestination, navigationReason))
+                {
+                    LogBlockedPursuitRoaming(target, blockedFor);
+                    return;
+                }
+
                 HoldAgentWithoutReset();
                 return;
             case PursuitResolutionKind.Blocked:
-                // #317: while the entrance fallback owns movement it records its own destination every
-                // tick. Re-asserting "blocked" here first would make the authority record alternate
-                // between the two sources forever, one [BundyMoveAuth] line per source per interval.
-                if (!_blockedEntranceFallbackActive)
-                    RecordPursuitDestination(pursuitDestination, navigationMode, navigationReason);
-                // #289 V2: the pursuit-search arm is no longer HUNT-only -- it never needed live
-                // tracking (it anchors on _lastKnownPursuitPosition and uses `target` only to pick the
-                // AI-node set), and gating it on pursuingLiveTarget meant a Blocked resolution outside
-                // HUNT fell straight through to StopMovement/Idle: a silent, indefinite freeze.
+                // A live target runs the pursuit node search from the first Blocked tick; the policy names
+                // the step. A declined search (agent not ready, cooldown after a no-node decline, no AI
+                // nodes within reach of the player) holds him in place without a turn.
+                if (pursuingLiveTarget)
+                {
+                    bool searching = StartOrContinuePursuitSearch(target, pursuitDestination, navigationReason);
+                    switch (BundyBlockedPursuitPolicy.LiveTargetStep(
+                        blockedFor,
+                        strangerSearchState,
+                        targetSameSide,
+                        IsPlayerShelteredInClosedShip(target),
+                        searchDeclined: !searching))
+                    {
+                        case BlockedLiveTargetStep.Search:
+                            return;
+                        case BlockedLiveTargetStep.Roam:
+                        case BlockedLiveTargetStep.Warp:
+                            LogBlockedPursuitRoaming(target, blockedFor);
+                            return;
+                        default:
+                            HandleUnrecoverableBlockedPursuit(
+                                target,
+                                pursuitDestination,
+                                navigationReason,
+                                blockedFor,
+                                targetSameSide,
+                                searchArmEligible: true,
+                                liveTarget: true);
+                            return;
+                    }
+                }
+
+                // The pursuit-search arm needs no live tracking (it anchors on _lastKnownPursuitPosition and
+                // uses `target` only to pick the AI-node set). TRACK gets it at once; PING joins once the
+                // block has lasted BundyBlockedPursuitPolicy.RoamAfterSeconds. A cross-boundary target is
+                // left to the entrance fallback in HandleUnrecoverableBlockedPursuit, which the roam would
+                // otherwise pre-empt.
                 //
-                // TRACK only, though. Extending it to SEARCH looked harmless and is not: the vanilla
-                // node sweep is a PursuitSearchWidth (55m) roam that issues its own destinations every
-                // tick, so it would (a) blow the deaf window's coverage open from a ~10m annulus to a
-                // 55m sweep around the estimate, and (b) keep agent.hasPath true every tick, which is
-                // the exact condition the #286 roam watchdog tests for -- it would silently disable the
-                // one mechanism that owns recovery in SEARCH. So a Blocked resolution there is left to
-                // that watchdog, with the warning below for attribution. PING keeps the pre-existing
-                // exclusion for the same reason.
-                bool searchArmEligible = pursuingLiveTarget ||
-                    (_strangerTargetingActive &&
-                     IsAssignedStrangerPursuitTarget(target) &&
-                     _strangerPerceptionState == StrangerPerceptionState.Track);
+                // SEARCH stays excluded at any age. The vanilla node sweep is a PursuitSearchWidth (55m)
+                // roam that issues its own destinations every tick, so it would (a) blow the deaf
+                // window's coverage open from a ~10m annulus to a 55m sweep around the estimate, and
+                // (b) keep agent.hasPath true every tick, which is the exact condition the SEARCH roam
+                // watchdog tests for -- it would silently disable the one mechanism that owns recovery
+                // in SEARCH. So a Blocked resolution there is left to that watchdog and to the warp tier
+                // above, with the warning below for attribution.
+                bool trackSearchArm = _strangerTargetingActive &&
+                    IsAssignedStrangerPursuitTarget(target) &&
+                    _strangerPerceptionState == StrangerPerceptionState.Track;
+                bool roamEscalation = !trackSearchArm &&
+                    blockedEpisode &&
+                    BundyBlockedPursuitPolicy.RoamArmOpen(blockedFor, strangerSearchState, targetSameSide);
+                bool searchArmEligible = trackSearchArm || roamEscalation;
                 if (searchArmEligible && StartOrContinuePursuitSearch(target, pursuitDestination, navigationReason))
+                {
+                    if (roamEscalation)
+                        LogBlockedPursuitRoaming(target, blockedFor);
                     return;
+                }
 
-                if (pursuingLiveTarget && TryHandleBlockedPursuitTarget(target, pursuitDestination))
-                    return;
-
-                HandleUnrecoverableBlockedPursuit(target, pursuitDestination, navigationReason);
+                HandleUnrecoverableBlockedPursuit(
+                    target,
+                    pursuitDestination,
+                    navigationReason,
+                    blockedFor,
+                    targetSameSide,
+                    searchArmEligible,
+                    liveTarget: false);
                 return;
         }
 
@@ -155,7 +225,6 @@ public abstract partial class BundyAIBase
                     agent.isStopped = false;
                     movingTowardsTargetPlayer = false;
                     moveTowardsDestination = true;
-                    RecordPursuitDestination(destination, navigationMode, navigationReason);
                     SetDestinationToPosition(destination);
                     SetLocalBehaviourState(BehaviourStateTracking);
                 }
@@ -181,7 +250,6 @@ public abstract partial class BundyAIBase
         StopPursuitSearchIfActive();
         movingTowardsTargetPlayer = false;
         moveTowardsDestination = true;
-        RecordPursuitDestination(destination, navigationMode, navigationReason);
         SetDestinationToPosition(destination);
         HoldLocomotionIntent(0.4f);
         SetLocalBehaviourState(BehaviourStateTracking);
@@ -309,7 +377,7 @@ public abstract partial class BundyAIBase
         }
 
         ClearPendingSmartEntranceThreshold();
-        IssueRawAgentDestination(entranceDestination, "assigned-stranger-entrance", "walking to entrance approach");
+        IssueRawAgentDestination(entranceDestination);
         return true;
     }
 
@@ -357,7 +425,7 @@ public abstract partial class BundyAIBase
                     if (TryResolveSmartEntranceThresholdApproach(_pendingSmartEntrancePoint, entranceDestination, out Vector3 approachPoint))
                     {
                         _pendingSmartEntranceApproach = approachPoint;
-                        IssueRawAgentDestination(approachPoint, "assigned-stranger-entrance", "closing to entrance threshold");
+                        IssueRawAgentDestination(approachPoint);
                         LogInfo(
                             $"Assigned Stranger crossing closing to threshold: entranceId={entrance.entranceId}, " +
                             $"distance={entranceDistance:F1}m, approach={FormatVector(approachPoint)}.");
@@ -537,7 +605,8 @@ public abstract partial class BundyAIBase
             return _cachedEntranceTeleports;
         }
 
-        _cachedEntranceTeleports = UnityEngine.Object.FindObjectsOfType<EntranceTeleport>();
+        // A15-F3: reuse Core's shared RoundEntranceCache instead of rescanning the entire scene every 10 s.
+        _cachedEntranceTeleports = Y4NGZCore.Moons.RoundEntranceCache.GetOrScan();
         _entranceTeleportCacheLevelId = levelId;
         _entranceTeleportCacheResolvedAt = now;
         return _cachedEntranceTeleports;
@@ -854,7 +923,6 @@ public abstract partial class BundyAIBase
 
         targetPlayer = target;
         moveTowardsDestination = true;
-        RecordPursuitDestination(target.transform.position, "vanilla-target-chase", $"live chase path {pathDistance:F1}m");
         SetMovingTowardsTargetPlayer(target);
         NavigateTowardsTargetPlayer();
         HoldLocomotionIntent(0.4f);
@@ -912,9 +980,6 @@ public abstract partial class BundyAIBase
             _pursuitSearch.randomized = true;
             _pursuitSearch.onlySearchNodesInLOS = false;
             StartSearch(searchStart, _pursuitSearch);
-            // The vanilla search coroutine issues its own per-node destinations; the authority line
-            // records the handoff to it, not each roam point.
-            RecordPursuitDestination(searchStart, "pursuit-search", reason);
             LogInfo($"Pursuit search started: target={PlayerLabel(target)}, reason={reason}, start={FormatVector(searchStart)}.");
         }
 
@@ -939,27 +1004,29 @@ public abstract partial class BundyAIBase
         return true;
     }
 
-    // #289 V2. Last resort after BOTH recovery arms declined: the node search found nothing near his
-    // estimate (or is cooling down) and the taunt/hide arm needs a live target he does not have. The
-    // old code stopped here and idled, silently, for as long as the condition lasted -- and in
-    // TRACK/SEARCH nothing else was going to move him, because those states are driven by arrival at
-    // a destination he can no longer path to.
+    // Last resort after the recovery arms declined: the node search found nothing near his estimate (or
+    // is cooling down). A live target holds him in place without turning; a tracked estimate reports and
+    // re-pings.
     //
-    // Two things happen now. It reports at WARNING under the same [BundyPursuitStall] tag the
-    // no-progress watchdog uses, so a field log attributes the freeze instead of showing a gap; and
-    // for the estimate-driven states it re-opens the ping clock, which re-anchors him on a fresh
-    // estimate and gives the destination resolver a different point to path to. PING is deliberately
-    // excluded: it is already re-pinging on its own schedule, and forcing an extra ping every AI
-    // interval while blocked would hand him a free position update several times a second.
+    // It reports at WARNING under the [BundyPursuitStall] tag, so a field log attributes the freeze
+    // instead of showing a gap; and for the estimate-driven states it re-opens the ping clock, which
+    // re-anchors him on a fresh estimate and gives the destination resolver a different point to path
+    // to. PING is deliberately excluded: it is already re-pinging on its own schedule, and forcing an
+    // extra ping every AI interval while blocked would hand him a free position update several times a
+    // second.
     private const float BlockedPursuitRecoveryLogIntervalSeconds = 10f;
     private const float BlockedPursuitRecoveryPingIntervalSeconds = 6f;
 
     private void HandleUnrecoverableBlockedPursuit(
         PlayerControllerB target,
         Vector3 pursuitDestination,
-        string navigationReason)
+        string navigationReason,
+        float blockedFor,
+        bool targetSameSide,
+        bool searchArmEligible,
+        bool liveTarget)
     {
-        // #317: a cross-boundary block is never genuinely unrecoverable -- the boundary has doors, and
+        // A cross-boundary block is never genuinely unrecoverable -- the boundary has doors, and
         // walking to one is always progress. Try that BEFORE the stop below, which is what left him
         // idling outdoors for 166s on Etern while the primary router silently rejected every entrance.
         // Only the boundary condition ending retires the fallback here. A transient decline (action
@@ -972,10 +1039,11 @@ public abstract partial class BundyAIBase
             return;
 
         StopMovement();
-        FaceActionPoint(pursuitDestination);
+        if (!liveTarget)
+            FaceActionPoint(pursuitDestination);
         SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
 
-        // TRACK only. SEARCH is excluded deliberately: its own roam watchdog (#286) is what recovers a
+        // TRACK only. SEARCH is excluded deliberately: its own roam watchdog is what recovers a
         // dead destination there, and a re-ping from here would cut the deaf window short. PING
         // re-pings on its own schedule already.
         bool estimateDriven =
@@ -999,7 +1067,8 @@ public abstract partial class BundyAIBase
             "[BundyPursuitStall] blocked pursuit destination with no recovery available: " +
             $"target={PlayerLabel(target)}, state={_strangerPerceptionState.ToString().ToUpperInvariant()}, " +
             $"dest={FormatVector(pursuitDestination)} ({Vector3.Distance(transform.position, pursuitDestination):F1}m), " +
-            $"reason={navigationReason}, live={CanUseLiveHuntTarget(target)}, " +
+            $"reason={navigationReason}, live={CanUseLiveHuntTarget(target)}, blockedFor={blockedFor:F0}s, " +
+            $"next={DescribeBlockedPursuitNextTier(target, blockedFor, targetSameSide, searchArmEligible)}, " +
             $"searchCooldown={Mathf.Max(0f, _nextPursuitSearchAllowedAt - Time.time):F1}s, " +
             $"recovery={(reAnchored ? "re-pinged" : "none")}, " +
             $"entranceRoute={DescribeEntranceRouteRejections()}.");
@@ -1016,6 +1085,403 @@ public abstract partial class BundyAIBase
         return $"[total={_entranceRouteCandidates} enter={_entranceRouteDirectionMatched} " +
             $"noExit={_entranceRouteNoExitScript} noApproach={_entranceRouteNoApproach} " +
             $"noPath={_entranceRouteNoCompletePath} (cache={(_lastCrossingRouteFromCache ? "hit" : "miss")})]";
+    }
+
+    // #1746 SP5: names the escalation tier that runs next and when, so the stall line says what happens
+    // next instead of only what did not. Formatted only inside the throttled warning branch.
+    private string DescribeBlockedPursuitNextTier(
+        PlayerControllerB target,
+        float blockedFor,
+        bool targetSameSide,
+        bool searchArmEligible)
+    {
+        if (!targetSameSide)
+            return "boundary failsafe (#317)";
+
+        bool searchState = _strangerTargetingActive && _strangerPerceptionState == StrangerPerceptionState.Search;
+        if (!searchArmEligible &&
+            !searchState &&
+            !BundyBlockedPursuitPolicy.RoamArmOpen(blockedFor, searchState: false, targetSameSide: true))
+        {
+            return $"roam in {BundyBlockedPursuitPolicy.RoamAfterSeconds - blockedFor:F1}s";
+        }
+
+        if (IsPlayerShelteredInClosedShip(target))
+            return "none (target sheltered in the closed ship)";
+        if (!BundyBlockedPursuitPolicy.WarpDue(blockedFor, targetSameSide: true, targetSheltered: false))
+            return $"warp in {BundyBlockedPursuitPolicy.WarpAfterSeconds - blockedFor:F1}s";
+        return "warp due";
+    }
+
+    // ---- #1746 SP5 blocked-pursuit escalation ---------------------------------------------------------
+    // Test 3: a same-side target with no NavMesh path (Dummy 1, 80-98m away, PING) held him in place for
+    // 60s+ until the target died. Nothing bounded a same-side block: the roam arm was HUNT/TRACK only,
+    // the #317 failsafe is cross-boundary only, and the stuck AI-node warp never arms on a parked agent
+    // (wantsMovement is false after StopMovement). Tiers, all on one clock (TryGetBlockedPursuitSeconds):
+    // the resolver re-paths every AI interval and on every new estimate (unchanged); the roam arm opens
+    // at BundyBlockedPursuitPolicy.RoamAfterSeconds (the Blocked and HoldFallbackPending cases of
+    // UpdateMovementDestination); the warp tier is due at WarpAfterSeconds (TryBlockedPursuitWarp,
+    // checked on every tick of the episode).
+    //
+    // A pause longer than this in pursuing the blocked target starts a new episode: longer than a hold
+    // that interrupts a blocked park for a beat (turn clip, door settle), far shorter than a siege or a
+    // non-target interrupt.
+    private const float BlockedPursuitEpisodeGapSeconds = 2f;
+    // #1702 D1 cadence, the same as the #317 failsafe's: an observed warp re-tests this often until unseen.
+    private const float BlockedPursuitWarpObservedRetrySeconds = 2f;
+    private const float BlockedPursuitWarpNoLandingRetrySeconds = 5f;
+    // The warp is an off-screen outflank, never an arrival next to someone (the target included)...
+    private const float BlockedPursuitWarpMinPlayerDistance = 12f;
+    // ...and never a hop at his own feet.
+    private const float BlockedPursuitWarpMinSelfDistance = 4f;
+    // #300: bounded work. At most this many AI nodes per sweep, nearest the destination first, evaluated
+    // this many per call (one NavMesh sample plus one CalculatePath each).
+    private const int BlockedPursuitWarpMaxCandidates = 32;
+    private const int BlockedPursuitWarpCandidatesPerTick = 4;
+    // #1746 SP5: a sweep is rebuilt when the destination has moved this far from the one it was built for.
+    private const float BlockedPursuitWarpSweepDriftMeters = 4f;
+    private bool _blockedPursuitEpisodeSameSide;
+
+    private float _blockedPursuitLastTickAt;
+    private float _nextBlockedPursuitWarpAttemptAt;
+    private float _nextBlockedPursuitWarpLogAt;
+    private float _nextBlockedPursuitRoamLogAt;
+    private bool _blockedPursuitWarpSweepActive;
+    private PlayerControllerB _blockedPursuitWarpSweepTarget;
+    private Vector3 _blockedPursuitWarpSweepDestination;
+    private Vector3 _blockedPursuitWarpSweepRawDestination;
+    private int _blockedPursuitWarpCandidateCount;
+    private int _blockedPursuitWarpCursor;
+    private bool _blockedPursuitWarpAnyPathValid;
+    private readonly Vector3[] _blockedPursuitWarpCandidates = new Vector3[BlockedPursuitWarpMaxCandidates];
+    private readonly float[] _blockedPursuitWarpCandidateDistanceSq = new float[BlockedPursuitWarpMaxCandidates];
+    private NavMeshPath _blockedPursuitWarpPath;
+
+    // The episode clock. It starts at the first Blocked resolution for a target (TrackBlockedPursuitTarget),
+    // ends on a real re-path (the resolver calls ClearBlockedPursuitTarget only for a destination it
+    // actually resolved) or a target change, and the end of any action re-anchors it
+    // (BundyBlockedPursuitPolicy.BlockedSeconds). It counts only time spent pursuing THIS target, or a
+    // block left over from before a siege or a non-target interrupt would come back already past both
+    // tiers. True while an episode for `target` is open.
+    private bool TryGetBlockedPursuitSeconds(
+        PlayerControllerB target,
+        PursuitResolutionKind resolution,
+        out float blockedFor)
+    {
+        blockedFor = 0f;
+        if (!IsLivingPlayer(target))
+            return false;
+
+        float now = Time.time;
+        if (_blockedPursuitTarget == target && now - _blockedPursuitLastTickAt > BlockedPursuitEpisodeGapSeconds)
+        {
+            _blockedPursuitStartedAt = now;
+            _blockedPursuitEpisodeSameSide = IsBlockedPursuitTargetSameSide(target);
+            ResetBlockedPursuitEscalation();
+        }
+
+        if (resolution == PursuitResolutionKind.Blocked)
+            TrackBlockedPursuitTarget(target);
+        if (_blockedPursuitTarget != target)
+            return false;
+
+        // #1746 SP5: the tiers count only same-side blocked time. A side change inside the gap (the #317
+        // entrance fallback walked him through a door and he is Blocked again on the new side) restarts
+        // the clock at this tick, and the sweep built for the old side with it.
+        bool sameSide = IsBlockedPursuitTargetSameSide(target);
+        if (sameSide != _blockedPursuitEpisodeSameSide)
+        {
+            _blockedPursuitEpisodeSameSide = sameSide;
+            _blockedPursuitStartedAt = now;
+            ResetBlockedPursuitEscalation();
+        }
+
+        _blockedPursuitLastTickAt = now;
+        blockedFor = BundyBlockedPursuitPolicy.BlockedSeconds(now, _blockedPursuitStartedAt, _lastActionExitAt);
+        return true;
+    }
+
+    private bool IsBlockedPursuitTargetSameSide(PlayerControllerB target)
+    {
+        return IsLivingPlayer(target) && isOutside != target.isInsideFactory;
+    }
+
+    // IsStrangerTargetShelteredInClosedShip for any player: this tier also runs for a non-Stranger hunt
+    // target. A sheltered target is the siege's situation, exactly as in the #317 failsafe.
+    private bool IsPlayerShelteredInClosedShip(PlayerControllerB player)
+    {
+        return PlayerIsAtShip(player) &&
+            StartOfRound.Instance != null &&
+            StartOfRound.Instance.hangarDoorsClosed;
+    }
+
+    // The resolutions whose caller parks the agent on purpose (HoldAgentWithoutReset or StopMovement).
+    private static bool IsPursuitHoldResolution(PursuitResolutionKind resolution)
+    {
+        return resolution == PursuitResolutionKind.HoldThreshold ||
+            resolution == PursuitResolutionKind.HoldSmartPending ||
+            resolution == PursuitResolutionKind.HoldFallbackPending ||
+            resolution == PursuitResolutionKind.Blocked;
+    }
+
+    // The first engagement of each episode prints at once (its own throttle, so a no-recovery line from
+    // before the bound cannot hide it), then at most one line per BlockedPursuitRecoveryLogIntervalSeconds.
+    private void LogBlockedPursuitRoaming(PlayerControllerB target, float blockedFor)
+    {
+        if (Time.time < _nextBlockedPursuitRoamLogAt)
+            return;
+
+        _nextBlockedPursuitRoamLogAt = Time.time + BlockedPursuitRecoveryLogIntervalSeconds;
+        LogWarning(
+            $"[BundyPursuitStall] blocked pursuit roaming: no path to target for {blockedFor:F0}s; " +
+            "searching reachable nodes around the estimate " +
+            $"(state={_strangerPerceptionState.ToString().ToUpperInvariant()}, target={PlayerLabel(target)}).");
+    }
+
+    // The warp tier: the last resort for a same-side block that outlived the roam. He moves to an AI-node
+    // landing with a COMPLETE path to the destination, so the very next resolve walks him in. #1702 D1
+    // holds: never while a living player sees where he stands or where he lands; a watched Bundy waits,
+    // with no time limit, re-testing every BlockedPursuitWarpObservedRetrySeconds. With portals on he
+    // leaves and arrives through rings, seen or unseen, and that landing is the relocation's fall-back
+    // landing.
+    private bool TryBlockedPursuitWarp(PlayerControllerB target, Vector3 pursuitDestination, float blockedFor)
+    {
+        // Something else owns his position this tick; the next tick asks again.
+        if (IsActionLocked() ||
+            IsDropJumpActive() ||
+            !AgentReadyForMovement() ||
+            agent.isOnOffMeshLink ||
+            IsSmartEntranceTransitionHolding() ||
+            _blockedEntranceFallbackActive ||
+            Time.time < _nextBlockedPursuitWarpAttemptAt)
+        {
+            return false;
+        }
+
+        bool portals = PortalsEnabled;
+        if (!portals && IsPositionObservedByAnyLivingPlayer(transform.position))
+        {
+            DeferBlockedPursuitWarp(target, blockedFor, "origin");
+            return false;
+        }
+
+        // #1746 SP5: also rebuilt when the destination has drifted from the one the sweep was built for.
+        if (!_blockedPursuitWarpSweepActive ||
+            _blockedPursuitWarpSweepTarget != target ||
+            (pursuitDestination - _blockedPursuitWarpSweepRawDestination).sqrMagnitude >
+                BlockedPursuitWarpSweepDriftMeters * BlockedPursuitWarpSweepDriftMeters)
+        {
+            BeginBlockedPursuitWarpSweep(target, pursuitDestination);
+        }
+
+        int evaluated = 0;
+        while (evaluated < BlockedPursuitWarpCandidatesPerTick &&
+            _blockedPursuitWarpCursor < _blockedPursuitWarpCandidateCount)
+        {
+            evaluated++;
+            Vector3 node = _blockedPursuitWarpCandidates[_blockedPursuitWarpCursor++];
+            if (!TryResolveBlockedPursuitWarpLanding(node, out Vector3 landing))
+                continue;
+
+            // Connected. Fairness is re-tested on the landing itself: players move during the sweep.
+            _blockedPursuitWarpAnyPathValid = true;
+            if (CountLivingPlayersNear(landing, BlockedPursuitWarpMinPlayerDistance) > 0 ||
+                (!portals && IsPositionObservedByAnyLivingPlayer(landing)))
+            {
+                continue;
+            }
+
+            Vector3 from = transform.position;
+            Vector3 destination = _blockedPursuitWarpSweepDestination;
+            int candidatesTried = _blockedPursuitWarpCursor;
+            if (portals)
+            {
+                // Refused: the same node is re-tested next tick, because the pre-flight near the victim
+                // only advances while it is asked within BundyPortalPolicy.PlacementRetrySeconds.
+                if (!TryBeginPortalRelocation(BundyPortalReason.BlockedPursuit, landing))
+                {
+                    _blockedPursuitWarpCursor--;
+                    return false;
+                }
+
+                LogWarning(
+                    "[BundyPursuitStall] blocked-pursuit portal relocation began: no path to target for " +
+                    $"{blockedFor:F0}s, target={PlayerLabel(target)}, from={FormatVector(from)}, " +
+                    $"landing={FormatVector(landing)}, candidatesTried={candidatesTried}.");
+            }
+            else
+            {
+                // Same commit as the stuck AI-node warp: ResetPath, Warp, transform, progress-tracker reset.
+                if (!TryWarpAgentToNavPosition(landing, "blocked-pursuit warp (#1746)"))
+                    continue;
+
+                LogWarning(
+                    "[BundyPursuitStall] blocked-pursuit warp FIRING: no path to target for " +
+                    $"{blockedFor:F0}s, target={PlayerLabel(target)}, " +
+                    $"state={_strangerPerceptionState.ToString().ToUpperInvariant()}, " +
+                    $"from={FormatVector(from)}, to={FormatVector(landing)}, " +
+                    $"destDistance={Vector3.Distance(landing, destination):F1}m " +
+                    $"(was {Vector3.Distance(from, destination):F1}m), candidatesTried={candidatesTried}.");
+            }
+
+            // The episode is over and every cache keyed on where he stood is now wrong.
+            ClearBlockedPursuitTarget(target);
+            StopPursuitSearchIfActive();
+            CancelPursuitFallbackSearch();
+            _hasPursuitFallbackCache = false;
+            _hasCompletePathCache = false;
+            return true;
+        }
+
+        if (_blockedPursuitWarpCursor < _blockedPursuitWarpCandidateCount)
+            return false;
+
+        bool connectedButWatched = _blockedPursuitWarpAnyPathValid;
+        int candidates = _blockedPursuitWarpCandidateCount;
+        Vector3 sweepDestination = _blockedPursuitWarpSweepDestination;
+        ResetBlockedPursuitWarpSweep();
+        if (connectedButWatched)
+        {
+            DeferBlockedPursuitWarp(target, blockedFor, "landing");
+            return false;
+        }
+
+        _nextBlockedPursuitWarpAttemptAt = Time.time + BlockedPursuitWarpNoLandingRetrySeconds;
+        if (Time.time >= _nextBlockedPursuitWarpLogAt)
+        {
+            _nextBlockedPursuitWarpLogAt = Time.time + BlockedEntranceFallbackLogIntervalSeconds;
+            LogWarning(
+                "[BundyPursuitStall] blocked-pursuit warp due but no landing connects to the destination: " +
+                $"blockedFor={blockedFor:F0}s, target={PlayerLabel(target)}, dest={FormatVector(sweepDestination)}, " +
+                $"candidates={candidates}, retrying in {BlockedPursuitWarpNoLandingRetrySeconds:F0}s.");
+        }
+
+        return false;
+    }
+
+    // Built once per sweep: the AI nodes on the target's side (same side as his: the tier is same-side
+    // only), nearest the destination first, none within BlockedPursuitWarpMinPlayerDistance of a living
+    // player or BlockedPursuitWarpMinSelfDistance of him. A destination that does not snap onto the
+    // NavMesh has no complete path from anywhere, so the sweep is left empty and ends with no landing.
+    private void BeginBlockedPursuitWarpSweep(PlayerControllerB target, Vector3 pursuitDestination)
+    {
+        ResetBlockedPursuitWarpSweep();
+        _blockedPursuitWarpSweepActive = true;
+        _blockedPursuitWarpSweepTarget = target;
+        _blockedPursuitWarpSweepRawDestination = pursuitDestination;
+        _blockedPursuitWarpSweepDestination = pursuitDestination;
+        if (!NavMesh.SamplePosition(pursuitDestination, out NavMeshHit destinationHit, NavigationDirectSampleDistance, NavMesh.AllAreas))
+            return;
+
+        _blockedPursuitWarpSweepDestination = destinationHit.position;
+        GameObject[] nodes = GetNavigationNodesForTarget(target);
+        if (nodes == null)
+            return;
+
+        Vector3 self = transform.position;
+        float minSelfDistanceSq = BlockedPursuitWarpMinSelfDistance * BlockedPursuitWarpMinSelfDistance;
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            GameObject node = nodes[i];
+            if (node == null || !node.activeInHierarchy)
+                continue;
+
+            Vector3 position = node.transform.position;
+            if ((position - self).sqrMagnitude < minSelfDistanceSq)
+                continue;
+
+            float distanceSq = (position - _blockedPursuitWarpSweepDestination).sqrMagnitude;
+            if (_blockedPursuitWarpCandidateCount == BlockedPursuitWarpMaxCandidates &&
+                distanceSq >= _blockedPursuitWarpCandidateDistanceSq[BlockedPursuitWarpMaxCandidates - 1])
+            {
+                continue;
+            }
+
+            if (CountLivingPlayersNear(position, BlockedPursuitWarpMinPlayerDistance) > 0)
+                continue;
+
+            // Insertion into the bounded sorted list; when full, the farthest entry falls off the end.
+            int index = _blockedPursuitWarpCandidateCount < BlockedPursuitWarpMaxCandidates
+                ? _blockedPursuitWarpCandidateCount
+                : BlockedPursuitWarpMaxCandidates - 1;
+            while (index > 0 && _blockedPursuitWarpCandidateDistanceSq[index - 1] > distanceSq)
+            {
+                _blockedPursuitWarpCandidates[index] = _blockedPursuitWarpCandidates[index - 1];
+                _blockedPursuitWarpCandidateDistanceSq[index] = _blockedPursuitWarpCandidateDistanceSq[index - 1];
+                index--;
+            }
+
+            _blockedPursuitWarpCandidates[index] = position;
+            _blockedPursuitWarpCandidateDistanceSq[index] = distanceSq;
+            if (_blockedPursuitWarpCandidateCount < BlockedPursuitWarpMaxCandidates)
+                _blockedPursuitWarpCandidateCount++;
+        }
+    }
+
+    // The node snapped as the stuck-recovery sweep snaps its nodes, then a COMPLETE path from that landing
+    // (not from the agent) to the snapped destination, queried as this agent's type and areas.
+    private bool TryResolveBlockedPursuitWarpLanding(Vector3 node, out Vector3 landing)
+    {
+        landing = node;
+        if (!NavMesh.SamplePosition(node, out NavMeshHit nodeHit, NavigationNodeRouteSampleDistance, NavMesh.AllAreas))
+            return false;
+
+        landing = nodeHit.position;
+        if (Vector3.Distance(landing, transform.position) < BlockedPursuitWarpMinSelfDistance)
+            return false;
+
+        NavMeshQueryFilter filter = new NavMeshQueryFilter
+        {
+            agentTypeID = agent.agentTypeID,
+            areaMask = agent.areaMask,
+        };
+        try
+        {
+            _blockedPursuitWarpPath ??= new NavMeshPath();
+            return NavMesh.CalculatePath(landing, _blockedPursuitWarpSweepDestination, filter, _blockedPursuitWarpPath) &&
+                _blockedPursuitWarpPath.status == NavMeshPathStatus.PathComplete;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void DeferBlockedPursuitWarp(PlayerControllerB target, float blockedFor, string observed)
+    {
+        // #1746 SP5: an origin deferral keeps the sweep's cursor and resumes on the next unseen retry (the
+        // drift test rebuilds it if the destination moved meanwhile); the landing deferral resets the
+        // sweep before it gets here.
+        _nextBlockedPursuitWarpAttemptAt = Time.time + BlockedPursuitWarpObservedRetrySeconds;
+        if (Time.time < _nextBlockedPursuitWarpLogAt)
+            return;
+
+        _nextBlockedPursuitWarpLogAt = Time.time + BlockedEntranceFallbackLogIntervalSeconds;
+        LogWarning(
+            "[BundyPursuitStall] blocked-pursuit warp due but deferred (observed): " +
+            $"blockedFor={blockedFor:F0}s, target={PlayerLabel(target)}, " +
+            $"state={_strangerPerceptionState.ToString().ToUpperInvariant()}, observed={observed}, " +
+            $"retrying every {BlockedPursuitWarpObservedRetrySeconds:F0}s until unseen.");
+    }
+
+    // A new episode (target change, real re-path, a pause in pursuing the target) starts the warp tier
+    // from scratch, including its first outcome line.
+    private void ResetBlockedPursuitEscalation()
+    {
+        ResetBlockedPursuitWarpSweep();
+        _nextBlockedPursuitWarpAttemptAt = 0f;
+        _nextBlockedPursuitWarpLogAt = 0f;
+        _nextBlockedPursuitRoamLogAt = 0f;
+    }
+
+    private void ResetBlockedPursuitWarpSweep()
+    {
+        _blockedPursuitWarpSweepActive = false;
+        _blockedPursuitWarpSweepTarget = null;
+        _blockedPursuitWarpSweepRawDestination = Vector3.zero;
+        _blockedPursuitWarpCandidateCount = 0;
+        _blockedPursuitWarpCursor = 0;
+        _blockedPursuitWarpAnyPathValid = false;
     }
 
     // #317 guaranteed-entry fallback. The primary router only accepts an entrance it can reach by a
@@ -1107,13 +1573,6 @@ public abstract partial class BundyAIBase
                     $"held={Time.time - _blockedEntranceFallbackEngagedAt:F1}s, outside={isOutside}.");
                 ClearBlockedEntranceFallback();
             }
-            else
-            {
-                RecordPursuitDestination(
-                    entrancePoint,
-                    "blocked-entrance-fallback",
-                    "primary entrance router failed; at entrance threshold");
-            }
 
             return true;
         }
@@ -1143,10 +1602,7 @@ public abstract partial class BundyAIBase
 
             StopPursuitSearchIfActive();
             // Deliberately NOT TryCalculateCompletePath-gated: a partial path is the point.
-            IssueRawAgentDestination(
-                destination,
-                "blocked-entrance-fallback",
-                "primary entrance router failed; walking to entrance");
+            IssueRawAgentDestination(destination);
 
             // 2026-08-06 field freeze, the other half: IssueRawAgentDestination only writes the
             // EnemyAI.destination field; the agent pick-up happens in base.DoAIInterval, which dedupes
@@ -1298,17 +1754,22 @@ public abstract partial class BundyAIBase
     //
     // Fairness rules (design decisions recorded on issue #317):
     //   - never fires while any living player has line of sight to him OR to the arrival point --
-    //     an on-screen teleport reads as a glitch, an off-screen one reads as Mr. X;
+    //     an on-screen teleport reads as a glitch, an off-screen one reads as Mr. X. #1702 D1: the
+    //     arrival point tested is the exact landing the teleport commits to, and both points go
+    //     through BundyUnseenWarpPolicy;
     //   - never fires from the doorstep (BoundaryEntryFailsafeMinEntranceDistance): at the door the
     //     threshold/crossing flow owns entry, and a sealed lockdown gate must stay authoritative;
     //   - stands down entirely while the target shelters in the closed ship -- that is the siege's
     //     situation, and the shelter is designed counterplay, not a pursuit failure.
-    private void UpdateBoundaryEntryFailsafe()
+    //
+    // True only when a portal relocation began in this call: the AI interval then ends, as it does for a
+    // lost-contact relocation.
+    private bool UpdateBoundaryEntryFailsafe()
     {
         if (!IsOwner || isEnemyDead || !_strangerTargetingActive || !IsLivingPlayer(_strangerTarget))
         {
             ResetBoundaryEntryFailsafe();
-            return;
+            return false;
         }
 
         PlayerControllerB target = _strangerTarget;
@@ -1316,7 +1777,7 @@ public abstract partial class BundyAIBase
         {
             // Same side: no boundary to cross. This is also the post-teleport clear.
             ResetBoundaryEntryFailsafe();
-            return;
+            return false;
         }
 
         // An action lock means he is fighting someone HERE; sheltered-ship time belongs to the siege.
@@ -1325,14 +1786,14 @@ public abstract partial class BundyAIBase
         if (IsActionLocked() || IsDropJumpActive() || IsStrangerTargetShelteredInClosedShip())
         {
             _boundaryEntryLastProgressAt = Time.time;
-            return;
+            return false;
         }
 
         if (!TryPickBlockedEntranceFallbackEntrance(isOutside, out _, out Vector3 nearestEntrancePoint))
         {
             // No same-direction entrances resolvable at all (round teardown, catalogue not up yet).
             ResetBoundaryEntryFailsafe();
-            return;
+            return false;
         }
 
         float entranceDistance = PlanarDistance(transform.position, nearestEntrancePoint);
@@ -1341,28 +1802,52 @@ public abstract partial class BundyAIBase
         {
             _boundaryEntryBestEntranceDistance = Mathf.Min(_boundaryEntryBestEntranceDistance, entranceDistance);
             _boundaryEntryLastProgressAt = Time.time;
-            return;
+            return false;
         }
 
         if (entranceDistance <= BoundaryEntryFailsafeMinEntranceDistance)
         {
             // At the door. The crossing flow owns it from here; a sealed gate stays sealed.
             _boundaryEntryLastProgressAt = Time.time;
-            return;
+            return false;
         }
 
         float heldFor = Time.time - _boundaryEntryLastProgressAt;
         if (heldFor < BoundaryEntryFailsafeSeconds || Time.time < _nextBoundaryEntryFailsafeRetryAt)
-            return;
+            return false;
 
-        if (!TryPickBoundaryEntryFailsafeEntrance(isOutside, out EntranceTeleport entrance, out Vector3 arrivalPoint))
+        if (!TryPickBoundaryEntryFailsafeEntrance(isOutside, out EntranceTeleport entrance))
         {
             _nextBoundaryEntryFailsafeRetryAt = Time.time + BoundaryEntryFailsafeRetrySeconds;
-            return;
+            return false;
         }
 
-        if (IsPositionObservedByAnyLivingPlayer(transform.position) ||
-            IsPositionObservedByAnyLivingPlayer(arrivalPoint))
+        const string failsafeReason = "boundary-entry failsafe (#317)";
+        if (!TryResolveSmartEntranceLanding(entrance, failsafeReason, out Vector3 landing))
+        {
+            _nextBoundaryEntryFailsafeRetryAt = Time.time + BoundaryEntryFailsafeRetrySeconds;
+            return false;
+        }
+
+        // With portals on he leaves and arrives through rings, seen or unseen, and the fire-escape landing is
+        // the relocation's fall-back landing. Refused, it asks again next AI interval with no retry timer:
+        // the pre-flight near the victim only advances while it is asked within PlacementRetrySeconds.
+        if (PortalsEnabled)
+        {
+            if (!TryBeginPortalRelocation(BundyPortalReason.BoundaryFailsafe, landing))
+                return false;
+
+            LogWarning(
+                "[BundyPursuitStall] boundary-entry failsafe portal relocation began: no progress toward any " +
+                $"entrance for {heldFor:F0}s, entranceId={entrance.entranceId}, landing={FormatVector(landing)}.");
+            ResetBoundaryEntryFailsafe();
+            ClearBlockedEntranceFallback();
+            return true;
+        }
+
+        bool originObserved = IsPositionObservedByAnyLivingPlayer(transform.position);
+        bool landingObserved = !originObserved && IsPositionObservedByAnyLivingPlayer(landing);
+        if (!BundyUnseenWarpPolicy.MayWarp(originObserved, landingObserved))
         {
             _nextBoundaryEntryFailsafeRetryAt = Time.time + BoundaryEntryFailsafeRetrySeconds;
             if (Time.time >= _nextBoundaryEntryFailsafeLogAt)
@@ -1370,10 +1855,11 @@ public abstract partial class BundyAIBase
                 _nextBoundaryEntryFailsafeLogAt = Time.time + BlockedEntranceFallbackLogIntervalSeconds;
                 LogWarning(
                     "[BundyPursuitStall] boundary-entry failsafe due but deferred (observed): " +
-                    $"heldFor={heldFor:F0}s, entranceId={entrance.entranceId}, retrying every " +
-                    $"{BoundaryEntryFailsafeRetrySeconds:F0}s until unseen.");
+                    $"heldFor={heldFor:F0}s, entranceId={entrance.entranceId}, " +
+                    $"observed={(originObserved ? "origin" : "landing")}, landing={FormatVector(landing)}, " +
+                    $"retrying every {BoundaryEntryFailsafeRetrySeconds:F0}s until unseen.");
             }
-            return;
+            return false;
         }
 
         LogWarning(
@@ -1381,10 +1867,10 @@ public abstract partial class BundyAIBase
             $"{heldFor:F0}s (best={_boundaryEntryBestEntranceDistance:F1}m, now={entranceDistance:F1}m), " +
             $"state={_strangerPerceptionState.ToString().ToUpperInvariant()}, " +
             $"direction={(isOutside ? "outside-to-inside" : "inside-to-outside")}, " +
-            $"entranceId={entrance.entranceId}, arrival={FormatVector(arrivalPoint)}, " +
+            $"entranceId={entrance.entranceId}, arrival={FormatVector(landing)}, " +
             $"agent={DescribeAgentDriveState()}, entranceRoute={DescribeEntranceRouteRejections()}.");
 
-        if (TryUseSmartEntranceTeleport(entrance, "boundary-entry failsafe (#317)"))
+        if (CommitSmartEntranceTeleport(entrance, landing, failsafeReason))
         {
             ResetBoundaryEntryFailsafe();
             ClearBlockedEntranceFallback();
@@ -1393,6 +1879,8 @@ public abstract partial class BundyAIBase
         {
             _nextBoundaryEntryFailsafeRetryAt = Time.time + BoundaryEntryFailsafeRetrySeconds;
         }
+
+        return false;
     }
 
     private void ResetBoundaryEntryFailsafe()
@@ -1404,12 +1892,11 @@ public abstract partial class BundyAIBase
 
     // Fire escapes first (entranceId != 0), per the approved design -- an off-screen fire-escape entry
     // reads as flanking rather than cheating -- then the main door. A candidate must resolve its exit
-    // script here: the arrival point feeds the observer fairness check BEFORE the teleport primitive
-    // runs, so an unresolvable exit disqualifies rather than surprising TryUseSmartEntranceTeleport.
-    private bool TryPickBoundaryEntryFailsafeEntrance(bool wantEnter, out EntranceTeleport entrance, out Vector3 arrivalPoint)
+    // script here, so an unresolvable exit disqualifies it instead of failing the landing resolve that
+    // feeds the observer fairness check after it was picked.
+    private bool TryPickBoundaryEntryFailsafeEntrance(bool wantEnter, out EntranceTeleport entrance)
     {
         entrance = null;
-        arrivalPoint = Vector3.zero;
         EntranceTeleport[] entrances = GetCachedEntranceTeleports();
         if (entrances == null || entrances.Length == 0)
             return false;
@@ -1441,37 +1928,46 @@ public abstract partial class BundyAIBase
 
             bestScore = score;
             entrance = candidate;
-            arrivalPoint = GetEntrancePoint(candidate.exitScript);
         }
 
         return entrance != null;
     }
 
-    // Same observer test the far-sprint gate uses: eye-cone LOS from every living player, range
-    // stretched to the actual separation so a long clear sightline still counts as observed.
-    private bool IsPositionObservedByAnyLivingPlayer(Vector3 position)
+    // The unseen-warp observer test (#317, #1702 D1): eye-cone LOS from every living player, range
+    // stretched to the actual separation so a long clear sightline still counts as observed. The ground
+    // point itself is never the target -- the eye-to-point line can be stopped by the floor it stands on
+    // while his body is in plain view -- so each player is tested against two points above it
+    // (BundyUnseenWarpPolicy heights); either one seen counts as observed.
+    private bool IsPositionObservedByAnyLivingPlayer(Vector3 groundPosition)
     {
         PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
         if (players == null)
             return false;
 
+        Vector3 lowSample = groundPosition + Vector3.up * BundyUnseenWarpPolicy.ObserverLowSampleHeight;
+        Vector3 highSample = groundPosition + Vector3.up * BundyUnseenWarpPolicy.ObserverHighSampleHeight;
         foreach (PlayerControllerB player in players)
         {
             if (!IsLivingPlayer(player))
                 continue;
 
-            float distance = Vector3.Distance(position, player.transform.position);
-            if (player.HasLineOfSightToPosition(
-                    position,
-                    BoundaryEntryFailsafeObserverConeDegrees,
-                    Mathf.CeilToInt(distance + 5f),
-                    -1f))
-            {
+            if (IsObserverSampleSeenBy(player, lowSample) || IsObserverSampleSeenBy(player, highSample))
                 return true;
-            }
         }
 
         return false;
+    }
+
+    private static bool IsObserverSampleSeenBy(PlayerControllerB player, Vector3 sample)
+    {
+        // A11-F3: include close-proximity awareness (4.5m) so Bundy cannot vanish or materialize
+        // right behind a player's back while facing away.
+        float distance = Vector3.Distance(sample, player.transform.position);
+        return player.HasLineOfSightToPosition(
+            sample,
+            BoundaryEntryFailsafeObserverConeDegrees,
+            Mathf.CeilToInt(distance + 5f),
+            4.5f);
     }
 
     private bool HasSearchNodeCandidateNear(Vector3 searchStart, float radius)
@@ -1512,51 +2008,6 @@ public abstract partial class BundyAIBase
         _pursuitSearch.startedSearchAtSelf = false;
     }
 
-    private bool TryHandleBlockedPursuitTarget(PlayerControllerB target, Vector3 desiredDestination)
-    {
-        if (!IsLivingPlayer(target) || !AgentReadyForMovement() || IsActionLocked())
-            return false;
-
-        TrackBlockedPursuitTarget(target);
-        bool visible = HasLineOfSightToPlayer(target, Mathf.Max(18f, Vector3.Distance(transform.position, target.transform.position) + 2f));
-
-        if (visible && BlockedTargetTauntsEnabled && creatureAnimator != null && Time.time >= _nextBlockedTargetTauntAt)
-        {
-            _nextBlockedTargetTauntAt = Time.time + BlockedTargetTauntCooldownSeconds;
-            _nextBlockedTargetHideAt = Mathf.Max(_nextBlockedTargetHideAt, Time.time + 1.2f);
-            StopMovement();
-            FaceActionPoint(target.transform.position);
-            PlayEmote(TauntEmoteIndex);
-            LogInfo(
-                $"Blocked target response: taunt; target={PlayerLabel(target)}, " +
-                $"blockedFor={Time.time - _blockedPursuitStartedAt:F1}s, desired={FormatVector(desiredDestination)}.");
-            return true;
-        }
-
-        if (BlockedTargetHideEnabled &&
-            Time.time >= _nextBlockedTargetHideAt &&
-            TryFindBlockedTargetHideDestination(target, out Vector3 hideDestination))
-        {
-            _nextBlockedTargetHideAt = Time.time + BlockedTargetHideCooldownSeconds;
-            MoveToBlockedTargetHideDestination(target, hideDestination);
-            return true;
-        }
-
-        StopMovement();
-        FaceActionPoint(target.transform.position);
-        SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
-
-        if (Time.time >= _nextBlockedTargetLogAt)
-        {
-            _nextBlockedTargetLogAt = Time.time + BlockedTargetLogIntervalSeconds;
-            LogInfo(
-                $"Blocked target response: holding; target={PlayerLabel(target)}, visible={visible}, " +
-                $"blockedFor={Time.time - _blockedPursuitStartedAt:F1}s, desired={FormatVector(desiredDestination)}.");
-        }
-
-        return true;
-    }
-
     private void TrackBlockedPursuitTarget(PlayerControllerB target)
     {
         if (_blockedPursuitTarget == target)
@@ -1564,9 +2015,10 @@ public abstract partial class BundyAIBase
 
         _blockedPursuitTarget = target;
         _blockedPursuitStartedAt = Time.time;
-        _nextBlockedTargetTauntAt = 0f;
-        _nextBlockedTargetHideAt = 0f;
-        _nextBlockedTargetLogAt = 0f;
+        _blockedPursuitLastTickAt = Time.time;
+        _blockedPursuitEpisodeSameSide = IsBlockedPursuitTargetSameSide(target);
+        // A new target is a new episode; a half-done warp sweep was measured toward someone else.
+        ResetBlockedPursuitEscalation();
     }
 
     private void ClearBlockedPursuitTarget(PlayerControllerB target)
@@ -1574,140 +2026,9 @@ public abstract partial class BundyAIBase
         if (_blockedPursuitTarget != null && (_blockedPursuitTarget == target || !IsLivingPlayer(_blockedPursuitTarget)))
         {
             _blockedPursuitTarget = null;
-            // The sliced cover search only restarts when the target changes, so leaving a half-swept
-            // cursor behind would let a later block on the SAME player resume a sweep whose "away"
-            // direction and running best were computed from where Bundy stood minutes ago.
-            AbandonBlockedTargetHideSearch();
+            // A real re-path ends the episode, warp sweep and retry timers with it.
+            ResetBlockedPursuitEscalation();
         }
-    }
-
-    private void AbandonBlockedTargetHideSearch()
-    {
-        _hideSearchCursor = -1;
-        _hideSearchTarget = null;
-        _hideSearchBest = transform.position;
-        _hideSearchBestCost = float.PositiveInfinity;
-        _hideSearchFound = false;
-    }
-
-    // WP-A5: the cover search evaluated all 32 candidates in one frame, each one a
-    // NavMesh.SamplePosition, a full NavMesh.CalculatePath and a Physics raycast. The consumer
-    // (TryHandleBlockedPursuitTarget) treats a false result as "hold position and face the target",
-    // which is what Bundy does anyway while a target is unreachable, so the search can take a few
-    // frames: it now evaluates HideSearchCandidatesPerFrame candidates per call and returns false
-    // until the sweep is finished. The candidate set, the cost function and the winner are unchanged.
-    private const int HideSearchCandidatesPerFrame = 8;
-    private static readonly float[] HideSearchDistances = { 3.5f, 5.5f, 7.5f, 10f };
-    private static readonly float[] HideSearchAngles = { 0f, 45f, -45f, 90f, -90f, 135f, -135f, 180f };
-    private PlayerControllerB _hideSearchTarget;
-    private int _hideSearchCursor = -1;
-    private Vector3 _hideSearchAway;
-    private Vector3 _hideSearchBest;
-    private float _hideSearchBestCost;
-    private bool _hideSearchFound;
-
-    private bool TryFindBlockedTargetHideDestination(PlayerControllerB target, out Vector3 destination)
-    {
-        destination = transform.position;
-        if (!IsLivingPlayer(target) || agent == null || !agent.enabled || !agent.isOnNavMesh)
-        {
-            AbandonBlockedTargetHideSearch();
-            return false;
-        }
-
-        int candidateTotal = HideSearchDistances.Length * HideSearchAngles.Length;
-        if (_hideSearchCursor < 0 || _hideSearchTarget != target)
-        {
-            Vector3 away = transform.position - target.transform.position;
-            away.y = 0f;
-            if (away.sqrMagnitude < 0.001f)
-                away = -target.transform.forward;
-            away.y = 0f;
-            if (away.sqrMagnitude < 0.001f)
-                away = -transform.forward;
-            away.y = 0f;
-            if (away.sqrMagnitude < 0.001f)
-                away = Vector3.back;
-            away.Normalize();
-
-            _hideSearchTarget = target;
-            _hideSearchAway = away;
-            _hideSearchCursor = 0;
-            _hideSearchBest = transform.position;
-            _hideSearchBestCost = float.PositiveInfinity;
-            _hideSearchFound = false;
-        }
-
-        Vector3 playerEye = target.transform.position + Vector3.up * 1.45f;
-        int evaluated = 0;
-        while (_hideSearchCursor < candidateTotal && evaluated < HideSearchCandidatesPerFrame)
-        {
-            int index = _hideSearchCursor++;
-            evaluated++;
-            int d = index / HideSearchAngles.Length;
-            int a = index % HideSearchAngles.Length;
-
-            Vector3 direction = Quaternion.Euler(0f, HideSearchAngles[a], 0f) * _hideSearchAway;
-            Vector3 candidate = transform.position + direction * HideSearchDistances[d];
-            if (!NavMesh.SamplePosition(candidate, out NavMeshHit sample, NavigationObstacleMaxSampleDistance, NavMesh.AllAreas))
-                continue;
-
-            if (!TryCalculateCompletePath(sample.position, out NavMeshPath path))
-                continue;
-
-            float pathLength = EstimatePathLength(path);
-            if (pathLength < 0.5f)
-                continue;
-
-            bool visibleFromPlayer = HasClearWorldLine(playerEye, sample.position + Vector3.up * 1.15f, target);
-            float distanceFromTarget = Vector3.Distance(sample.position, target.transform.position);
-            float cost = pathLength * 0.35f - distanceFromTarget * 0.12f + (visibleFromPlayer ? 20f : 0f);
-            if (cost >= _hideSearchBestCost)
-                continue;
-
-            _hideSearchBestCost = cost;
-            _hideSearchBest = sample.position;
-            _hideSearchFound = true;
-        }
-
-        if (_hideSearchCursor < candidateTotal)
-            return false;
-
-        Vector3 result = _hideSearchBest;
-        bool found = _hideSearchFound;
-        AbandonBlockedTargetHideSearch();
-        destination = result;
-        return found;
-    }
-
-    private void MoveToBlockedTargetHideDestination(PlayerControllerB target, Vector3 destination)
-    {
-        if (!AgentReadyForMovement())
-            return;
-
-        float distance = Vector3.Distance(transform.position, destination);
-        if (distance <= StopDistance)
-            return;
-
-        bool running = distance > RunThreshold;
-        ApplyGaitSpeed(running);
-        agent.angularSpeed = AgentAngularSpeedDegrees;
-        agent.acceleration = Mathf.Max(agent.acceleration, AgentAcceleration);
-        agent.updateRotation = true;
-        agent.stoppingDistance = StopDistance;
-        agent.isStopped = false;
-
-        movingTowardsTargetPlayer = false;
-        moveTowardsDestination = true;
-        RecordPursuitDestination(destination, "blocked-hide", "target unreachable; taking cover");
-        SetDestinationToPosition(destination);
-        HoldLocomotionIntent(0.4f);
-        SetLocalBehaviourState(BehaviourStateTracking);
-        SetMotionStateIfChanged(running ? BundyAnimatorParams.MotionRun : BundyAnimatorParams.MotionWalk);
-
-        LogInfo(
-            $"Blocked target response: moving to cover; target={PlayerLabel(target)}, " +
-            $"destination={FormatVector(destination)}, distance={distance:F1}m.");
     }
 
     private static readonly RaycastHit[] WorldLineHitBuffer = new RaycastHit[64];
@@ -1776,6 +2097,15 @@ public abstract partial class BundyAIBase
         // Release first, decide second. Root motion, the special-animation flags and the agent flags
         // belong to the action that just ended no matter what pursuit chooses to do next.
         UnlockAgentForMovement("action resume");
+        if (_isAfterlifePossessed)
+        {
+            if (agent != null && agent.enabled)
+            {
+                agent.stoppingDistance = 0.05f;
+                agent.autoBraking = false;
+            }
+            return;
+        }
 
         PlayerControllerB huntTarget = GetCurrentHuntTarget();
         if (!IsReachableHuntTarget(huntTarget))
@@ -1846,20 +2176,7 @@ public abstract partial class BundyAIBase
             return;
         }
 
-        // #300 instrumentation: the two Tier-1 candidates inside RecoverMovement get their own scopes so
-        // one run separates them instead of leaving the whole 235-276ms plateau on the parent bracket.
-        long huntDistanceTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-        float distance;
-        try
-        {
-            distance = GetCurrentHuntDistance(huntTarget);
-        }
-        finally
-        {
-            BundyRuntimePerformanceDiagnostics.End(
-                BundyRuntimeStep.HuntDistance,
-                huntDistanceTimingStarted);
-        }
+        float distance = GetCurrentHuntDistance(huntTarget);
 
         if (distance <= StopDistance + 0.25f)
         {
@@ -1877,11 +2194,33 @@ public abstract partial class BundyAIBase
         bool rotationLocked = !agent.updateRotation && !ManualPursuitControlsAgentRotation;
         bool agentLocked = agent.isStopped || !agent.updatePosition || rotationLocked;
         bool agentDesynced = (agent.nextPosition - transform.position).sqrMagnitude > 1f;
+        // #1746 SP5: a fresh hold or Blocked resolution parks the agent ON PURPOSE (HoldAgentWithoutReset
+        // or StopMovement). In Test 3 the pursuit re-parked him in the finisher's own exit frame, after
+        // ResumeMovementAfterAction had released him, because the target had no path; this branch then
+        // called that a BUG SIGNAL after every finisher (isStopped=True, updatePosition=True,
+        // desynced=False, sinceActionExit=0.00s), unlocked him and re-resolved into the same park. The
+        // freshness window is the SEARCH roam watchdog's (Perception.cs). Only isStopped is the pursuit's
+        // to set: a held updatePosition or rotation, a desync, or a stale or non-hold resolution still
+        // falls through to the recovery and its classification below. ResetMovementProgressTracker also
+        // abandons any sliced sweep (#300).
+        if (BundyBlockedPursuitPolicy.IsDeliberatePursuitPark(
+                IsPursuitHoldResolution(_lastPursuitResolution),
+                Time.time - _lastPursuitResolutionAt,
+                Mathf.Max(1f, AIIntervalTime * 3f),
+                agent.isStopped,
+                agent.updatePosition,
+                rotationLocked,
+                agentDesynced))
+        {
+            ResetMovementProgressTracker();
+            return;
+        }
+
         // #300 B1: a held or desynced agent short-circuits past TryRecoverStuckMovement into the unlock
         // branch below, which IS a recovery -- so any sliced sweep in flight is superseded, not paused.
         if (agentLocked || agentDesynced)
             CancelStuckRecoverySearch();
-        else if (!TryRecoverStuckMovementTimed(huntTarget))
+        else if (!TryRecoverStuckMovement(huntTarget))
             return;
 
         if (agentLocked || agentDesynced)
@@ -1942,18 +2281,8 @@ public abstract partial class BundyAIBase
         return CountLivingPlayersNear(transform.position, MovementRecoveryActivePlayerRange) <= 0;
     }
 
-    private bool TryRecoverStuckMovementTimed(PlayerControllerB huntTarget)
-    {
-        long timingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-        try
-        {
-            return TryRecoverStuckMovement(huntTarget);
-        }
-        finally
-        {
-            BundyRuntimePerformanceDiagnostics.End(BundyRuntimeStep.StuckRecovery, timingStarted);
-        }
-    }
+    private float _nextStuckAiNodeWarpDeferredLogAt;
+    private float _nextStuckPortalRequestAt;
 
     private bool TryRecoverStuckMovement(PlayerControllerB huntTarget)
     {
@@ -2059,6 +2388,13 @@ public abstract partial class BundyAIBase
         if (outcome == StuckRecoverySearchOutcome.Pending)
             return false;
 
+        // With portals on, the warp's node is the fall-back landing of a portal relocation, seen or unseen.
+        // Refused, the finished sweep is left standing so it answers Warped with the same node again, because
+        // the pre-flight near the victim only advances while it is asked within PlacementRetrySeconds.
+        bool portalRelocation = outcome == StuckRecoverySearchOutcome.Warped && PortalsEnabled;
+        if (portalRelocation && !TryBeginStuckPortalRelocation(huntTarget, searchResult))
+            return false;
+
         CancelStuckRecoverySearch();
         _nextStuckRecoveryAt = Time.time + MovementStuckRecoveryCooldownSeconds;
 
@@ -2068,7 +2404,6 @@ public abstract partial class BundyAIBase
             agent.isStopped = false;
             movingTowardsTargetPlayer = false;
             moveTowardsDestination = true;
-            RecordPursuitDestination(searchResult, "recovery-ai-node", $"stuck {stuckFor:F1}s; watchdog reroute");
             SetDestinationToPosition(searchResult);
             HoldLocomotionIntent(0.45f);
             ResetMovementProgressTracker();
@@ -2078,9 +2413,26 @@ public abstract partial class BundyAIBase
             return true;
         }
 
-        if (outcome == StuckRecoverySearchOutcome.Warped &&
+        if (portalRelocation)
+        {
+            // The relocation ends the blocked episode, as the warp below does; the sequence owns him now.
+            if (IsLivingPlayer(huntTarget))
+                ClearBlockedPursuitTarget(huntTarget);
+            LogMovementRecoveryWarning(
+                $"Movement watchdog began a stuck AI-node portal relocation; target={PlayerLabel(huntTarget)}, " +
+                $"stuckFor={stuckFor:F1}s, mode={searchMode}, landing={FormatVector(searchResult)}.");
+            return true;
+        }
+
+        bool warpDeferred = outcome == StuckRecoverySearchOutcome.Warped &&
+            !IsStuckAiNodeWarpUnseen(huntTarget, searchResult, stuckFor, searchMode);
+        if (outcome == StuckRecoverySearchOutcome.Warped && !warpDeferred &&
             TryWarpAgentToNavPosition(searchResult, $"stuck AI-node recovery/{searchMode}"))
         {
+            // #1746 SP5: the warp ends the blocked episode, so the nested resolve below cannot run the
+            // blocked-pursuit warp in the same frame (a second hop right after this one).
+            if (IsLivingPlayer(huntTarget))
+                ClearBlockedPursuitTarget(huntTarget);
             UpdateMovementDestination(huntTarget);
             return true;
         }
@@ -2088,11 +2440,66 @@ public abstract partial class BundyAIBase
         agent.ResetPath();
         agent.isStopped = false;
         UpdateMovementDestination(huntTarget);
-        ResetMovementProgressTracker();
+        if (warpDeferred)
+        {
+            // #1702 D1: an observed warp keeps the stall clock, so the next sweep after the cooldown opens
+            // past MovementStuckWarpAfterSeconds and re-tests observation. Only the progress anchor moves
+            // here, as the reset would have moved it: 0.18m of real progress from where he stands now
+            // still rolls the clock, and a sidestep or reroute still resets it.
+            _lastMovementProgressPosition = transform.position;
+        }
+        else
+        {
+            ResetMovementProgressTracker();
+        }
         LogMovementRecoveryWarning(
             $"Movement watchdog refreshed Bundy's path after stalled movement; " +
             $"target={PlayerLabel(huntTarget)}, stuckFor={stuckFor:F1}s.");
         return true;
+    }
+
+    // The watchdog runs every frame, so the standing sweep asks at most once per AI interval, and only for the
+    // hunt target it scored its node for.
+    private bool TryBeginStuckPortalRelocation(PlayerControllerB huntTarget, Vector3 landing)
+    {
+        if (_stuckRecoverySearchHuntTarget != huntTarget)
+        {
+            CancelStuckRecoverySearch();
+            return false;
+        }
+
+        if (Time.time < _nextStuckPortalRequestAt)
+            return false;
+
+        _nextStuckPortalRequestAt = Time.time + AIIntervalTime;
+        return TryBeginPortalRelocation(BundyPortalReason.StuckNodeWarp, landing);
+    }
+
+    // #1702 D1: the AI-node warp is a long-range teleport (the cheapest node on the target's side, no
+    // distance cap), so it obeys the same unseen rule as the #317 failsafe: where he stands and where he
+    // lands must both be unobserved. An observed warp gets the same path refresh as a failed warp but
+    // keeps the stall clock (see the caller), so the sidestep and reroute tiers keep running and the
+    // next sweep after MovementStuckRecoveryCooldownSeconds reopens the warp stage and tests again.
+    private bool IsStuckAiNodeWarpUnseen(PlayerControllerB huntTarget, Vector3 landing, float stuckFor, string searchMode)
+    {
+        // A11-F3: enforce the same minimum player distance as TryBlockedPursuitWarp so stuck AI-node
+        // warps cannot materialize next to a living player.
+        bool landingTooClose = CountLivingPlayersNear(landing, BlockedPursuitWarpMinPlayerDistance) > 0;
+        bool originObserved = IsPositionObservedByAnyLivingPlayer(transform.position);
+        bool landingObserved = !originObserved && (landingTooClose || IsPositionObservedByAnyLivingPlayer(landing));
+        if (BundyUnseenWarpPolicy.MayWarp(originObserved, landingObserved))
+            return true;
+
+        if (Time.time >= _nextStuckAiNodeWarpDeferredLogAt)
+        {
+            _nextStuckAiNodeWarpDeferredLogAt = Time.time + BlockedEntranceFallbackLogIntervalSeconds;
+            LogWarning(
+                "[BundyPursuitStall] stuck AI-node warp deferred (observed): " +
+                $"stuckFor={stuckFor:F1}s, mode={searchMode}, target={PlayerLabel(huntTarget)}, " +
+                $"observed={(originObserved ? "origin" : "landing")}, landing={FormatVector(landing)}.");
+        }
+
+        return false;
     }
 
     // #306: "the agent wants to move and isn't". desiredVelocity is what the steering solver asked for
@@ -2178,7 +2585,6 @@ public abstract partial class BundyAIBase
         agent.isStopped = false;
         movingTowardsTargetPlayer = false;
         moveTowardsDestination = true;
-        RecordPursuitDestination(best, "recovery-sidestep", $"stuck {stuckFor:F1}s; local sidestep");
         SetDestinationToPosition(best);
         HoldLocomotionIntent(MovementSidestepHoldSeconds);
         _movementSidestepHoldUntil = Time.time + MovementSidestepHoldSeconds;
@@ -2255,6 +2661,7 @@ public abstract partial class BundyAIBase
         if (!UsesManualTargetFacing)
             agent.updateRotation = !ManualPursuitControlsAgentRotation;
         agent.stoppingDistance = StopDistance;
+        agent.autoBraking = true;
         agent.angularSpeed = AgentAngularSpeedDegrees;
         agent.acceleration = Mathf.Max(agent.acceleration, AgentAcceleration);
 
@@ -2262,7 +2669,10 @@ public abstract partial class BundyAIBase
             return;
 
         if ((agent.nextPosition - transform.position).sqrMagnitude > 0.25f)
+        {
             agent.Warp(transform.position);
+            ResetDirectionalLocomotionSmoothing();
+        }
 
         agent.ResetPath();
         agent.isStopped = false;
@@ -2485,9 +2895,7 @@ public abstract partial class BundyAIBase
     //   - it must put the waypoint further than StopDistance away, or he "arrives" every tick and the
     //     Walk->Idle->Walk flip is back;
     //   - it is capped (CombatManeuverArcStepDegrees) so the destination sweeps the orbit smoothly.
-    // Both keep the per-tick destination step to roughly his travel in one AI interval, which is well
-    // under the 2 m [BundyMoveAuth] change threshold, and the source stays whatever the resolver
-    // picks — so re-issuing does not spam the authority log.
+    // Both keep the per-tick destination step to roughly his travel in one AI interval.
     private bool TryBuildCircleArcWaypoint(
         PlayerControllerB target,
         bool circleLeft,

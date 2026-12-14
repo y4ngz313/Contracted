@@ -68,10 +68,14 @@ namespace Y4NGZCompany.Escalations.Congregation
     }
 
     /// <summary>#1336 S3: one Seraphim's Update/LateUpdate cost over a 10 s window, written as a
-    /// single [MoonContracts.Timing] line so a playtest log shows where the frame went.</summary>
+    /// single [MoonContracts.Timing] line so a playtest log shows where the frame went.
+    /// #1405: the window samples and reports only while <see cref="BeginFrame"/> was last told
+    /// Performance Timing Logging is on; every counter is dropped while it is off, and switching
+    /// off discards the partial window so switching on later never reports stale data.</summary>
     internal sealed class SeraphimFrameCostWindow
     {
         private readonly double _ticksPerSecond;
+        private bool _sampling;
         private bool _started;
         private double _windowStart;
         private double _lastFrameTime;
@@ -92,11 +96,29 @@ namespace Y4NGZCompany.Escalations.Congregation
             _ticksPerSecond = ticksPerSecond > 0 ? ticksPerSecond : 1;
         }
 
+        /// <summary>True while the last <see cref="BeginFrame"/> saw the switch on. The caller
+        /// stamps timestamps and records into the window only then.</summary>
+        internal bool Sampling => _sampling;
+
+        /// <summary>Called once per frame with the switch's current value. Returns whether this
+        /// frame is sampled. Off drops the partial window, so the next on starts a fresh one.</summary>
+        internal bool BeginFrame(bool timingEnabled)
+        {
+            if (!timingEnabled && _sampling)
+                Discard();
+
+            _sampling = timingEnabled;
+            return timingEnabled;
+        }
+
         /// <summary>Seconds from the window's start to the last frame <see cref="IsDue"/> saw.</summary>
         internal double ElapsedSeconds => _started ? _lastFrameTime - _windowStart : 0.0;
 
         internal void AddFrame(long totalTicks, long baseTicks, long visualTicks, long serverTicks)
         {
+            if (!_sampling)
+                return;
+
             _frames++;
             _totalTicks += totalTicks;
             if (totalTicks > _maxTicks)
@@ -108,28 +130,38 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         internal void AddLateUpdate(long ticks)
         {
-            _lateTicks += ticks;
+            if (_sampling)
+                _lateTicks += ticks;
         }
 
         internal void AddAuraUpdate(int segments)
         {
+            if (!_sampling)
+                return;
+
             _auraUpdates++;
             _auraSegments += segments;
         }
 
         internal void AddAuraCulledFrame()
         {
-            _auraCulledFrames++;
+            if (_sampling)
+                _auraCulledFrames++;
         }
 
         internal void AddAgentToggle()
         {
-            _agentToggles++;
+            if (_sampling)
+                _agentToggles++;
         }
 
-        /// <summary>Called once per frame; the first call starts the window.</summary>
+        /// <summary>Called once per sampled frame; the first call starts the window. Never due
+        /// while the switch is off.</summary>
         internal bool IsDue(double nowSeconds)
         {
+            if (!_sampling)
+                return false;
+
             if (!_started)
             {
                 _started = true;
@@ -140,9 +172,11 @@ namespace Y4NGZCompany.Escalations.Congregation
             return nowSeconds - _windowStart >= SeraphimFrameBudget.SamplerWindowSeconds;
         }
 
-        internal bool IsFinalFlushDue()
+        /// <summary>A despawn flushes the last partial window only with the switch on and when it
+        /// is long enough to average.</summary>
+        internal bool IsFinalFlushDue(bool timingEnabled)
         {
-            return ElapsedSeconds >= SeraphimFrameBudget.FinalFlushMinimumSeconds;
+            return timingEnabled && ElapsedSeconds >= SeraphimFrameBudget.FinalFlushMinimumSeconds;
         }
 
         /// <summary>Formats the window and starts the next one at the last frame's time.</summary>
@@ -176,9 +210,22 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         internal void Reset(double nowSeconds)
         {
+            ClearCounters();
             _started = true;
             _windowStart = nowSeconds;
             _lastFrameTime = nowSeconds;
+        }
+
+        /// <summary>Drops the partial window and leaves it unstarted, so the next
+        /// <see cref="IsDue"/> opens a new one.</summary>
+        private void Discard()
+        {
+            ClearCounters();
+            _started = false;
+        }
+
+        private void ClearCounters()
+        {
             _frames = 0;
             _totalTicks = 0;
             _maxTicks = 0;

@@ -1,141 +1,34 @@
-using System;
-using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
-using UnityEngine.AI;
 
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Facility.Interior
 {
     internal static class InteriorInjectionService
     {
-        private static bool _debugSpawnAttempted;
-        private static NetworkObject _debugSpawnedObject;
-
-        internal static void ResetRunState()
-        {
-            _debugSpawnAttempted = false;
-            _debugSpawnedObject = null;
-        }
-
-        internal static void UpdateRuntime()
-        {
-            if (!ContractsBootstrap.InteriorInjectionDebugEnabled.Value)
-                return;
-            if (MoonContractState.GetCurrentContract() == MoonContractType.ShadowRaid)
-                return;
-            if (_debugSpawnAttempted || _debugSpawnedObject != null)
-                return;
-
-            MoonContractType currentContract = MoonContractState.GetCurrentContract();
-            string prefabName = ContractsBootstrap.InteriorInjectionDebugPrefabName.Value;
-            if (IsContractOwnedDebugPrefabBlocked(prefabName, currentContract))
-            {
-                _debugSpawnAttempted = true;
-                ContractsBootstrap.Log?.LogWarning(
-                    $"[MoonContracts] Interior injection debug spawn for '{prefabName}' was blocked because the current contract is {currentContract}.");
-                return;
-            }
-
-            var round = RoundManager.Instance;
-            var start = StartOfRound.Instance;
-            if (round == null || start == null || !round.IsServer || !start.shipHasLanded || start.inShipPhase || start.shipIsLeaving)
-                return;
-
-            _debugSpawnAttempted = true;
-
-            if (!TrySpawnBundledPrefabInPrimaryRoom(
-                    ContractsBootstrap.InteriorInjectionDebugPrefabName.Value,
-                    out _debugSpawnedObject,
-                    out _,
-                    out _))
-            {
-                _debugSpawnAttempted = false;
-            }
-        }
-
-        private static bool IsContractOwnedDebugPrefabBlocked(string assetName, MoonContractType currentContract)
-        {
-            if (string.IsNullOrWhiteSpace(assetName))
-                return false;
-
-            if (currentContract != MoonContractType.ShadowRaid && IsShadowRaidPrefabName(assetName))
-                return true;
-            if (currentContract != MoonContractType.Defuse && IsDefusePrefabName(assetName))
-                return true;
-
-            return false;
-        }
-
-        private static bool IsShadowRaidPrefabName(string assetName)
-        {
-            return MatchesConfiguredPrefab(assetName, ContractsBootstrap.ShadowRaidContainerPrefabName?.Value)
-                   || MatchesConfiguredPrefab(assetName, ContractsBootstrap.ShadowRaidRewardPrefabName?.Value)
-                   || MatchesConfiguredPrefab(assetName, ContractsBootstrap.ShadowRaidDrillPrefabName?.Value)
-                   || ContractConfigRules.NameMatches(assetName, "Shipping Container")
-                   || ContractConfigRules.NameMatches(assetName, "BlacksiteCargoCrate")
-                   || ContractConfigRules.NameMatches(assetName, "BreachDrill");
-        }
-
-        private static bool IsDefusePrefabName(string assetName)
-        {
-            return MatchesConfiguredPrefab(assetName, DefuseBalanceConfig.BombPrefabName)
-                   || ContractConfigRules.NameMatches(assetName, "DeadDrop")
-                   || ContractConfigRules.NameMatches(assetName, "BombPreview");
-        }
-
-        private static bool MatchesConfiguredPrefab(string assetName, string configuredName)
-        {
-            return !string.IsNullOrWhiteSpace(configuredName)
-                   && ContractConfigRules.NameMatches(assetName, configuredName);
-        }
-
-        internal static bool TrySpawnBundledPrefabInPrimaryRoom(
-            string assetName,
-            out NetworkObject spawnedObject,
-            out InteriorTileSelection selection,
-            out List<InteriorApproachAnchor> approaches)
-        {
-            spawnedObject = null;
-            approaches = null;
-            selection = default;
-
-            if (!InteriorAnchorService.TryGetPrimaryInteriorTile(out selection))
-                return false;
-
-            approaches = InteriorApproachDetector.FindApproaches(selection);
-            GameObject prefab = ContractAssetLoader.GetPreparedInteriorSupportPrefab(assetName);
-            if (prefab == null)
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Interior injection could not load bundled prefab '{assetName}'.");
-                return false;
-            }
-
-            Vector3 spawnPosition = selection.FloorPosition + Vector3.up * 0.05f;
-            if (NavMesh.SamplePosition(spawnPosition, out NavMeshHit hit, 4f, NavMesh.AllAreas))
-                spawnPosition = hit.position + Vector3.up * 0.05f;
-
-            if (!TrySpawnPrefabInstance(prefab, spawnPosition, selection.Rotation, out spawnedObject))
-                return false;
-
-            ContractsBootstrap.Log?.LogInfo(
-                $"[MoonContracts] Interior injection spawned '{assetName}' in '{selection.TileName}' at {FormatVector(spawnPosition)} with {approaches.Count} approach anchor(s): {string.Join(" | ", approaches.ConvertAll(FormatAnchorPosition))}.");
-            return true;
-        }
-
-        internal static bool TrySpawnPrefabInstance(GameObject prefab, Vector3 position, Quaternion rotation, out NetworkObject spawnedObject)
+        /// <summary>
+        /// Instantiates, activates, network-spawns and parents one prefab. #1498 B5: a caller that
+        /// times its spawn passes <paramref name="stepTimingNames"/> - instantiate (Awake included),
+        /// activate, NGO spawn (OnNetworkSpawn included) and parent, in that order - and each step
+        /// is recorded under its name into the enclosing timing collection.
+        /// </summary>
+        internal static bool TrySpawnPrefabInstance(GameObject prefab, Vector3 position, Quaternion rotation, out NetworkObject spawnedObject, string[] stepTimingNames = null)
         {
             spawnedObject = null;
             if (prefab == null)
                 return false;
 
+            long step = MoonContractTimingScope.Timestamp();
             GameObject instance = UnityEngine.Object.Instantiate(prefab, position, rotation);
+            RecordSpawnStep(stepTimingNames, 0, step);
             if (instance == null)
                 return false;
 
+            step = MoonContractTimingScope.Timestamp();
             if (!instance.activeSelf)
                 instance.SetActive(true);
+            RecordSpawnStep(stepTimingNames, 1, step);
 
             spawnedObject = instance.GetComponent<NetworkObject>();
             if (spawnedObject == null)
@@ -147,22 +40,34 @@ namespace Y4NGZCompany.Facility.Interior
 
             if (!spawnedObject.IsSpawned)
             {
-                spawnedObject.Spawn();
+                step = MoonContractTimingScope.Timestamp();
+                try
+                {
+                    spawnedObject.Spawn();
+                }
+                catch (System.Exception e)
+                {
+                    ContractsBootstrap.Log?.LogError(
+                        $"[MoonContracts] Interior injection network spawn failed for prefab '{prefab.name}': {e.GetType().Name}: {e.Message}");
+                    if (!spawnedObject.IsSpawned)
+                        UnityEngine.Object.Destroy(instance);
+                    spawnedObject = null;
+                    return false;
+                }
+                RecordSpawnStep(stepTimingNames, 2, step);
+                step = MoonContractTimingScope.Timestamp();
                 if (StartOfRound.Instance?.propsContainer != null)
                     spawnedObject.TrySetParent(StartOfRound.Instance.propsContainer);
+                RecordSpawnStep(stepTimingNames, 3, step);
             }
 
             return true;
         }
 
-        private static string FormatVector(Vector3 value)
+        private static void RecordSpawnStep(string[] stepTimingNames, int index, long startTicks)
         {
-            return $"{value.x:0.0},{value.y:0.0},{value.z:0.0}";
-        }
-
-        private static string FormatAnchorPosition(InteriorApproachAnchor anchor)
-        {
-            return $"{anchor.Source}@{FormatVector(anchor.Position)}";
+            if (stepTimingNames != null && index < stepTimingNames.Length)
+                MoonContractTimingScope.Record(stepTimingNames[index], startTicks);
         }
     }
 }

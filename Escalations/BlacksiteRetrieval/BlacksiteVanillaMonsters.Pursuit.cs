@@ -3,6 +3,7 @@ using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -106,9 +107,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             enemy.movingTowardsTargetPlayer = false;
             if (enemy.agent == null || !enemy.agent.enabled || !enemy.agent.isOnNavMesh || enemy.stunNormalizedTimer >= 0f) return;
+            using var timing = new MoonContractTimingScope("Blacksite.Monsters.Destination");
             if (!NavMesh.SamplePosition(position, out var nav, 1.5f, enemy.agent.areaMask) || Mathf.Abs(nav.position.y - position.y) > 1.5f) return;
             enemy.moveTowardsDestination = true;
-            enemy.SetDestinationToPosition(nav.position, checkForPath: true);
+            using (new MoonContractTimingScope("Blacksite.Monsters.PathSolve"))
+                enemy.SetDestinationToPosition(nav.position, checkForPath: true);
         }
         private static void TickPursuit(EnemyAI enemy, Pursuit state, float delta)
         {

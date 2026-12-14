@@ -17,17 +17,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // thresholds). A brisk walk that the velocity-driven animation blend reads as walking.
         internal const float WalkSpeed = 3.6f;
         // Matches the game's 55.9-degree native agent slope limit. A floor is not clutter
-        // merely because it is steeper than the old 45-degree landing probe cutoff.
+        // merely because it is steeper than a 45-degree landing probe cutoff.
         internal const float WalkableNormalY = .56f;
-        // #874 S6.2: the swept body radius, named. It was already the literal on the probe capsule
+        // The swept body radius, named. It is the literal on the probe capsule
         // and on the occupancy overlap below; naming it lets a planner that has to keep a standing
         // point out of a solid volume expand that volume by the same radius the sweep will use,
         // instead of repeating 0.32 in a second file where it could drift.
         internal const float BodyRadius = .32f;
-        // #874 S9.4: the swept body column, named. It was the literal on the probe capsule below and
+        // The swept body column, named. It is the literal on the probe capsule below and
         // is the one number that says "same storey by construction". The value lives on the
         // Unity-free BlacksiteWorldLadderColumn.BodyColumnMetres so the headless regressions can
-        // read it; the payload coupling's waypoint sample, S9.1's cabin-height bound and S9.5's
+        // read it; the payload coupling's waypoint sample, the cabin-height bound and the
         // report drop all resolve to that one constant.
         internal const float CapsuleHeight = BlacksiteWorldLadderColumn.BodyColumnMetres;
         // The lift TryStep gives its own ground ray, named so a planner probing for the ground a
@@ -35,7 +35,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float GroundProbeLift = .55f;
         private static readonly RaycastHit[] Hits = new RaycastHit[32];
         private static readonly Collider[] Overlaps = new Collider[32];
-        // #1170: the colliders standing in the body column ABOVE the climb band. Kept apart from
+        // The colliders standing in the body column ABOVE the climb band. Kept apart from
         // Hits and Overlaps because a step decision is taken while both of those are being iterated.
         private static readonly Collider[] BodyColumn = new Collider[32];
         private static CapsuleCollider _probe;
@@ -63,7 +63,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return true;
         }
         /// <summary>
-        /// #1170: true for a contact the actor walks ONTO rather than around. Five measured
+        /// True for a contact the actor walks ONTO rather than around. Five measured
         /// conditions, none of them a collider name and none of them the whole mesh's bounds:
         /// <list type="bullet">
         /// <item>the contact sits inside <see cref="StepClimb"/> above the destination foot;</item>
@@ -81,8 +81,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// buried inside a thick slab is not read as a step merely because the slab's top is within
         /// the climb the way a tread is.</item>
         /// </list>
-        /// Uses the collider's actual surfaces, not its whole mesh bounds. The old 0.2 m
-        /// penetration allowance refused Platform27's non-convex stair mesh with 0.4375 m
+        /// Uses the collider's actual surfaces, not its whole mesh bounds. A flat 0.2 m
+        /// penetration allowance would refuse Platform27's non-convex stair mesh with 0.4375 m
         /// rises over 0.5 m treads despite a complete navigation path.
         /// </summary>
         private static bool Steppable(Collider collider, Vector3 contact, Vector3 from, Vector3 to, int mask, ref int column)
@@ -113,7 +113,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             y = hit.point.y; return true;
         }
         /// <summary>
-        /// #978: a squadmate is not geometry a hand-driven step has to avoid. Members finishing the
+        /// A squadmate is not geometry a hand-driven step has to avoid. Members finishing the
         /// same lip drop walk onto the SAME published exit point, so the second one to
         /// arrive would be refused the spot by the first - and each of them in turn - with nothing in
         /// the world actually in the way. Any collider belonging to another Blacksite soldier answers
@@ -136,7 +136,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         internal static bool CanOccupy(Transform actor, Vector3 position, int mask, Predicate<Collider> ignore = null)
             => CanOccupy(actor, position, mask, out _, ignore);
-        // #873: names the collider that refuses the spot; a saturated query reports null.
+        // Names the collider that refuses the spot; a saturated query reports null.
         internal static bool CanOccupy(Transform actor, Vector3 position, int mask, out Collider blocker, Predicate<Collider> ignore = null)
         {
             blocker = null;
@@ -153,7 +153,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return true;
         }
         internal const float StepHeight = .32f;
-        // #1170: the band a step may cross, and the reason a stair stopped being a wall. The bound
+        // The band a step may cross, so a stair is not a wall. The bound
         // is the native navigation authority's own climb rather than a chosen number: the extracted
         // project's ProjectSettings/NavMeshAreas.asset carries radius 0.35, height 1, slope 55.9 and
         // climb 0.8 (tests/BlacksiteLandingCombatChecks/README.md), and WalkableNormalY above is
@@ -180,8 +180,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => TryStep(actor, target, step, mask, ignore, out next, out _);
         internal static bool TryStep(Transform actor, Vector3 target, float step, int mask, Predicate<Collider> ignore, out Vector3 next, out BlacksiteStepFailure failure)
             => TryStepFrom(actor, actor.position, target, step, mask, ignore, out next, out failure);
-        // #874 N5: the same step taken from a stated pose rather than the actor's own, so a planner
-        // can ask whether a walk would be refused before committing a body to it (ProbeWalk).
+        // The same step taken from a stated pose rather than the actor's own.
         private static bool TryStepFrom(Transform actor, Vector3 from, Vector3 target, float step, int mask, Predicate<Collider> ignore, out Vector3 next, out BlacksiteStepFailure failure)
         {
             next = Vector3.MoveTowards(from, new Vector3(target.x, from.y, target.z), Mathf.Min(step, MaxStride));
@@ -202,27 +201,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         // The longest single hand step TryStep takes, whatever step length it is handed.
         private const float MaxStride = .15f;
-        // #874 N5: a probe walk's budget. 64 strides is 9.6 m, four times the 2.4 m commit range a
-        // hand-stepped threshold starts from, so a probe that runs out is a walk nobody takes.
-        private const int MaxProbeStrides = 64;
-        /// <summary>
-        /// #874 N5: walk <paramref name="from"/> to <paramref name="target"/> with exactly the steps
-        /// <see cref="TryStep"/> would take - same stride, same supporting-ground rule, same swept
-        /// body - without moving anything, and report the first step that would be refused.
-        /// </summary>
-        internal static bool ProbeWalk(Transform actor, Vector3 from, Vector3 target, int mask, Predicate<Collider> ignore, out BlacksiteStepFailure failure)
-        {
-            failure = default;
-            Vector3 position = from;
-            for (int i = 0; i < MaxProbeStrides; i++)
-            {
-                float dx = target.x - position.x, dz = target.z - position.z;
-                if (dx * dx + dz * dz <= .0001f) return true;
-                if (!TryStepFrom(actor, position, target, MaxStride, mask, ignore, out position, out failure)) return false;
-            }
-            failure = new BlacksiteStepFailure { Reason = "probe walk exceeded its stride budget" };
-            return false;
-        }
         // A single first-hit downward ray takes only the topmost surface. When that surface is a
         // bevel or seam face in a non-convex deck mesh the step is refused outright, even though a
         // supported floor sits a centimetre behind it. Collect every hit instead and keep the

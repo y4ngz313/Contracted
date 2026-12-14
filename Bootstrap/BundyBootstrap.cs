@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -8,6 +7,7 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
 using Y4NGZCompany.Escalations.Bundy;
+using Y4NGZCompany.Experience.Scan;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using LethalLib.Modules;
 using Unity.Netcode;
@@ -18,14 +18,16 @@ namespace Y4NGZCompany.Bootstrap
 {
     public static class BundyPlugin
     {
-        internal const string BundleFilename = "bundy.bundle";
-        internal const string ChainsawPrefabName = "BundyChainsaw";
-
         internal static ManualLogSource Log;
         internal static BundyConfig ModConfig;
         internal static AssetBundle ModAssets;
         // Resolved via reflection by MoonEscalationState (The Stranger) — keep the field name stable.
         internal static EnemyType ChainsawEnemyType;
+
+        // The Stranger's scan node reads this header and carries no sub line. The ScanNodes
+        // native check reads both by reflection.
+        private const string StrangerScanHeader = "The Stranger";
+        private const string StrangerScanSubText = "";
 
         internal static void Initialize(
             ConfigFile config,
@@ -36,103 +38,47 @@ namespace Y4NGZCompany.Bootstrap
             Log = logger;
             Y4NGZCore.Diagnostics.ModuleLog.Bundy = logger;
 
-            // #374 / #612 task 1.4: forced-critical windows normally expire from the owning
+            // Forced-critical windows normally expire from the owning
             // Bundy's Update; the host outlives every Bundy instance, so this is the backstop
             // that frees a player whose Bundy died or despawned mid-window. Registered as the
-            // first thing this bootstrap does, matching the pre-split host's unconditional
-            // per-frame call — everything below can throw without losing the backstop.
+            // first thing this bootstrap does, so everything below can throw without losing the backstop.
             Y4NGZCore.Lifecycle.ModuleTickRegistry.RegisterTick(
                 Y4NGZCore.Lifecycle.ModuleHarmonyIds.Contracted,
                 Y4NGZCore.Lifecycle.ModuleTickOrder.BundyForcedCriticalBackstop,
                 "BundyForcedCriticalFinisherBackstop",
                 Y4NGZCompany.Escalations.Bundy.AI.BundyAIBase.TickForcedCriticalFinisherBackstop);
 
-            // #453: Bundy's three known writers of the local player's interact-gating flags.
-            // These used to be typeof entries inside LocalInputStateWatchdog's static table,
-            // which made that one array a compile-time edge to all three future DLLs at once.
-            Y4NGZCore.Diagnostics.InputWatchdogWriterRegistry.Register(
-                typeof(Y4NGZCompany.Escalations.Bundy.BundyVictimInteractionsBridge),
-                "Bundy",
-                "ClearVictimSpecialAnimationForDeath");
-            Y4NGZCore.Diagnostics.InputWatchdogWriterRegistry.Register(
-                typeof(Y4NGZCompany.Escalations.Bundy.BundyVictimPlayableController),
-                "Bundy",
-                "RefreshPlayerLockState",
-                "RestorePlayerState",
-                "ClearBundyLocks");
-
-            // TEMP unique build marker (warning level) so we can confirm THIS DLL is the one loaded.
-            // Search BepInEx for: "BundyBuildMarker"
-            try
-            {
-                string asmLoc = Assembly.GetExecutingAssembly().Location;
-                string built = !string.IsNullOrEmpty(asmLoc) && File.Exists(asmLoc)
-                    ? File.GetLastWriteTime(asmLoc).ToString("yyyy-MM-dd HH:mm:ss")
-                    : "<unknown>";
-                Log.LogWarning($"BundyBuildMarker LIFECYCLE-DIAG-2026-05-29 v{BundyPluginInfo.PLUGIN_VERSION} dll='{asmLoc}' built={built}");
-            }
-            catch (Exception markerEx) { Log.LogWarning($"BundyBuildMarker (failed to read dll time): {markerEx.Message}"); }
-
             try
             {
                 ModConfig = new BundyConfig(config);
-                harmony.PatchAll(typeof(BundyShotgunProbePatch));
 
-                // #393: the finisher collision suppressor's round-boundary reset used to ride on
-                // BloodFX's, which is no longer part of this assembly. Isolated for the same reason
+                // The finisher collision suppressor's round-boundary reset.
+                // Isolated for the same reason
                 // as the patches below: losing it leaks ignored collider pairs across a round, not
                 // the enemy registration.
-                try
-                {
-                    harmony.PatchAll(typeof(Escalations.Bundy.BundyFinisherRoundLifecyclePatches));
-                }
-                catch (Exception finisherLifecyclePatchEx)
-                {
-                    Log.LogWarning(
-                        "[Bundy] Finisher round-lifecycle patch failed to apply; suppressed collider "
-                        + $"pairs will not be cleared at a round boundary. {finisherLifecyclePatchEx.Message}");
-                }
+                TryPatch(harmony, typeof(Escalations.Bundy.BundyFinisherRoundLifecyclePatches),
+                    "[Bundy] Finisher round-lifecycle patch failed to apply; suppressed collider "
+                    + "pairs will not be cleared at a round boundary.");
 
                 // Isolated: this one hooks a vanilla ClientRpc, so a signature drift in a future game
                 // build must not take the bundle load and enemy registration below down with it.
-                try
-                {
-                    harmony.PatchAll(typeof(BundyTeleporterRevealPatch));
-                }
-                catch (Exception teleporterPatchEx)
-                {
-                    Log.LogWarning(
-                        "[Bundy] Teleporter reveal patch failed to apply; the ship teleporter will stay a "
-                        + $"silent escape from the Stranger hunt. {teleporterPatchEx.Message}");
-                }
+                TryPatch(harmony, typeof(BundyTeleporterRevealPatch),
+                    "[Bundy] Teleporter reveal patch failed to apply; the ship teleporter will stay a "
+                    + "silent escape from the Stranger hunt.");
 
                 // Isolated for the same reason: losing this one costs the spike-trap interaction,
                 // not the enemy registration. Without it a slam instakills Bundy into a frozen
-                // walking corpse (#318).
-                try
-                {
-                    harmony.PatchAll(typeof(BundySpikeTrapPatch));
-                }
-                catch (Exception spikeTrapPatchEx)
-                {
-                    Log.LogWarning(
-                        "[Bundy] Spike trap patch failed to apply; a spike roof trap slam will instakill "
-                        + $"Bundy into a frozen corpse instead of knocking him down. {spikeTrapPatchEx.Message}");
-                }
+                // walking corpse.
+                TryPatch(harmony, typeof(BundySpikeTrapPatch),
+                    "[Bundy] Spike trap patch failed to apply; a spike roof trap slam will instakill "
+                    + "Bundy into a frozen corpse instead of knocking him down.");
 
-                // #374: isolated because this targets v81's explicit IHittable implementation.
+                // Isolated because this targets v81's explicit IHittable implementation.
                 // Signature drift must cost only Bundy's cosmetic damage blood, not enemy registration.
-                try
-                {
-                    harmony.PatchAll(typeof(BundyDamageBloodPatch));
-                }
-                catch (Exception damageBloodPatchEx)
-                {
-                    Log.LogWarning(
-                        "[Bundy] Damage-blood patch failed to apply; hits will still deal damage but "
-                        + $"will not mark Bundy's body. {damageBloodPatchEx.Message}");
-                }
-                // Job 3b. Registered one class at a time and individually guarded: these hook seven
+                TryPatch(harmony, typeof(BundyDamageBloodPatch),
+                    "[Bundy] Damage-blood patch failed to apply; hits will still deal damage but "
+                    + "will not mark Bundy's body.");
+                // Registered one class at a time and individually guarded: these hook seven
                 // separate vanilla types, and a signature drift in any one of them must cost exactly
                 // that event rather than the rest of the bus. A missing hook degrades his hearing;
                 // a thrown exception here would cost the enemy registration below.
@@ -146,31 +92,56 @@ namespace Y4NGZCompany.Bootstrap
 
                 BundyVictimInteractionsBridge.TryInitialize();
                 BundyVictimInteractionsBridge.TryRegisterVictimPack();
-                // #321 (B4): registration usually defers here (the Interactions API initializes
+                // Registration usually defers here (the Interactions API initializes
                 // after this plugin), in which case the retry inside IsAvailable performs the real
                 // registration and preloads from there. Preload is idempotent and no-ops until the
                 // pack is in, so calling it on both seams guarantees the first finisher of a
                 // session never pays for a synchronous bundle load that can stall into a T-pose.
                 BundyVictimInteractionsBridge.TryPreloadVictimInteractions();
-                if (DebugLogsEnabled)
-                    Log.LogInfo("[Bundy] BundySyncDebug targeted finisher sync diagnostics build active (2026-05-26).");
 
-                if (!LoadBundle()) return;
+                // Every Bundy bundle is opened, hashed and address-checked here, before
+                // any catalogue or registration reads it. A refused set has already logged its one
+                // error and unloaded itself; Bundy stays unregistered.
+                if (!BundyAssetSet.Load()) return;
+                ModAssets = BundyAssetSet.MainBundle;
 
                 BundyPairedActionCatalog.Register(ModAssets);
-                BundyVictimPlayableController.RegisterClips(ModAssets);
-                BundyAttackerPlayableController.RegisterClips(ModAssets);
                 BundyAudioCatalog.Register(ModAssets);
-                if (DebugLogsEnabled)
-                {
-                    BundyChainsawPackProofDebug.EnableLiveSpawnHotkeys = true;
-                    hostGameObject.AddComponent<BundyChainsawPackProofDebug>();
-                    Log.LogInfo("[Bundy] Bundy live-spawn trigger active because DebugLogs is enabled: Ctrl+Alt+F7 host-spawns live Chainsaw Bundy. Plain F3-F7 are left to tools such as CCTV. The #374 decal gate is driven from the Bundy tab in Y4NGZDebugTools, not a key.");
-                }
 
-                GameObject chainsawPrefab = LoadPrefab(ChainsawPrefabName);
+                RegisterChainsaw(BundyAssetSet.ChainsawPrefab);
 
-                RegisterChainsaw(chainsawPrefab);
+                // Optional effects sidecar and portal bundle: loaded after the required set, and never part of registration.
+                BundySawFxAssets.Load();
+                BundyPortalAssets.Load();
+                BundyPortalPresenter.Subscribe();
+                Y4NGZCore.Modules.Bundy.BundySummonRegistry.Register(
+                    Y4NGZCompany.Escalations._Shared.MoonEscalationState.SummonProvider);
+                Y4NGZCore.Lifecycle.ModuleTickRegistry.RegisterTeardown(
+                    Y4NGZCore.Lifecycle.ModuleHarmonyIds.Contracted,
+                    Y4NGZCore.Lifecycle.ModuleTeardownOrder.GameplayHudSurfaces,
+                    "BundySummonRegistry",
+                    () => Y4NGZCore.Modules.Bundy.BundySummonRegistry.Unregister(
+                        Y4NGZCompany.Escalations._Shared.MoonEscalationState.SummonProvider));
+                BundyPossessionDriver.Register();
+                Y4NGZCore.Lifecycle.ModuleTickRegistry.RegisterTeardown(
+                    Y4NGZCore.Lifecycle.ModuleHarmonyIds.Contracted,
+                    Y4NGZCore.Lifecycle.ModuleTeardownOrder.GameplayHudSurfaces,
+                    "BundyPossessionDriver",
+                    BundyPossessionDriver.Unregister);
+                TryPatch(harmony, typeof(BundySawChopMarkRoundPatches),
+                    "[Bundy] Chop mark round-clear patch failed to apply; saw chop marks will fade out "
+                    + "on their own but will not be cleared at a round boundary.");
+
+                // The kicked-off door leaves: the host's message to every client and its late-join replay, and
+                // the round boundaries that clear the loose copies.
+                Y4NGZCore.Lifecycle.ModuleTickRegistry.RegisterTick(
+                    Y4NGZCore.Lifecycle.ModuleHarmonyIds.Contracted,
+                    Y4NGZCore.Lifecycle.ModuleTickOrder.BundyForcedCriticalBackstop,
+                    "BundyDoorBreakaway",
+                    Y4NGZCompany.Escalations.Bundy.AI.BundyDoorBreakaway.Tick);
+                TryPatch(harmony, typeof(Y4NGZCompany.Escalations.Bundy.AI.BundyDoorBreakawayRoundPatches),
+                    "[Bundy] Door leaf copy round-clear patch failed to apply; kicked-off door leaves will not be "
+                    + "cleared at a round boundary.");
 
                 Log.LogInfo($"{BundyPluginInfo.PLUGIN_NAME} v{BundyPluginInfo.PLUGIN_VERSION} scaffold loaded.");
             }
@@ -180,10 +151,19 @@ namespace Y4NGZCompany.Bootstrap
             }
         }
 
-        // Job 3b. One world-noise hook, patched in isolation. Every one of these targets a vanilla
+        // One world-noise hook, patched in isolation. Every one of these targets a vanilla
         // type we do not control, so the failure mode that matters is a future game build renaming a
         // method: that must cost the one event and log why, not throw out of Initialize.
         private static void TryPatchWorldNoiseHook(Harmony harmony, Type patchType, string what)
+        {
+            TryPatch(harmony, patchType,
+                $"[Bundy] World-noise hook for {what} failed to apply; that event will not reach "
+                + "his perception.");
+        }
+
+        // Patches one class in isolation: a failure logs `failure` and the exception message as a
+        // warning and never reaches the caller.
+        private static void TryPatch(Harmony harmony, Type patchType, string failure)
         {
             try
             {
@@ -191,94 +171,17 @@ namespace Y4NGZCompany.Bootstrap
             }
             catch (Exception ex)
             {
-                Log.LogWarning(
-                    $"[Bundy] World-noise hook for {what} failed to apply; that event will not reach "
-                    + $"his perception. {ex.Message}");
+                Log.LogWarning($"{failure} {ex.Message}");
             }
         }
 
-        private static bool LoadBundle()
-        {
-            string assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            if (string.IsNullOrEmpty(assemblyDir))
-            {
-                Log.LogError("[Bundy] Could not resolve plugin assembly directory.");
-                return false;
-            }
-
-            string bundlePath = Path.Combine(assemblyDir, BundleFilename);
-            if (!File.Exists(bundlePath))
-            {
-                Log.LogError($"[Bundy] Missing asset bundle: {bundlePath}");
-                Log.LogError($"[Bundy] Expected Unity build output: C:\\Unity\\Projects\\LethalModAssets_v2\\AssetBundles\\StandaloneWindows\\{BundleFilename}");
-                return false;
-            }
-
-            LogBundleFingerprint(bundlePath);
-
-            ModAssets = AssetBundle.LoadFromFile(bundlePath);
-            if (ModAssets == null)
-            {
-                Log.LogError($"[Bundy] AssetBundle.LoadFromFile returned null for {bundlePath}.");
-                return false;
-            }
-
-            Log.LogInfo($"[Bundy] Asset bundle loaded: {bundlePath}");
-            return true;
-        }
-
-        private static void LogBundleFingerprint(string bundlePath)
-        {
-            try
-            {
-                var info = new FileInfo(bundlePath);
-                string sha256 = ComputeSha256(bundlePath);
-                Log.LogWarning($"[Bundy] Asset bundle fingerprint: length={info.Length}, modifiedUtc={info.LastWriteTimeUtc:O}, sha256={sha256}, path='{bundlePath}'");
-            }
-            catch (Exception e)
-            {
-                Log.LogWarning($"[Bundy] Failed to fingerprint asset bundle '{bundlePath}': {e.GetType().Name}: {e.Message}");
-            }
-        }
-
-        private static string ComputeSha256(string path)
-        {
-            using (var stream = File.OpenRead(path))
-            using (var sha256 = SHA256.Create())
-            {
-                byte[] hash = sha256.ComputeHash(stream);
-                return BitConverter.ToString(hash).Replace("-", string.Empty);
-            }
-        }
-
-        private static GameObject LoadPrefab(string prefabName)
-        {
-            GameObject prefab = ModAssets.LoadAsset<GameObject>(prefabName);
-            if (prefab != null)
-            {
-                Log.LogInfo($"[Bundy] Loaded prefab '{prefabName}'.");
-                return prefab;
-            }
-
-            Log.LogError($"[Bundy] Prefab '{prefabName}' not found in {BundleFilename}. Available assets:");
-            foreach (string assetName in ModAssets.GetAllAssetNames())
-                Log.LogError("  - " + assetName);
-
-            return null;
-        }
-
+        // BundyAssetSet has already proved the prefab carries NetworkObject and BundyAIChainsaw.
         private static void RegisterChainsaw(GameObject prefab)
         {
-            if (prefab == null) return;
-
-            if (!PreparePrefab<BundyAIChainsaw>(prefab, "Bundy Chainsaw", "Chainsaw Bundy scaffold", "BundyChainsaw"))
-                return;
+            PreparePrefab<BundyAIChainsaw>(prefab, StrangerScanHeader, StrangerScanSubText, "BundyChainsaw");
 
             EnsureChainsawAccuRigSkinGuard(prefab);
-            EnsureChainsawMaterialDiagnostics(prefab);
             EnsureChainsawFacialController(prefab);
-            EnsureChainsawFootGrounding(prefab);
-            ConfigureChainsawAnimationDiagnosticMode(prefab);
             EnsureChainsawHandIK(prefab);
             EnsureChainsawPropSpin(prefab);
             EnsureChainsawRumble(prefab);
@@ -286,57 +189,38 @@ namespace Y4NGZCompany.Bootstrap
 
             ChainsawEnemyType = CreateEnemyType(prefab, "BundyChainsaw");
             var ai = prefab.GetComponent<BundyAIChainsaw>();
-            if (ai != null)
-            {
-                ai.ConfigureRigLabMode(false);
-                ai.enemyType = ChainsawEnemyType;
-            }
+            ai.enemyType = ChainsawEnemyType;
 
             TerminalNode node = CreateTerminalNode(
-                "Chainsaw Bundy",
-                "Chainsaw Bundy\n\nDanger level: unknown\n\nChainsaw locomotion and basic attacks are enabled. Paired finishers are still gated until chainsaw victim clips are imported.\n\n");
-            TerminalKeyword keyword = CreateTerminalKeyword("chainsaw bundy", node);
+                "The Stranger",
+                "The Stranger\n\nDanger level: Unknown\n\nA masked figure with a chainsaw who hunts crews on contract moons. Do not let him corner you.\n\n");
+            TerminalKeyword keyword = CreateTerminalKeyword("stranger", node);
 
             // Spawn weight is hard-clamped to 0: a vanilla-spawned Bundy has no escalation targeting
-            // (no Stranger assignment, and the old fallback targeter is deleted), so he would idle
+            // (no Stranger assignment and no fallback targeter), so he would idle
             // forever. The LethalLib registration itself is kept for its network-prefab registration.
             RegisterEnemy(ChainsawEnemyType, 0, node, keyword, "Bundy Chainsaw");
         }
 
-        private static bool PreparePrefab<TAI>(GameObject prefab, string scanHeader, string scanSubText, string hashKey)
+        private static void PreparePrefab<TAI>(GameObject prefab, string scanHeader, string scanSubText, string hashKey)
             where TAI : BundyAIBase
         {
-            if (prefab.GetComponent<NetworkObject>() == null)
-            {
-                Log.LogError($"[Bundy] Prefab '{prefab.name}' is missing NetworkObject. Skipping registration.");
-                return false;
-            }
-
             AssignUniqueNetworkHash(prefab, hashKey);
 
             TAI ai = prefab.GetComponent<TAI>();
-            if (ai == null)
-            {
-                ai = prefab.AddComponent<TAI>();
-                Log.LogWarning($"[Bundy] Added missing {typeof(TAI).Name} to prefab '{prefab.name}' at runtime.");
-            }
-
             WireEnemyAIFields(prefab, ai);
             EnsureBehaviourStates(ai);
             EnsureScanNode(prefab, scanHeader, scanSubText);
             EnsureEnemyCollision(prefab, ai);
 
             DumpPrefabComponents(prefab);
-
-            return true;
         }
 
         // Wiring diagnostic: dump every component on the root and the Visual (animator) GameObject
         // of the patched prefab. Search: "BundyComponentDump"
         internal static bool DebugLogsEnabled => ModConfig?.DebugLogs?.Value ?? false;
 
-        // #277: routine wire-up receipts used to print unconditionally at warning level on every
-        // boot. They are success paths, so they go through the Bundy log gate as info instead.
+        // Routine wire-up receipts are success paths, so they go through the Bundy log gate as info.
         private static void LogWireUpReceipt(string message)
         {
             if (BundyLogGate.Allows(BundyLogCategory.Core, 1))
@@ -530,36 +414,23 @@ namespace Y4NGZCompany.Bootstrap
                 FindChildRecursive(canonicalArmature, "upperarm_r") != null &&
                 FindChildRecursive(canonicalArmature, "lowerarm_r") != null &&
                 FindChildRecursive(canonicalArmature, "hand_r") != null;
-            // Diagnostic isolation for the R28 arm failure: no solver-disabled
-            // in-game comparison existed before 2026-07-16, so the runtime IK
-            // could never be separated from body weights/bindposes as a cause.
+            // Baked clips own two-hand chainsaw grip; keep constant runtime two-bone override
+            // disabled by default so it never fights spine-space authored poles.
             bool solverDisabled = ModConfig?.ChainsawDisableGenericGripSolver?.Value ?? false;
-            ik.overrideAnimatedRightHandTarget = canonicalGenericRig && !solverDisabled;
+            bool enableTwoBoneGrip = canonicalGenericRig && !solverDisabled && BundyHandIkPolicy.DefaultGenericTwoBoneGripEnabled;
+            ik.overrideAnimatedRightHandTarget = enableTwoBoneGrip;
             ik.rightHandTargetLocalAnchor = new Vector3(0.0689f, 0.1238f, -0.2321f);
-            ik.genericTwoBoneGrip = canonicalGenericRig && !solverDisabled;
-            ik.attackGripDiagnostics = ModConfig?.ChainsawAttackGripDiagnostics?.Value ?? true;
-            bool configuredAttackIkDisable = ModConfig?.ChainsawForceDisableAttackHandIK?.Value ?? false;
-            // The direct-sampled canonical rig has no Humanoid Avatar, so the old
-            // Animator IK path never ran. Its generic solver rotates the upper/lower
-            // arm while preserving both segment lengths and is safe during attacks.
-            // #277: ChainsawDisableAttackHandIK was read and logged but never applied; it is now a
-            // forcing override on top of the rig auto-detection (effective disable = config OR
-            // non-canonical rig).
-            ik.disableBasicAttackIK = configuredAttackIkDisable || !canonicalGenericRig;
-            ik.rightHandPositionWeight = canonicalGenericRig ? 0.92f : 0.85f;
+            ik.genericTwoBoneGrip = enableTwoBoneGrip;
+            ik.disableBasicAttackIK = BundyHandIkPolicy.DisableBasicAttackIk;
+            ik.rightHandPositionWeight = BundyHandIkPolicy.DefaultLocomotionPositionWeight;
             ik.rightHandRotationWeight = 0f;
-            ik.basicAttackPositionWeight = canonicalGenericRig ? 0.72f : 0f;
+            ik.basicAttackPositionWeight = BundyHandIkPolicy.DefaultBasicAttackPositionWeight;
             ik.basicAttackRotationWeight = 0f;
-            ik.basicAttackPeakPositionWeight = canonicalGenericRig ? 0.86f : 0f;
+            ik.basicAttackPeakPositionWeight = BundyHandIkPolicy.DefaultBasicAttackPeakPositionWeight;
             ik.basicAttackPeakRotationWeight = 0f;
             ik.basicAttackBlendSeconds = 0.12f;
-            // Head-only tracking keeps Bundy's attention on the player without bending the spine,
-            // which previously caused sideways leaning/wobble during locomotion.
-            ik.lookAtHeadWeight = 0.85f;
-            ik.lookAtBodyWeight = 0f;
             ik.stateGatedIK = true;
-            ik.directBoneFallback = false;
-            ik.maxIkReach = 0.82f;
+            ik.CaptureRestPoseFromRig();
 
             LogWireUpReceipt(
                 $"[Bundy] Chainsaw hand IK wired for '{prefab.name}': animator='{animator.name}', " +
@@ -568,12 +439,9 @@ namespace Y4NGZCompany.Bootstrap
                 $"locoWeights=({ik.rightHandPositionWeight:F2},{ik.rightHandRotationWeight:F2}), " +
                 $"attackWeights=({ik.basicAttackPositionWeight:F2},{ik.basicAttackRotationWeight:F2}), " +
                 $"attackPeak=({ik.basicAttackPeakPositionWeight:F2},{ik.basicAttackPeakRotationWeight:F2}), attackBlend={ik.basicAttackBlendSeconds:F2}s, " +
-                $"maxReach={ik.maxIkReach:F2}m, " +
-                $"attackGripDiagnostics={ik.attackGripDiagnostics}, disableBasicAttackIK={ik.disableBasicAttackIK} " +
-                $"(canonicalGeneric={canonicalGenericRig}, configDisable={configuredAttackIkDisable}, solverDisabled={solverDisabled}), " +
-                $"lookAtWeights=(head={ik.lookAtHeadWeight:F2},body={ik.lookAtBodyWeight:F2}) [locomotion-only], " +
-                $"genericTwoBone={ik.genericTwoBoneGrip}, targetAnchor={ik.rightHandTargetLocalAnchor}, " +
-                $"directFallback={ik.directBoneFallback} (forced off).");
+                $"disableBasicAttackIK={ik.disableBasicAttackIK} " +
+                $"(canonicalGeneric={canonicalGenericRig}, solverDisabled={solverDisabled}), " +
+                $"genericTwoBone={ik.genericTwoBoneGrip}, targetAnchor={ik.rightHandTargetLocalAnchor}.");
         }
 
         private static void EnsureChainsawFacialController(GameObject prefab)
@@ -591,22 +459,20 @@ namespace Y4NGZCompany.Bootstrap
 
             face.autoBlink = true;
             face.animateVisemes = true;
-            // Lawson 2026-07-22 round 2: peakJaw=0.85 proven in-game yet the mouth still read
-            // as barely moving — typical syllables landed at weight 30-50 and closed between
-            // words. Full peak, hotter curve, a 0.4 floor on audible syllables, and a slower
-            // release keep the mouth clearly open for the duration of a line.
+            // #2210 D4: Head, lower Teeth, and Tongue carry standalone anatomical Jaw_Open
+            // blendshapes; retire CC_Base_JawRoot rotation and sample pre-computed viseme
+            // tracks strictly synced to voiceSource.isPlaying + voiceSource.time.
+            face.driveJawBone = false;
             face.maxJaw = 1f;
-            face.envelopeExponent = 0.5f;
-            face.speechFloor = 0.4f;
-            face.attackSpeed = 30f;
-            face.releaseSpeed = 5.5f;
+            face.envelopeExponent = 0.75f;
+            face.speechFloor = 0.06f;
+            face.attackSpeed = 32f;
+            face.releaseSpeed = 16f;
             face.firstBlinkDelaySeconds = 1.25f;
             face.blinkCloseSeconds = 0.14f;
             face.blinkOpenSeconds = 0.20f;
             face.blinkIntervalMin = 2.5f;
             face.blinkIntervalMax = 5f;
-            face.logFirstBlinkDiagnostics = true;
-            face.logFirstSpeechDiagnostics = true;
             face.RebuildBindings();
             LogWireUpReceipt(
                 $"[Bundy] CC5 facial controller wired from production assembly for '{prefab.name}': " +
@@ -614,67 +480,6 @@ namespace Y4NGZCompany.Bootstrap
                 $"channels={face.BoundChannelCount}, jawTargets={face.GetBoundTargetCount("Jaw_Open")}, " +
                 $"blinkTargets=({face.GetBoundTargetCount("Eye_Blink_L")},{face.GetBoundTargetCount("Eye_Blink_R")}), " +
                 $"voice='{(face.voiceSource != null ? face.voiceSource.name : "<missing>")}'.");
-        }
-
-        private static void EnsureChainsawMaterialDiagnostics(GameObject prefab)
-        {
-            Transform visual = FindChildRecursive(prefab.transform, "Visual") ?? prefab.transform;
-            var diagnostics = visual.GetComponent<BundySkinMaterialDiagnostics>();
-            bool existed = diagnostics != null;
-            if (diagnostics == null)
-                diagnostics = visual.gameObject.AddComponent<BundySkinMaterialDiagnostics>();
-
-            diagnostics.diagnosticsEnabled = ModConfig?.ChainsawMaterialDiagnostics?.Value ?? false;
-            diagnostics.lowSpecTest = ModConfig?.ChainsawMaterialLowSpecTest?.Value ?? false;
-            diagnostics.normalOffTest = ModConfig?.ChainsawMaterialNormalOffTest?.Value ?? false;
-            diagnostics.matteSkinTest = ModConfig?.ChainsawMaterialMatteSkinTest?.Value ?? false;
-            diagnostics.headMatchTest = ModConfig?.ChainsawMaterialHeadMatchTest?.Value ?? false;
-
-            LogWireUpReceipt(
-                $"[Bundy] Skin material diagnostics wired for '{prefab.name}': " +
-                $"visual='{GetRelativePath(prefab.transform, visual)}', componentExisted={existed}, " +
-                $"diagnostics={diagnostics.diagnosticsEnabled}, lowSpecTest={diagnostics.lowSpecTest}, " +
-                $"normalOffTest={diagnostics.normalOffTest}, matteSkinTest={diagnostics.matteSkinTest}, " +
-                $"headMatchTest={diagnostics.headMatchTest}.");
-        }
-
-        private static void EnsureChainsawFootGrounding(GameObject prefab)
-        {
-            Animator animator = prefab.GetComponent<Animator>() ?? prefab.GetComponentInChildren<Animator>(true);
-            var ai = prefab.GetComponent<BundyAIBase>();
-            if (animator == null || ai == null)
-            {
-                Log.LogWarning(
-                    $"[Bundy] Foot grounding skipped for '{prefab.name}': " +
-                    $"animator={(animator != null)}, ai={(ai != null)}.");
-                return;
-            }
-
-            var grounding = animator.GetComponent<BundyChainsawFootGrounding>();
-            bool existed = grounding != null;
-            if (grounding == null)
-                grounding = animator.gameObject.AddComponent<BundyChainsawFootGrounding>();
-
-            grounding.animator = animator;
-            grounding.ai = ai;
-            LogWireUpReceipt(
-                $"[Bundy] Foot grounding wired for '{prefab.name}': " +
-                $"visual='{GetRelativePath(prefab.transform, animator.transform)}', componentExisted={existed}, " +
-                $"enabledCfg={ModConfig?.ChainsawFootGroundingEnabled?.Value ?? false}, " +
-                $"maxDown={grounding.maxDownOffset:F2}, maxUp={grounding.maxUpOffset:F2}, smooth={grounding.smoothSpeed:F1}.");
-
-            var footIK = animator.GetComponent<BundyChainsawFootIK>();
-            bool ikExisted = footIK != null;
-            if (footIK == null)
-                footIK = animator.gameObject.AddComponent<BundyChainsawFootIK>();
-
-            footIK.animator = animator;
-            footIK.ai = ai;
-            LogWireUpReceipt(
-                $"[Bundy] Foot IK wired for '{prefab.name}': componentExisted={ikExisted}, " +
-                $"enabledCfg={ModConfig?.ChainsawFootIKEnabled?.Value ?? false}, " +
-                $"maxLift={ModConfig?.ChainsawFootIKMaxLift?.Value ?? 0.45f:F2}, " +
-                $"slopeAlign={ModConfig?.ChainsawFootIKSlopeAlign?.Value ?? true}.");
         }
 
         private static void EnsureChainsawBladeHitbox(GameObject prefab)
@@ -872,28 +677,6 @@ namespace Y4NGZCompany.Bootstrap
                 $"componentExisted={existed}, pinHipTranslation={guard.PinHipTranslation}. It pins the AccuRig FBX basis after Animator updates to prevent exploded skinned meshes.");
         }
 
-        private static void ConfigureChainsawAnimationDiagnosticMode(GameObject prefab)
-        {
-            if (ModConfig?.ChainsawStaticVisualTestMode?.Value != true)
-                return;
-
-            Animator animator = prefab.GetComponent<Animator>() ?? prefab.GetComponentInChildren<Animator>(true);
-            if (animator == null)
-            {
-                Log.LogWarning($"[Bundy] Chainsaw static visual test mode requested for '{prefab.name}', but no Animator was found.");
-                return;
-            }
-
-            string controllerName = animator.runtimeAnimatorController != null
-                ? animator.runtimeAnimatorController.name
-                : "<none>";
-            animator.runtimeAnimatorController = null;
-            animator.enabled = false;
-            Log.LogWarning(
-                $"[Bundy] Chainsaw static visual test mode is ON for '{prefab.name}'; disabled Animator '{animator.name}' controller '{controllerName}'. " +
-                "If this rest mesh is normal, the deformation is animation/avatar translation, not rendering/material/layer setup.");
-        }
-
         private static AudioSource FindAudioSource(GameObject prefab, string childName)
         {
             Transform child = prefab.transform.Find(childName);
@@ -941,27 +724,31 @@ namespace Y4NGZCompany.Bootstrap
                 go.transform.SetParent(prefab.transform, false);
                 go.transform.localPosition = new Vector3(0f, 1.5f, 0f);
 
-                int scanLayer = LayerMask.NameToLayer("ScanNode");
-                if (scanLayer >= 0) go.layer = scanLayer;
-                try { go.tag = "DoNotSet"; } catch (UnityException) { }
-
-                var box = go.AddComponent<BoxCollider>();
-                box.isTrigger = true;
-                box.size = new Vector3(0.6f, 0.6f, 0.6f);
+                TrySetTag(go, "DoNotSet");
 
                 scanNode = go.transform;
                 Log.LogWarning($"[Bundy] Created missing ScanNode on prefab '{prefab.name}'.");
             }
 
+            if (scanNode.GetComponent<Collider>() == null)
+            {
+                var box = scanNode.gameObject.AddComponent<BoxCollider>();
+                box.isTrigger = true;
+                box.size = new Vector3(0.6f, 0.6f, 0.6f);
+            }
+
+            // Vanilla HUDManager reads the scan hit through RaycastHit.transform, which is the attached
+            // Rigidbody's transform. The prefab root ships a kinematic Rigidbody, so without a body of its
+            // own the hit resolves to the root, which has no ScanNodeProperties, and the node is rejected.
+            Rigidbody scanBody = scanNode.GetComponent<Rigidbody>();
+            if (scanBody == null) scanBody = scanNode.gameObject.AddComponent<Rigidbody>();
+            scanBody.isKinematic = true;
+            scanBody.useGravity = false;
+
             var props = scanNode.GetComponent<ScanNodeProperties>();
             if (props == null) props = scanNode.gameObject.AddComponent<ScanNodeProperties>();
 
-            props.headerText = headerText;
-            props.subText = subText;
-            props.maxRange = 13;
-            props.minRange = 1;
-            props.nodeType = 1;
-            props.creatureScanID = -1;
+            ScanNodePolicy.Apply(props, ScanNodeRole.Enemy, ScanNodePolicy.Danger, headerText, subText);
         }
 
         private static EnemyType CreateEnemyType(GameObject prefab, string enemyName)

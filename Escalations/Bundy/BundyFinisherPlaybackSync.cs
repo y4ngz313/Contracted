@@ -5,44 +5,56 @@ namespace Y4NGZCompany.Escalations.Bundy;
 
 // Company owns the choreography; Interactions still owns the player controller and its restore.
 // No Animator speed, root-motion flag, controller, layer weight, or playable graph is replaced.
+// #1702 S11 D2: one sampler per actor. Bundy owns the attacker's, so it is that client's only
+// attacker writer; the Interactions victim lock owns the victim's.
 internal sealed class BundyFinisherPlaybackSync
 {
-    private readonly Track _attacker;
-    private readonly Track _victim;
+    private readonly Track _track;
     private readonly double _start;
 
-    private BundyFinisherPlaybackSync(Track attacker, Track victim, double start)
+    private BundyFinisherPlaybackSync(Track track, double start)
     {
-        _attacker = attacker;
-        _victim = victim;
+        _track = track;
         _start = start;
     }
 
-    internal static bool TryCreate(Animator attacker, Animator victim, int bodyIndex, double start,
+    internal static bool TryCreateAttacker(Animator attacker, int bodyIndex, double start,
         out BundyFinisherPlaybackSync sync, out string reason)
     {
         sync = null;
-        string variant = bodyIndex == 0 ? "NeckSlash" : bodyIndex == 1 ? "SawMiddle" : "StabLift";
+        string variant = VariantName(bodyIndex);
         if (!Track.TryCreate(attacker, 0, "Fin_" + variant,
                 "Paired_Chainsaw_" + variant + "_Att", "DoFinisher", out Track attack, out reason))
             return false;
+        sync = new BundyFinisherPlaybackSync(attack, start);
+        reason = $"attacker variant={variant}, duration={attack.Duration:F3}s";
+        return true;
+    }
+
+    internal static bool TryCreateVictim(Animator victim, int bodyIndex, double start,
+        out BundyFinisherPlaybackSync sync, out string reason)
+    {
+        sync = null;
+        string variant = VariantName(bodyIndex);
         int victimLayer = victim != null ? victim.GetLayerIndex("BundyVictimFullBody") : -1;
         if (!Track.TryCreate(victim, victimLayer, variant, "BundyVictim_" + variant,
                 "BundyVictim_" + variant, out Track receive, out reason))
             return false;
-        sync = new BundyFinisherPlaybackSync(attack, receive, start);
-        reason = $"variant={variant}, attackerDuration={attack.Duration:F3}s, victimDuration={receive.Duration:F3}s";
+        sync = new BundyFinisherPlaybackSync(receive, start);
+        reason = $"victim variant={variant}, duration={receive.Duration:F3}s";
         return true;
     }
+
+    private static string VariantName(int bodyIndex) =>
+        bodyIndex == 0 ? "NeckSlash" : bodyIndex == 1 ? "SawMiddle" : "StabLift";
 
     internal bool Tick(double now)
     {
         // A controller replacement is an ownership change, including Interactions restoration.
-        // Stand down before writing either animator when either side no longer belongs to us.
-        if (!_attacker.IsValid || !_victim.IsValid)
+        // Stand down before writing the animator once it no longer belongs to us.
+        if (!_track.IsValid)
             return false;
-        _attacker.Sample(now, _start);
-        _victim.Sample(now, _start);
+        _track.Sample(now, _start);
         return true;
     }
 

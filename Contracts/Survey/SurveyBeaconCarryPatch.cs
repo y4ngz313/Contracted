@@ -11,7 +11,10 @@ namespace Y4NGZCompany.Contracts.Survey
         [HarmonyPriority(Priority.Last)]
         private static void Postfix(GrabbableObject __instance)
         {
-            if (__instance.isHeld && __instance.TryGetComponent<SurveyDroneItem>(out var beacon))
+            // NEW-27b: skip TryGetComponent on every held GrabbableObject game-wide when no Survey beacon is live.
+            if (!SurveyDroneItem.HasLive || !__instance.isHeld || __instance.isPocketed)
+                return;
+            if (__instance.TryGetComponent<SurveyDroneItem>(out var beacon))
                 beacon.ApplyHeldPoseAfterVanilla(__instance);
         }
     }

@@ -83,7 +83,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
             MoonContractType.BlackoutAudit => BlacksiteContractMode.Default,
             MoonContractType.Survey => BlacksiteContractMode.Default,
-            MoonContractType.Defuse => BlacksiteContractMode.Default,
             MoonContractType.PestControl => BlacksiteContractMode.Default,
             MoonContractType.WasteDisposal => BlacksiteContractMode.Default,
             MoonContractType.LguDataRetrieval => BlacksiteContractMode.Default,

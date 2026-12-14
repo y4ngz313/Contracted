@@ -1,6 +1,7 @@
 using System;
 using GameNetcodeStuff;
 using UnityEngine;
+using Y4NGZCompany.Contracts._Shared;
 
 namespace Y4NGZCompany.Contracts.WasteDisposal
 {
@@ -90,17 +91,25 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         private bool _feedDoorTargetOpen;
         private float _feedDoorProgress;
         private bool _tipsInitialized;
-        private WasteDisposalIncineratorController.IncineratorState _tipState;
+        private IncineratorState _tipState;
         private bool _tipDoorOpen;
         private bool _tipDoorVisuallyClosed;
         private int _tipStagedValue = int.MinValue;
         private int _tipRequiredValue = int.MinValue;
         private float _tipRepairHoldSeconds = float.NaN;
         private bool _screenStateInitialized;
-        private WasteDisposalIncineratorController.IncineratorState _screenState;
+        private IncineratorState _screenState;
         private bool _screenDoorOpen;
         private int _screenStagedValue = int.MinValue;
         private int _screenRequiredValue = int.MinValue;
+        private int _screenSlagValue;
+        private bool _screenOutputFailed;
+        private bool _screenClosing;
+        private float _screenDuration;
+        private string _screenStatus;
+        private string _screenValue;
+        private string _screenDetail;
+        private float _screenProgress;
         private float _nextScreenUpdateTime;
 
         internal WasteDisposalIncineratorRig(
@@ -169,8 +178,10 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             PlaceTrigger?.onInteract.AddListener(OnPlaceInteract);
         }
 
+        internal void PlayRefusedStartCue() => _audio?.PlayRefusedStartCue();
+
         internal void ApplyState(
-            WasteDisposalIncineratorController.IncineratorState state,
+            IncineratorState state,
             bool doorOpen,
             int stagedValue,
             int requiredValue,
@@ -178,22 +189,29 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             float remainingSeconds,
             float repairHoldSeconds)
         {
-            bool loading = state == WasteDisposalIncineratorController.IncineratorState.Loading;
-            bool burning = state == WasteDisposalIncineratorController.IncineratorState.Burning;
-            bool paused = state == WasteDisposalIncineratorController.IncineratorState.Paused;
-            bool malfunctioned = state == WasteDisposalIncineratorController.IncineratorState.Malfunctioned;
-            bool finished = state == WasteDisposalIncineratorController.IncineratorState.Complete;
+            bool loading = state == IncineratorState.Loading;
+            bool burning = state == IncineratorState.Burning;
+            bool paused = state == IncineratorState.Paused;
+            bool malfunctioned = state == IncineratorState.Malfunctioned;
+            bool finished = state == IncineratorState.Complete;
             float loadProgress = requiredValue > 0 ? Mathf.Clamp01(stagedValue / (float)requiredValue) : 0f;
             float cycleProgress = cycleDuration > 0.01f ? 1f - Mathf.Clamp01(remainingSeconds / cycleDuration) : 0f;
             float gaugeProgress = burning || paused || malfunctioned || finished ? (finished ? 1f : cycleProgress) : loadProgress;
+            _gaugeTargetProgress = gaugeProgress;
 
             SetFeedDoorTarget(doorOpen);
             SetRelativeRotation(_burnLever, _burnLeverRest, Quaternion.Euler(loading ? Vector3.zero : _motion.BurnLeverActivatedEuler));
-            SetRelativeRotation(_gaugeNeedle, _gaugeNeedleRest, Quaternion.Euler(Vector3.Lerp(_motion.GaugeColdEuler, _motion.GaugeHotEuler, gaugeProgress)));
+            if (!_gaugeInitialized)
+            {
+                _gaugeInitialized = true;
+                _gaugeCurrentProgress = gaugeProgress;
+                SetRelativeRotation(_gaugeNeedle, _gaugeNeedleRest, Quaternion.Euler(Vector3.Lerp(_motion.GaugeColdEuler, _motion.GaugeHotEuler, _gaugeCurrentProgress)));
+            }
             SetRelativeRotation(_stackDamper, _stackDamperRest, Quaternion.Euler(burning ? _motion.StackDamperOpenEuler : Vector3.zero));
             SetRelativeRotation(_ashDoor, _ashDoorRest, Quaternion.Euler(finished ? _motion.AshDoorCompleteEuler : Vector3.zero));
             _effects?.SetBurning(burning);
             _audio?.SetDoorOpen(doorOpen);
+            _audio?.SetAshDoorOpen(finished);
             _audio?.SetState(state);
 
             UpdateControlLights(state, doorOpen, stagedValue, requiredValue);
@@ -201,17 +219,22 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         }
 
         internal void Tick(
-            WasteDisposalIncineratorController.IncineratorState state,
+            IncineratorState state,
             bool doorOpen,
             int stagedValue,
             int requiredValue,
-            float targetPercent,
+            int slagValue,
+            bool outputFailed,
             float cycleDuration,
             float remainingSeconds,
             float repairHoldSeconds)
         {
             TickFeedDoor();
-            bool burning = state == WasteDisposalIncineratorController.IncineratorState.Burning;
+            bool burning = state == IncineratorState.Burning;
+            // The replicated deadline stays constant throughout a normal burn.
+            if (burning && cycleDuration > 0.01f)
+                _gaugeTargetProgress = 1f - Mathf.Clamp01(remainingSeconds / cycleDuration);
+            TickGaugeNeedle();
             TickVibration(burning);
             if (burning && _fanRotor != null)
                 _fanRotor.Rotate(0f, 0f, 420f * Time.deltaTime, Space.Self);
@@ -221,7 +244,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             _stopButton.Tick();
             ConfigureTriggers(state, doorOpen, stagedValue, requiredValue, repairHoldSeconds);
             ConfigureLocalPlaceTrigger(state, doorOpen);
-            UpdateScreen(state, doorOpen, stagedValue, requiredValue, targetPercent, cycleDuration, remainingSeconds);
+            UpdateScreen(state, doorOpen, stagedValue, requiredValue, slagValue, outputFailed, cycleDuration, remainingSeconds);
         }
 
         internal void PulseStartButton()
@@ -257,16 +280,16 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         }
 
         private void ConfigureTriggers(
-            WasteDisposalIncineratorController.IncineratorState state,
+            IncineratorState state,
             bool doorOpen,
             int stagedValue,
             int requiredValue,
             float repairHoldSeconds)
         {
-            bool loading = state == WasteDisposalIncineratorController.IncineratorState.Loading;
-            bool burning = state == WasteDisposalIncineratorController.IncineratorState.Burning;
-            bool paused = state == WasteDisposalIncineratorController.IncineratorState.Paused;
-            bool malfunctioned = state == WasteDisposalIncineratorController.IncineratorState.Malfunctioned;
+            bool loading = state == IncineratorState.Loading;
+            bool burning = state == IncineratorState.Burning;
+            bool paused = state == IncineratorState.Paused;
+            bool malfunctioned = state == IncineratorState.Malfunctioned;
             bool doorVisuallyClosed = !_feedDoorTargetOpen && _feedDoorProgress <= 0.01f;
             bool ready = loading && !doorOpen && doorVisuallyClosed && requiredValue > 0 && stagedValue >= requiredValue;
 
@@ -321,9 +344,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 RepairTrigger.holdInteraction = true;
                 RepairTrigger.timeToHold = Mathf.Max(0.5f, repairHoldSeconds);
                 RepairTrigger.timeToHoldSpeedMultiplier = 1f;
-                // #716 E7: [LMB] is vanilla's interact-key token; PlayerControllerB rewrites it
-                // to the player's bound key, so a hard-coded [E] lies on a rebound control.
-                RepairTrigger.hoverTip = "Repair incinerator : Hold [LMB]";
+                InteractPrompt.Set(RepairTrigger, "Repair incinerator", hold: true);
                 RepairTrigger.holdTip = "Repairing incinerator";
                 RepairTrigger.disabledHoverTip = "[ Incinerator operational ]";
             }
@@ -335,14 +356,14 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         }
 
         private void UpdateControlLights(
-            WasteDisposalIncineratorController.IncineratorState state,
+            IncineratorState state,
             bool doorOpen,
             int stagedValue,
             int requiredValue)
         {
-            bool loading = state == WasteDisposalIncineratorController.IncineratorState.Loading;
-            bool paused = state == WasteDisposalIncineratorController.IncineratorState.Paused;
-            bool burning = state == WasteDisposalIncineratorController.IncineratorState.Burning;
+            bool loading = state == IncineratorState.Loading;
+            bool paused = state == IncineratorState.Paused;
+            bool burning = state == IncineratorState.Burning;
             bool doorVisuallyClosed = !_feedDoorTargetOpen && _feedDoorProgress <= 0.01f;
             bool ready = loading && !doorOpen && doorVisuallyClosed
                          && requiredValue > 0 && stagedValue >= requiredValue;
@@ -350,15 +371,15 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             _stopButton.SetLit(burning);
         }
 
-        private void ConfigureLocalPlaceTrigger(WasteDisposalIncineratorController.IncineratorState state, bool doorOpen)
+        private void ConfigureLocalPlaceTrigger(IncineratorState state, bool doorOpen)
         {
             if (PlaceTrigger == null)
                 return;
             bool visuallyOpen = _feedDoorTargetOpen && _feedDoorProgress >= 0.99f;
-            if (state != WasteDisposalIncineratorController.IncineratorState.Loading || !doorOpen || !visuallyOpen)
+            if (state != IncineratorState.Loading || !doorOpen || !visuallyOpen)
             {
                 PlaceTrigger.interactable = false;
-                PlaceTrigger.disabledHoverTip = state != WasteDisposalIncineratorController.IncineratorState.Loading
+                PlaceTrigger.disabledHoverTip = state != IncineratorState.Loading
                     ? "[ Chamber locked ]"
                     : doorOpen ? "[ Wait for feed door ]" : "[ Open feed door to place scrap ]";
                 return;
@@ -434,11 +455,12 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         }
 
         private void UpdateScreen(
-            WasteDisposalIncineratorController.IncineratorState state,
+            IncineratorState state,
             bool doorOpen,
             int stagedValue,
             int requiredValue,
-            float targetPercent,
+            int slagValue,
+            bool outputFailed,
             float cycleDuration,
             float remainingSeconds)
         {
@@ -448,56 +470,83 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             // #716 B9: a semantic move (state, door, staged/required scrap) redraws at once;
             // otherwise the clock and bar refresh on a fixed cadence instead of every frame,
             // which also bounds the display's manual Camera.Render calls.
+            bool closing = !doorOpen && _feedDoorProgress > 0.01f;
             bool semanticChange = !_screenStateInitialized
+                                  || closing != _screenClosing
+                                  || slagValue != _screenSlagValue
+                                  || outputFailed != _screenOutputFailed
+                                  || cycleDuration != _screenDuration
                                   || state != _screenState
                                   || doorOpen != _screenDoorOpen
                                   || stagedValue != _screenStagedValue
                                   || requiredValue != _screenRequiredValue;
             if (!semanticChange && Time.unscaledTime < _nextScreenUpdateTime)
                 return;
-            _screenStateInitialized = true;
-            _screenState = state;
-            _screenDoorOpen = doorOpen;
-            _screenStagedValue = stagedValue;
-            _screenRequiredValue = requiredValue;
             _nextScreenUpdateTime = Time.unscaledTime + ScreenUpdateIntervalSeconds;
-
-            string status;
-            string detail;
-            float progress;
-            switch (state)
+            if (semanticChange || state == IncineratorState.Burning)
             {
-                case WasteDisposalIncineratorController.IncineratorState.Burning:
-                    status = "BURNING";
-                    detail = $"LOCKED  |  {FormatTime(remainingSeconds)}";
-                    progress = cycleDuration > 0.01f ? 1f - remainingSeconds / cycleDuration : 0f;
-                    break;
-                case WasteDisposalIncineratorController.IncineratorState.Paused:
-                    status = "PAUSED";
-                    detail = $"LOCKED  |  {FormatTime(remainingSeconds)}  |  START TO RESUME";
-                    progress = cycleDuration > 0.01f ? 1f - remainingSeconds / cycleDuration : 0f;
-                    break;
-                case WasteDisposalIncineratorController.IncineratorState.Malfunctioned:
-                    status = "MALFUNCTION";
-                    // #716 E12: this is drawn into the machine's own screen texture, not a
-                    // vanilla tip field, so no [LMB] key substitution runs on it. Keep it
-                    // key-neutral rather than naming a key the player may have rebound.
-                    detail = $"HOLD INTERACT TO REPAIR  |  {FormatTime(remainingSeconds)}";
-                    progress = cycleDuration > 0.01f ? 1f - remainingSeconds / cycleDuration : 0f;
-                    break;
-                case WasteDisposalIncineratorController.IncineratorState.Complete:
-                    status = "COMPLETE";
-                    detail = "CYCLE COMPLETE  |  DOOR LOCKED";
-                    progress = 1f;
-                    break;
-                default:
-                    bool ready = !doorOpen && requiredValue > 0 && stagedValue >= requiredValue;
-                    status = ready ? "READY" : doorOpen ? "LOAD SCRAP" : "OPEN / LOAD MORE";
-                    detail = $"TARGET {targetPercent:0.#}%  |  DOOR {(doorOpen ? "OPEN" : "CLOSED")}  |  EST {FormatTime(cycleDuration)}";
-                    progress = requiredValue > 0 ? stagedValue / (float)requiredValue : 0f;
-                    break;
+                _screenStateInitialized = true;
+                _screenState = state;
+                _screenDoorOpen = doorOpen;
+                _screenStagedValue = stagedValue;
+                _screenRequiredValue = requiredValue;
+                _screenSlagValue = slagValue;
+                _screenOutputFailed = outputFailed;
+                _screenClosing = closing;
+                _screenDuration = cycleDuration;
+                _screenProgress = cycleDuration > 0.01f ? Mathf.Clamp01(1f - remainingSeconds / cycleDuration) : 0f;
+                switch (state)
+                {
+                    case IncineratorState.Burning:
+                        _screenStatus = "BURNING";
+                        _screenValue = FormatTime(remainingSeconds);
+                        _screenDetail = $"LOAD ${stagedValue}  |  SLAG ${slagValue}";
+                        break;
+                    case IncineratorState.Paused:
+                        _screenStatus = "PAUSED";
+                        _screenValue = FormatTime(remainingSeconds);
+                        _screenDetail = "PRESS START TO RESUME";
+                        break;
+                    case IncineratorState.Malfunctioned:
+                        _screenStatus = "FAULT";
+                        _screenValue = FormatTime(remainingSeconds);
+                        _screenDetail = "HOLD INTERACT TO REPAIR";
+                        break;
+                    case IncineratorState.Complete:
+                        _screenStatus = "BURN COMPLETE";
+                        _screenValue = $"SLAG ${slagValue}";
+                        _screenDetail = "CHECK FLOOR IN FRONT";
+                        _screenProgress = 1f;
+                        break;
+                    default:
+                        _screenValue = $"${stagedValue} / ${requiredValue}";
+                        bool enough = requiredValue > 0 && stagedValue >= requiredValue;
+                        _screenStatus = closing ? "CLOSING" : enough ? (doorOpen ? "CLOSE DOOR" : "PRESS START")
+                            : doorOpen ? "LOAD SCRAP" : "OPEN DOOR";
+                        _screenDetail = outputFailed ? "OUTPUT FAILED  |  SCRAP RETURNED"
+                            : stagedValue == 0 ? "LOAD TO TARGET VALUE"
+                            : $"EST {FormatTime(cycleDuration)}  |  SLAG ${slagValue}";
+                        _screenProgress = requiredValue > 0 ? Mathf.Clamp01(stagedValue / (float)requiredValue) : 0f;
+                        break;
+                }
             }
-            _screen.Tick(status, $"${Mathf.Max(0, stagedValue)} / ${Mathf.Max(0, requiredValue)}", detail, Mathf.Clamp01(progress));
+            // A deferred build or a pending render still needs a tick when the text is unchanged.
+            _screen.Tick(_screenStatus, _screenValue, _screenDetail, _screenProgress);
+        }
+
+        private float _gaugeCurrentProgress;
+        private float _gaugeTargetProgress;
+        private bool _gaugeInitialized;
+
+        // A3->B5: smooth gauge needle inertia instead of snapping abruptly between states.
+        private void TickGaugeNeedle()
+        {
+            if (_gaugeNeedle == null)
+                return;
+
+            float blend = 1f - Mathf.Exp(-6f * Time.deltaTime);
+            _gaugeCurrentProgress = Mathf.Lerp(_gaugeCurrentProgress, _gaugeTargetProgress, blend);
+            SetRelativeRotation(_gaugeNeedle, _gaugeNeedleRest, Quaternion.Euler(Vector3.Lerp(_motion.GaugeColdEuler, _motion.GaugeHotEuler, _gaugeCurrentProgress)));
         }
 
         private static string FormatTime(float seconds)

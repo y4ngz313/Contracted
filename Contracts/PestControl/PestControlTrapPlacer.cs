@@ -11,13 +11,15 @@ using Stopwatch = System.Diagnostics.Stopwatch;
 namespace Y4NGZCompany.Contracts.PestControl
 {
     /// <summary>
-    /// Host-side probe that finds an OPEN patch of floor near the facility main entrance
-    /// big enough to hold the Pest Control suspended corral trap.
+    /// Host-side probe that finds an OPEN patch of floor big enough to hold the Pest Control
+    /// suspended corral trap. It scores every qualifying room tile in the facility for the
+    /// largest open square, with a small bonus for distance from the nearest entrance (main
+    /// or fire exit) and no minimum distance (#1702).
     ///
     /// It runs strictly after dungeon generation and the NavMesh bake (see
     /// docs/interior-placement/02-round-lifecycle-order-matters.md step 5) because the NavMesh gate is what
-    /// guarantees monsters can walk onto the platform. It never hard-fails: if no tile in
-    /// any entrance ring can host the minimum footprint, the best sub-minimum square is
+    /// guarantees monsters can walk onto the platform. It never hard-fails: if no tile
+    /// can host the minimum footprint, the best sub-minimum square is
     /// returned flagged best-effort, so a later phase can decide whether to shrink the trap
     /// or fall back.
     ///
@@ -26,8 +28,8 @@ namespace Y4NGZCompany.Contracts.PestControl
     internal static partial class PestControlTrapPlacer
     {
         // --- placement constants (Phase 5: config) -------------------------------
-        internal const float MinFootprintMeters = 3.0f;
-        internal const float MaxFootprintMeters = 6.0f;
+        internal const float MinFootprintMeters = PestControlPlacementMath.MinFootprintMeters;
+        internal const float MaxFootprintMeters = PestControlPlacementMath.MaxFootprintMeters;
         /// <summary>Aliases the shared grid's cell size; the probe's math must never drift from it.</summary>
         internal const float CellSizeMeters = TileClearanceGrid.CellSizeMeters;
 
@@ -52,9 +54,6 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>Burn-and-retry attempts when the winning square collides with an existing reservation.</summary>
         private const int MaxReservationRetries = 6;
 
-        /// <summary>Entrance path-distance rings, widened in order until a tile qualifies.</summary>
-        private static readonly float[] EntranceRingsMeters = { 40f, 65f, 95f, float.MaxValue };
-
         /// <summary>A cell whose floor sits further than this from the tile's dominant floor plane is not the same surface.</summary>
         private const float FloorPlaneToleranceMeters = 0.25f;
 
@@ -64,33 +63,19 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>How far up the ceiling ray reaches. Anything beyond is treated as this height.</summary>
         private const float CeilingProbeMeters = 9.0f;
 
-        // --- tile scoring weights -------------------------------------------------
-        // First-fit picked the nearest tile that merely cleared MIN_FOOTPRINT, which in practice
-        // was a hallway-like transition tile the trap then plugged wall-to-wall. Every tile in a
-        // ring is now scanned and scored, and only a ring with no qualifying tile widens.
-        private const float ScoreSquareSideWeight = 10.0f;
-        private const float ScoreBorderClearWeight = 12.0f;
-        private const float ScorePlugPenalty = 9.0f;
-        private const float ScoreCeilingWeight = 2.2f;
-        private const float ScoreOpennessWeight = 14.0f;
-        private const float ScoreAspectPenaltyWeight = 16.0f;
-        private const float ScoreEntranceWeight = 0.06f;
-
-        /// <summary>
-        /// Engine A's fixture-separation rule expressed in this probe's own vocabulary: a
-        /// qualifying square whose center sits inside the shared separation radius of an
-        /// existing registry claim (mainframe, stash, incinerator) is demoted per meter of
-        /// shortfall, never vetoed — the probe stays entrance-biased and best-effort. At the
-        /// 25 m radius a square on top of a fixture loses ~37, less than the max square-side
-        /// term but enough to lose to any comparable uncrowded square.
-        /// </summary>
-        private const float ScoreFixtureCrowdingWeight = 1.5f;
+        // --- tile scoring ---------------------------------------------------------
+        // The weights and the formula live in PestControlPlacementMath so the regression
+        // project exercises the same code. The mirrored constants there are pinned here: a
+        // mismatch divides by zero at compile time.
 
         /// <summary>Shared radius so the probe and Engine A agree on what "spread apart" means.</summary>
         private const float FixtureSeparationMeters = InteriorPlacementRequest.DefaultMinSeparationFromOtherFixturesMeters;
 
-        /// <summary>Tile bounds ratio above which the tile reads as a corridor rather than a room.</summary>
-        private const float HallwayAspectThreshold = 2.2f;
+        private const int MirroredFixtureSeparationGuard =
+            1 / (FixtureSeparationMeters == PestControlPlacementMath.FixtureSeparationMeters ? 1 : 0);
+
+        private const int MirroredGridCellGuard =
+            1 / (CellSizeMeters == PestControlPlacementMath.GridCellMeters ? 1 : 0);
 
         /// <summary>A ring row this blocked counts as a wall for the opposite-pair plug test.</summary>
         private const float PlugBlockedFraction = 0.8f;
@@ -100,8 +85,8 @@ namespace Y4NGZCompany.Contracts.PestControl
 
         private const float NavSampleRadiusMeters = 0.5f;
 
-        /// <summary>Caps total tiles scanned across all rings.</summary>
-        private const int MaxTilesScanned = 24;
+        /// <summary>Caps total tiles scanned per probe; the frame budget depends on it staying small.</summary>
+        private const int MaxTilesScanned = PestControlPlacementMath.MaxTilesScanned;
 
         private const double FrameBudgetMilliseconds = 3.0;
 
@@ -234,7 +219,16 @@ namespace Y4NGZCompany.Contracts.PestControl
             return released;
         }
 
-        private static IEnumerator RunProbe(bool budgeted, bool reserveOnSuccess, Action<PestControlTrapPlacement> onComplete)
+        /// <summary>
+        /// The open-area probe. Production hands in <paramref name="rankedSites"/> to receive every
+        /// qualifying scan, the winner first and the rest by score (#1702 S16), and logs its own
+        /// single summary once a site is decided, so the probe writes no summary for that call.
+        /// </summary>
+        private static IEnumerator RunProbe(
+            bool budgeted,
+            bool reserveOnSuccess,
+            Action<PestControlTrapPlacement> onComplete,
+            List<TileScan> rankedSites = null)
         {
             var result = new PestControlTrapPlacement();
             var frame = Stopwatch.StartNew();
@@ -248,6 +242,7 @@ namespace Y4NGZCompany.Contracts.PestControl
             }
 
             List<Vector3> entrances = InteriorAnchorService.GetInteriorEntrancePositions();
+            result.EntranceCount = entrances != null ? entrances.Count : 0;
             var candidates = new List<TileCandidate>(dungeon.AllTiles.Count);
             for (int i = 0; i < dungeon.AllTiles.Count; i++)
             {
@@ -270,89 +265,163 @@ namespace Y4NGZCompany.Contracts.PestControl
                 if (Mathf.Min(bounds.size.x, bounds.size.z) < MinFootprintMeters)
                     continue;
 
-                if (InteriorAnchorService.GetTileArea(tile) < MinTileAreaSquareMeters)
+                float area = InteriorAnchorService.GetTileArea(tile);
+                if (area < MinTileAreaSquareMeters)
                     continue;
 
-                if (!InteriorAnchorService.IsTileReachableFromEntrance(tile, entrances))
+                // The lever stand is walked from a facility entrance, which a tile only the
+                // mineshaft lift reaches can never pass.
+                if (!InteriorAnchorService.IsTileReachableWithoutLift(tile, entrances))
                     continue;
 
                 candidates.Add(new TileCandidate(
                     tile,
                     InteriorAnchorService.EstimateTileEntrancePathDistance(tile, entrances),
+                    area,
                     TileRoomClassifierRuntime.IsRoom(tile, strictShape: true)));
             }
 
-            // #686: the trap belongs in a room. Corridor, junction, stair, and catwalk tiles only
-            // enter the ring scan when the interior has no room at all, so the scan cap and the
-            // per-ring best score are spent on rooms whenever one exists.
-            bool anyRoom = false;
-            for (int i = 0; i < candidates.Count && !anyRoom; i++)
-                anyRoom = candidates[i].IsRoom;
-            if (anyRoom)
-                candidates.RemoveAll(candidate => !candidate.IsRoom);
-            else if (candidates.Count > 0)
+            // #686 / A6-F15: the trap belongs in a room first, but transit tiles are held in
+            // reserve instead of discarded upfront so a tight interior whose rooms all fail
+            // height/clutter checks still gets a bounded fallback pass over transit tiles.
+            var roomCandidates = new List<TileCandidate>(candidates.Count);
+            var transitCandidates = new List<TileCandidate>(candidates.Count);
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (candidates[i].IsRoom)
+                    roomCandidates.Add(candidates[i]);
+                else
+                    transitCandidates.Add(candidates[i]);
+            }
+
+            List<TileCandidate> primaryCandidates = roomCandidates.Count > 0 ? roomCandidates : transitCandidates;
+            if (roomCandidates.Count == 0 && transitCandidates.Count > 0)
                 ContractsBootstrap.Log?.LogWarning(
-                    $"[MoonContracts.PestControl] No room tile in this interior; the trap probe will consider {candidates.Count} transit tile(s).");
+                    $"[MoonContracts.PestControl] No room tile in this interior; the trap probe will consider {transitCandidates.Count} transit tile(s).");
 
-            candidates.Sort(CompareByEntranceDistance);
-            result.TilesConsidered = candidates.Count;
+            result.TilesConsidered = primaryCandidates.Count;
 
-            var scanned = new Dictionary<Tile, TileScan>(candidates.Count);
-            var allScans = new List<TileScan>(candidates.Count);
+            // Biggest rooms first, so the scan budget reaches far large rooms before near small
+            // ones. Distance never decides whether a tile is scanned (#1702).
+            var scanOrder = new List<PestControlScanCandidate>(primaryCandidates.Count);
+            for (int i = 0; i < primaryCandidates.Count; i++)
+            {
+                TileCandidate candidate = primaryCandidates[i];
+                scanOrder.Add(new PestControlScanCandidate(
+                    candidate.Tile != null ? candidate.Tile.name : string.Empty,
+                    candidate.AreaSquareMeters,
+                    candidate.EntranceDistance,
+                    i));
+            }
+
+            PestControlPlacementMath.OrderForScan(scanOrder);
+
+            var allScans = new List<TileScan>(primaryCandidates.Count);
+            var qualifying = new List<TileScan>(primaryCandidates.Count);
             TileScan biggest = null;
 
-            for (int ringIndex = 0; ringIndex < EntranceRingsMeters.Length; ringIndex++)
+            // One pass, no entrance-distance ring: every scanned tile is scored and the best
+            // qualifying total wins, near or far.
+            for (int i = 0; i < scanOrder.Count; i++)
             {
-                float ring = EntranceRingsMeters[ringIndex];
-                var qualifying = new List<TileScan>(candidates.Count);
+                if (result.TilesScanned >= MaxTilesScanned)
+                    break;
 
-                // Scan EVERY candidate in this ring before choosing. Widening only happens when
-                // the whole ring produced nothing that meets the minimum footprint.
-                for (int i = 0; i < candidates.Count; i++)
+                TileCandidate candidate = primaryCandidates[scanOrder[i].Key];
+                var scan = new TileScan();
+                IEnumerator scanRoutine = ScanTile(candidate, budgeted, frame, scan);
+                while (scanRoutine.MoveNext())
+                    yield return scanRoutine.Current;
+
+                allScans.Add(scan);
+                result.TilesScanned++;
+                result.CellsSampled += scan.CellsSampled;
+                result.CellsClear += scan.CellsClear;
+                result.Rejections.Accumulate(scan.Rejections);
+                ScoreTile(scan);
+
+                if (biggest == null || scan.SquareCells > biggest.SquareCells)
+                    biggest = scan;
+
+                if (PestControlPlacementMath.MeetsMinimum(scan.Fit.SquareSideMeters))
+                    qualifying.Add(scan);
+            }
+
+            // A6-F15: if rooms existed but none qualified, fall back to a bounded pass over the
+            // reserved transit tiles before giving up on the interior.
+            if (qualifying.Count == 0 && roomCandidates.Count > 0 && transitCandidates.Count > 0)
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    $"[MoonContracts.PestControl] None of {result.TilesScanned} scanned room tile(s) fit the trap; widening to up to 10 of {transitCandidates.Count} transit tile(s).");
+                var transitOrder = new List<PestControlScanCandidate>(transitCandidates.Count);
+                for (int i = 0; i < transitCandidates.Count; i++)
                 {
-                    TileCandidate candidate = candidates[i];
-                    if (candidate.EntranceDistance > ring)
-                        continue;
-                    if (scanned.ContainsKey(candidate.Tile))
-                        continue;
-                    if (result.TilesScanned >= MaxTilesScanned)
-                        break;
-
+                    TileCandidate candidate = transitCandidates[i];
+                    transitOrder.Add(new PestControlScanCandidate(
+                        candidate.Tile != null ? candidate.Tile.name : string.Empty,
+                        candidate.AreaSquareMeters,
+                        candidate.EntranceDistance,
+                        i));
+                }
+                PestControlPlacementMath.OrderForScan(transitOrder);
+                result.TilesConsidered += transitCandidates.Count;
+                int transitCap = Mathf.Min(transitOrder.Count, 10);
+                for (int i = 0; i < transitCap; i++)
+                {
+                    TileCandidate candidate = transitCandidates[transitOrder[i].Key];
                     var scan = new TileScan();
                     IEnumerator scanRoutine = ScanTile(candidate, budgeted, frame, scan);
                     while (scanRoutine.MoveNext())
                         yield return scanRoutine.Current;
 
-                    scanned[candidate.Tile] = scan;
                     allScans.Add(scan);
                     result.TilesScanned++;
                     result.CellsSampled += scan.CellsSampled;
                     result.CellsClear += scan.CellsClear;
                     result.Rejections.Accumulate(scan.Rejections);
-                    scan.RingMeters = ring;
                     ScoreTile(scan);
 
                     if (biggest == null || scan.SquareCells > biggest.SquareCells)
                         biggest = scan;
 
-                    if (scan.SquareCells * CellSizeMeters >= MinFootprintMeters)
+                    if (PestControlPlacementMath.MeetsMinimum(scan.Fit.SquareSideMeters))
                         qualifying.Add(scan);
                 }
+            }
 
-                if (qualifying.Count > 0)
+            if (qualifying.Count > 0)
+            {
+                var fits = new List<PestControlTileFit>(qualifying.Count);
+                for (int i = 0; i < qualifying.Count; i++)
+                    fits.Add(qualifying[i].Fit);
+
+                int winnerIndex = PestControlPlacementMath.SelectWinner(fits);
+                if (winnerIndex >= 0)
                 {
+                    TileScan winner = qualifying[winnerIndex];
                     qualifying.Sort(CompareByScoreDescending);
                     BuildScoreBoard(result, qualifying);
-                    Apply(result, qualifying[0], meetsMinimum: true);
+                    if (rankedSites != null)
+                    {
+                        // The winner leads whatever the sort did with it, so candidate #1 is always
+                        // the site SelectWinner chose; the rest keep the scoreboard's order.
+                        rankedSites.Clear();
+                        rankedSites.Add(winner);
+                        for (int i = 0; i < qualifying.Count; i++)
+                        {
+                            if (!ReferenceEquals(qualifying[i], winner))
+                                rankedSites.Add(qualifying[i]);
+                        }
+                    }
+
+                    Apply(result, winner, meetsMinimum: true);
                     if (reserveOnSuccess)
                         TryReservePlacement(result);
-                    LogResult(result);
+                    if (rankedSites == null)
+                        LogResult(result);
                     onComplete?.Invoke(result);
                     yield break;
                 }
-
-                if (result.TilesScanned >= MaxTilesScanned)
-                    break;
             }
 
             if (biggest != null && biggest.SquareCells > 0)
@@ -378,17 +447,9 @@ namespace Y4NGZCompany.Contracts.PestControl
                     TryReservePlacement(result);
             }
 
-            LogResult(result);
+            if (rankedSites == null)
+                LogResult(result);
             onComplete?.Invoke(result);
-        }
-
-        private static int CompareByEntranceDistance(TileCandidate a, TileCandidate b)
-        {
-            int byDistance = a.EntranceDistance.CompareTo(b.EntranceDistance);
-            if (byDistance != 0)
-                return byDistance;
-
-            return string.CompareOrdinal(a.Tile != null ? a.Tile.name : string.Empty, b.Tile != null ? b.Tile.name : string.Empty);
         }
 
         private static int CompareByScoreDescending(TileScan a, TileScan b)
@@ -415,43 +476,39 @@ namespace Y4NGZCompany.Contracts.PestControl
         }
 
         /// <summary>
-        /// Turns a completed scan into a comparable score. Square size dominates, but openness
-        /// around and within the tile is what stops the trap from being planned into a corridor.
+        /// Turns a completed scan into a comparable score through <see cref="PestControlPlacementMath"/>,
+        /// the one formula the tests share. Square size dominates, but openness around and
+        /// within the tile is what stops the trap from being planned into a corridor.
         /// </summary>
         private static void ScoreTile(TileScan scan)
         {
-            var score = new PestControlTileScore
+            float nearestFixture = scan.SquareCells > 0
+                ? FixtureReservationRegistry.GetNearestReservationCenterDistance(scan.SquareCenter)
+                : float.PositiveInfinity;
+
+            var fit = new PestControlTileFit(
+                scan.Tile != null ? scan.Tile.name : string.Empty,
+                scan.SquareCells * CellSizeMeters,
+                scan.BorderClearFraction,
+                scan.PlugsOppositeWalls,
+                scan.MedianCeiling,
+                scan.ClearFraction,
+                scan.AspectRatio,
+                scan.EntranceDistance,
+                nearestFixture);
+
+            scan.Fit = fit;
+            scan.Score = new PestControlTileScore
             {
-                SquareSideMeters = Mathf.Min(scan.SquareCells * CellSizeMeters, MaxFootprintMeters),
-                BorderClearFraction = scan.BorderClearFraction,
-                PlugsOppositeWalls = scan.PlugsOppositeWalls,
-                MedianCeilingMeters = scan.MedianCeiling,
-                ClearFraction = scan.ClearFraction,
-                AspectRatio = scan.AspectRatio,
-                EntranceDistance = scan.EntranceDistance
+                SquareSideMeters = Mathf.Min(fit.SquareSideMeters, MaxFootprintMeters),
+                BorderClearFraction = fit.BorderClearFraction,
+                PlugsOppositeWalls = fit.PlugsOppositeWalls,
+                MedianCeilingMeters = fit.MedianCeilingMeters,
+                ClearFraction = fit.ClearFraction,
+                AspectRatio = fit.AspectRatio,
+                EntranceDistance = fit.EntranceDistanceMeters,
+                Total = PestControlPlacementMath.Total(in fit)
             };
-
-            float total = ScoreSquareSideWeight * score.SquareSideMeters
-                          + ScoreBorderClearWeight * score.BorderClearFraction
-                          + ScoreCeilingWeight * score.MedianCeilingMeters
-                          + ScoreOpennessWeight * score.ClearFraction
-                          - ScoreEntranceWeight * score.EntranceDistance;
-
-            if (score.PlugsOppositeWalls)
-                total -= ScorePlugPenalty;
-
-            if (score.AspectRatio > HallwayAspectThreshold)
-                total -= ScoreAspectPenaltyWeight * (score.AspectRatio - HallwayAspectThreshold);
-
-            if (scan.SquareCells > 0)
-            {
-                float nearestFixture = FixtureReservationRegistry.GetNearestReservationCenterDistance(scan.SquareCenter);
-                if (nearestFixture >= 0f && nearestFixture < FixtureSeparationMeters)
-                    total -= ScoreFixtureCrowdingWeight * (FixtureSeparationMeters - nearestFixture);
-            }
-
-            score.Total = total;
-            scan.Score = score;
         }
 
         private static void Apply(PestControlTrapPlacement result, TileScan scan, bool meetsMinimum)
@@ -463,13 +520,24 @@ namespace Y4NGZCompany.Contracts.PestControl
             result.Yaw = scan.Yaw;
             result.FootprintMeters = Mathf.Min(scan.SquareCells * CellSizeMeters, MaxFootprintMeters);
             result.EntrancePathDistance = scan.EntranceDistance;
-            result.RingMeters = scan.RingMeters;
+            // Read now, before this rig's own claim exists, so the log shows how far the winner
+            // sits from the fixtures that were already placed.
+            result.NearestClaimMeters = scan.SquareCells > 0
+                ? FixtureReservationRegistry.GetNearestReservationCenterDistance(scan.SquareCenter)
+                : float.PositiveInfinity;
             result.MeetsMinimumFootprint = meetsMinimum;
             result.IsBestEffort = !meetsMinimum;
             result.Cells = scan.Cells;
             result.CeilingClearanceMeters = scan.MinCeiling;
             result.MedianCeilingMeters = scan.MedianCeiling;
             result.Score = scan.Score.Total;
+        }
+
+        private static string FormatNearestClaim(float meters)
+        {
+            return float.IsNaN(meters) || float.IsInfinity(meters) || meters < 0f
+                ? "none"
+                : meters.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "m";
         }
 
         /// <summary>
@@ -589,7 +657,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                                  + forward * ((originJ + bestSide * 0.5f) * CellSizeMeters);
                 scan.SquareCenter = new Vector3(center.x, dominantFloorY, center.z);
 
-                MeasureSquareCeiling(ceilings, rejections, cellsX, bestSide, originI, originJ, scan);
+                MeasureSquareCeiling(ceilings, grid.CeilingHits, rejections, cellsX, bestSide, originI, originJ, scan);
                 MeasureSquareBorder(rejections, cellsX, cellsZ, bestSide, originI, originJ, scan);
 
                 for (int j = originJ; j <= bestEndJ; j++)
@@ -613,6 +681,7 @@ namespace Y4NGZCompany.Contracts.PestControl
 
         private static void MeasureSquareCeiling(
             float[] ceilings,
+            bool[] ceilingHits,
             PestControlCellRejection[] rejections,
             int cellsX,
             int side,
@@ -631,7 +700,10 @@ namespace Y4NGZCompany.Contracts.PestControl
                         continue;
 
                     float value = ceilings[index];
-                    samples.Add(value);
+                    // Do not reward open/unroofed cells (missed >9m ray) with maximum ceiling score;
+                    // cap their median contribution to MinCeilingMeters so real roofed rooms win.
+                    bool hasRealCeiling = ceilingHits == null || (index < ceilingHits.Length && ceilingHits[index]);
+                    samples.Add(hasRealCeiling ? value : MinCeilingMeters);
                     if (value < min)
                         min = value;
                 }
@@ -856,13 +928,24 @@ namespace Y4NGZCompany.Contracts.PestControl
             return false;
         }
 
-        private static void LogResult(PestControlTrapPlacement result)
+        /// <summary>
+        /// Writes the <c>PEST_PLACEMENT</c> summary and its scoreboard. The probe's own call (the
+        /// diagnostic entry points) reports the pre-accessory verdict. Production calls it once,
+        /// after the site is decided, with <paramref name="decision"/> (its candidate, volume and
+        /// lever tokens), and the verdict is then the final production one.
+        /// </summary>
+        private static void LogResult(
+            PestControlTrapPlacement result,
+            string decision = null,
+            bool requireReservation = false)
         {
             if (!result.HasResult)
             {
                 ContractsBootstrap.Log?.LogWarning(
                     $"[MoonContracts.PestControl] PEST_PLACEMENT no-result tilesConsidered={result.TilesConsidered} " +
-                    $"tilesScanned={result.TilesScanned} cells={result.CellsSampled} rejects[{result.Rejections}]");
+                    $"tilesScanned={result.TilesScanned} cells={result.CellsSampled} rejects[{result.Rejections}] " +
+                    $"entrances={result.EntranceCount}" +
+                    (decision != null ? " top=none " + decision : string.Empty));
                 return;
             }
 
@@ -872,22 +955,28 @@ namespace Y4NGZCompany.Contracts.PestControl
                 out float restBottom,
                 out float postHeight);
 
-            // "pre-accessory", not "production", because this runs inside the probe — before
-            // TryFinalizePlacementAccessories has walked the lever outset ladder or the lamp ring.
-            // The lever pose is still unresolved here, so this line reports
+            // "pre-accessory", not "production", on the probe's own line, because that runs inside
+            // the probe — before TryFinalizePlacementAccessories has walked the lever outset ladder
+            // or the lamp ring. The lever pose is still unresolved there, so that line reports
             // REJECTED [lever-floor-unavailable] on runs that go on to place and spawn perfectly.
-            // The accurate verdict is the one the registry and the debug API log after finalization.
+            // The production line is written after finalization and carries the real verdict.
+            string verdict = decision != null
+                ? "production=" + result.BuildProductionValiditySummary(requireReservation)
+                : "pre-accessory=" + result.BuildProductionValiditySummary();
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts.PestControl] PEST_PLACEMENT source='{result.PlacementSource}' " +
-                $"pre-accessory={result.BuildProductionValiditySummary()} tile='{result.TileName}' score={result.Score:0.0} " +
+                $"{verdict} tile='{result.TileName}' score={result.Score:0.0} " +
                 $"center=({result.Center.x:0.0},{result.Center.y:0.0},{result.Center.z:0.0}) " +
                 $"footprint={result.FootprintMeters:0.00}m yaw={result.Yaw:0.0} " +
                 $"ceiling=min{result.CeilingClearanceMeters:0.00}m/med{result.MedianCeilingMeters:0.00}m " +
                 $"cage={cageHeight:0.00}m rest={restBottom:0.00}m posts={postHeight:0.00}m " +
-                $"entrancePath={result.EntrancePathDistance:0.0}m ring={result.RingMeters:0} " +
+                $"top={CageTopMeters(cageHeight, restBottom, postHeight):0.00}m " +
+                $"entrancePath={result.EntrancePathDistance:0.0}m " +
                 $"tilesConsidered={result.TilesConsidered} tilesScanned={result.TilesScanned} " +
                 $"cells={result.CellsSampled} clear={result.CellsClear} rejects[{result.Rejections}] " +
-                $"{(result.MeetsMinimumFootprint ? "meets-minimum" : "BEST-EFFORT")}");
+                $"entrances={result.EntranceCount} nearestClaim={FormatNearestClaim(result.NearestClaimMeters)} " +
+                $"{(result.MeetsMinimumFootprint ? "meets-minimum" : "BEST-EFFORT")}" +
+                (decision != null ? " " + decision : string.Empty));
 
             if (result.ScoreBoard == null)
                 return;
@@ -903,14 +992,16 @@ namespace Y4NGZCompany.Contracts.PestControl
         {
             internal readonly Tile Tile;
             internal readonly float EntranceDistance;
+            internal readonly float AreaSquareMeters;
 
             /// <summary>#686: identity verdict from <see cref="TileRoomClassifierRuntime"/>; transit tiles are dropped whenever any room exists.</summary>
             internal readonly bool IsRoom;
 
-            internal TileCandidate(Tile tile, float entranceDistance, bool isRoom)
+            internal TileCandidate(Tile tile, float entranceDistance, float areaSquareMeters, bool isRoom)
             {
                 Tile = tile;
                 EntranceDistance = entranceDistance;
+                AreaSquareMeters = areaSquareMeters;
                 IsRoom = isRoom;
             }
         }
@@ -919,7 +1010,6 @@ namespace Y4NGZCompany.Contracts.PestControl
         {
             internal Tile Tile;
             internal float EntranceDistance;
-            internal float RingMeters;
             internal float Yaw;
             internal float DominantFloorY;
             internal int SquareCells;
@@ -933,6 +1023,7 @@ namespace Y4NGZCompany.Contracts.PestControl
             internal float BorderClearFraction;
             internal bool PlugsOppositeWalls;
             internal PestControlTileScore Score;
+            internal PestControlTileFit Fit;
             internal PestControlRejectionTally Rejections;
             internal List<PestControlCellSample> Cells = new List<PestControlCellSample>();
         }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using GameNetcodeStuff;
 using UnityEngine;
 
@@ -13,11 +14,10 @@ namespace Y4NGZCompany.Contracts._Shared
         internal const int MaxNotesPerPlayer = 3;
         // Hard ceiling on a rendered note line, decoration included.
         internal const int NoteWordLimit = 12;
-        // #555: the bullet the report renders in front of every note line. ASCII on purpose
+        // The bullet the report renders in front of every note line. ASCII on purpose
         // - the endgame report draws in the vanilla bitmap terminal face, and a typographic
-        // bullet - "*" was the old one, a small right-pointing triangle the obvious upgrade -
-        // cannot be confirmed present in that atlas from outside the game. A missing glyph
-        // renders as a blank box on every line of every slot, so this stays ASCII.
+        // bullet cannot be confirmed present in that atlas from outside the game. A missing
+        // glyph renders as a blank box on every line of every slot, so this stays ASCII.
         internal const string NoteBullet = ">";
         // Sits below Combat (84) and above Exposure (58): a contributed employee fact
         // fills an empty slot but never outranks a death, objective, scrap or kill note.
@@ -31,12 +31,11 @@ namespace Y4NGZCompany.Contracts._Shared
         private static readonly Dictionary<GrabbableObject, ulong> LastScrapHolderByObject = new Dictionary<GrabbableObject, ulong>();
         private static readonly Dictionary<int, ulong> LastEnemyHitByClientId = new Dictionary<int, ulong>();
         private static readonly HashSet<int> CountedKilledEnemies = new HashSet<int>();
-        private static readonly List<string> ObjectiveFacts = new List<string>();
         private static readonly HashSet<string> ConsumedProgressionEventIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static int _snapshotShipScrapValue;
         private static int _snapshotCasualties;
         private static int _snapshotEnemyKills;
-        /// <summary>#944 S11 U6: the last summary line actually printed, so the host's double
+        /// <summary>The last summary line actually printed, so the host's double
         /// EndOfGameClientRpc invocation prints it once. Cleared by <see cref="Reset"/>.</summary>
         private static string _lastCapturedSummary;
         private static float _nextThreatSampleRealtime;
@@ -50,8 +49,7 @@ namespace Y4NGZCompany.Contracts._Shared
             "Disconnected before extraction.",
             "Died to Bracken inside.",
             "Died inside; cause unknown.",
-            "4 defuse inputs, 2 mistakes.",
-            "3 defuse inputs, no mistakes.",
+            "Died from a fall outside.",
             "Piloted the cart 2m 37s",
             "$206 scrap delivered.",
             "$206 scrap found.",
@@ -59,16 +57,15 @@ namespace Y4NGZCompany.Contracts._Shared
             "2m 37s on Shadow Raid.",
             "2m 37s on Blackout Audit.",
             "540 steps surveyed.",
-            "2m 37s chasing Whistleblower leads.",
+            "2m 37s hunting the witness.",
             "2m 37s through the breach.",
             "2m 37s on Pest Control.",
             "2m 37s hauling waste.",
-            "2m 37s on the Defuse site.",
             "2m 37s escorting the payload.",
             "2m 37s inside the facility.",
             "540 steps covered.",
-            // Sub-objective stems. #1202: verb first, past tense, no trailing period, and a
-            // repeat count inside the sentence except on the two kinds that kept a trailing xN.
+            // Sub-objective stems: verb first, past tense, no trailing period, and a
+            // repeat count inside the sentence except on the two kinds that carry a trailing xN.
             "Planted 3 survey beacons",
             "Cracked the container",
             "Survived wave 3",
@@ -77,7 +74,11 @@ namespace Y4NGZCompany.Contracts._Shared
             "Trapped 2 specimens",
             "Restored 2 breaker boxes",
             "Pulled the audit lever",
-            "Crew placed 3 ritual items"
+            "Crew placed 3 ritual items",
+            // Side-objective stems (PerformanceReportWording.DescribeSideObjective).
+            "Completed the Grand Armory objective",
+            "Completed the Crowd trial",
+            "Searched the crashed ship"
         };
 
         internal static void Reset(string reason = null)
@@ -87,7 +88,6 @@ namespace Y4NGZCompany.Contracts._Shared
             LastScrapHolderByObject.Clear();
             LastEnemyHitByClientId.Clear();
             CountedKilledEnemies.Clear();
-            ObjectiveFacts.Clear();
             ConsumedProgressionEventIds.Clear();
             PerformanceReportNoteContributions.Clear(reason);
             PerformanceReportXpAmounts.Clear(reason);
@@ -96,7 +96,7 @@ namespace Y4NGZCompany.Contracts._Shared
             _snapshotCasualties = 0;
             _snapshotEnemyKills = 0;
             _nextThreatSampleRealtime = 0f;
-            // #944 S11 U6: a new round may legitimately produce a byte-identical summary, so the
+            // A new round may legitimately produce a byte-identical summary, so the
             // dedupe memory is cleared with the rest of the round state.
             _lastCapturedSummary = null;
             if (!string.IsNullOrWhiteSpace(reason))
@@ -128,17 +128,16 @@ namespace Y4NGZCompany.Contracts._Shared
             _snapshotShipScrapValue = Mathf.Max(0, MoonContractState.GetShipScrapValue());
             _snapshotCasualties = Mathf.Max(0, playersDead);
             _snapshotEnemyKills = PlayerStatsByClientId.Values.Sum(stats => Mathf.Max(0, stats.MonstersKilled));
-            // #944 S11 U6: the second caller is netcode, not code. The only call site is the
+            // The second caller is netcode, not code. The only call site is the
             // StartOfRound.EndOfGameClientRpc prefix (MoonContractPatches.cs:920), and on the host a
             // ClientRpc method body runs twice - once as the send, once as the local invoke - so the
-            // capture ran twice and printed the identical summary twice (run 1 lines 38294-38295,
-            // 28 ms apart; run 2 lines 44870-44871, 27 ms apart). The capture itself is idempotent
-            // and stays; only the line is deduplicated, and on the value it reports rather than on a
-            // frame number, because the two invocations are not guaranteed to share a frame.
+            // capture runs twice and would print the identical summary twice. The capture itself is
+            // idempotent and stays; only the line is deduplicated, and on the value it reports rather
+            // than on a frame number, because the two invocations are not guaranteed to share a frame.
             string summary =
                 "[MoonContracts.ReportStats] Captured round summary: " +
                 $"players={Mathf.Max(1, playerCount)}, casualties={_snapshotCasualties}, insured={Mathf.Max(0, bodiesInsured)}, " +
-                $"shipScrap=${_snapshotShipScrapValue}, kills={_snapshotEnemyKills}, objectiveFacts={ObjectiveFacts.Count}.";
+                $"shipScrap=${_snapshotShipScrapValue}, kills={_snapshotEnemyKills}.";
             if (string.Equals(summary, _lastCapturedSummary, StringComparison.Ordinal))
                 return;
             _lastCapturedSummary = summary;
@@ -151,80 +150,90 @@ namespace Y4NGZCompany.Contracts._Shared
             int casualties,
             int revisedQuota)
         {
-            // #555: whether the employee came back is stated first, then the economy, then
+            // Whether the employee came back is stated first, then the economy, then
             // combat, then the softer presence/activity lines, because the report around it is
             // a ledger. Priority both orders the rendered lines and decides which survive the
             // Take(MaxNotesPerPlayer), so the tiers below encode that reading order:
             // survival (120/118) > scrap (100/96) > paid objectives (92-88) > kills (84) >
             // contributed employee facts (<=64) > presence (58-44) > movement (32).
-            var indexedNotes = new List<IndexedPerformanceNote>();
-            var players = PlayerStatsByClientId.Values
-                .OrderBy(stats => stats.PlayerIndex)
-                .ThenBy(stats => stats.Name, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var players = new List<PlayerRoundStats>(PlayerStatsByClientId.Count);
+            foreach (PlayerRoundStats stats in PlayerStatsByClientId.Values)
+                InsertPlayerByIndexThenName(players, stats);
 
             if (players.Count == 0)
                 return Array.Empty<string>();
 
+            var indexedNotes = new List<IndexedPerformanceNote>(players.Count);
             for (int i = 0; i < players.Count; i++)
             {
                 PlayerRoundStats stats = players[i];
-                // One line per category keeps the slot varied, except for sub-objectives: those are
-                // the itemised list, so each distinct one keeps its own line.
-                List<string> lines = BuildPlayerNoteCandidates(stats, contract, completed, casualties, revisedQuota)
-                    .OrderByDescending(candidate => candidate.Priority)
-                    .ThenBy(candidate => candidate.Order)
-                    .GroupBy(candidate => candidate.Category == NoteCategory.SubObjective
-                        ? (object)candidate.Text
-                        : candidate.Category)
-                    .Select(group => group.First())
-                    .OrderByDescending(candidate => candidate.Priority)
-                    .ThenBy(candidate => candidate.Order)
-                    .Select(candidate => candidate.Text)
-                    .Where(line => !string.IsNullOrWhiteSpace(line))
-                    .Take(MaxNotesPerPlayer)
-                    .ToList();
-
-                string text = lines.Count > 0
-                    ? string.Join("\n", lines.Take(MaxNotesPerPlayer))
-                    : string.Empty;
-                indexedNotes.Add(new IndexedPerformanceNote(stats.PlayerIndex, text));
+                IReadOnlyList<NoteCandidate> candidates =
+                    BuildPlayerNoteCandidates(stats, contract, completed, casualties, revisedQuota);
+                indexedNotes.Add(new IndexedPerformanceNote(stats.PlayerIndex, SelectPlayerNoteText(candidates)));
             }
 
             int minimumSlotCount = StartOfRound.Instance?.allPlayerScripts?.Length ?? 0;
             return PerformanceReportNoteSlots.Build(minimumSlotCount, indexedNotes);
         }
 
-        internal static string CalculateGrade(
-            MoonContractType contract,
-            bool hasContract,
-            bool completed,
-            bool hazardPayApplied,
-            int casualties,
-            int quotaBeforeModifiers,
-            int revisedQuota,
-            int directivePercent)
+        // Stable insertion by (PlayerIndex, Name ignoring case), ties keeping dictionary order.
+        // A crew is a handful of players, so the shift is cheap.
+        private static void InsertPlayerByIndexThenName(List<PlayerRoundStats> players, PlayerRoundStats stats)
         {
-            float score = 62f;
-            if (hasContract)
-                score += completed ? 18f : -18f;
-            else
-                score += 2f;
+            int at = players.Count;
+            while (at > 0)
+            {
+                PlayerRoundStats before = players[at - 1];
+                int compare = before.PlayerIndex.CompareTo(stats.PlayerIndex);
+                if (compare == 0)
+                    compare = StringComparer.OrdinalIgnoreCase.Compare(before.Name, stats.Name);
+                if (compare <= 0)
+                    break;
+                at--;
+            }
 
-            int quotaBasis = Mathf.Max(1, quotaBeforeModifiers);
-            float scrapRatio = Mathf.Clamp01(_snapshotShipScrapValue / (float)quotaBasis);
-            score += scrapRatio * 18f;
-            score -= Mathf.Max(0, casualties) * 12f;
-            score += Mathf.Min(8f, _snapshotEnemyKills * 2f);
-            score += Mathf.Min(8f, ObjectiveFacts.Count * 2f);
-            if (hazardPayApplied)
-                score += 4f;
-            if (hasContract && directivePercent <= 0 && completed)
-                score += 3f;
-            if (revisedQuota < quotaBeforeModifiers)
-                score += 2f;
+            players.Insert(at, stats);
+        }
 
-            return ScoreToGrade(score);
+        /// <summary>
+        /// One slot's note text: candidates by priority (high first) then authoring order, one
+        /// line per category except sub-objectives, which keep each distinct line, blank lines
+        /// dropped, at most <see cref="MaxNotesPerPlayer"/> kept. A blank line still claims its
+        /// category. Orders are unique per list, so the sort is total.
+        /// </summary>
+        private static string SelectPlayerNoteText(IReadOnlyList<NoteCandidate> candidates)
+        {
+            var sorted = new List<NoteCandidate>(candidates.Count);
+            for (int i = 0; i < candidates.Count; i++)
+                sorted.Add(candidates[i]);
+            sorted.Sort((a, b) => a.Priority != b.Priority ? b.Priority.CompareTo(a.Priority) : a.Order.CompareTo(b.Order));
+
+            int seenCategories = 0;
+            List<string> seenSubObjectives = null;
+            var lines = new List<string>(MaxNotesPerPlayer);
+            for (int i = 0; i < sorted.Count && lines.Count < MaxNotesPerPlayer; i++)
+            {
+                NoteCandidate candidate = sorted[i];
+                if (candidate.Category == NoteCategory.SubObjective)
+                {
+                    seenSubObjectives = seenSubObjectives ?? new List<string>();
+                    if (seenSubObjectives.Contains(candidate.Text))
+                        continue;
+                    seenSubObjectives.Add(candidate.Text);
+                }
+                else
+                {
+                    int bit = 1 << (int)candidate.Category;
+                    if ((seenCategories & bit) != 0)
+                        continue;
+                    seenCategories |= bit;
+                }
+
+                if (!string.IsNullOrWhiteSpace(candidate.Text))
+                    lines.Add(candidate.Text);
+            }
+
+            return lines.Count > 0 ? string.Join("\n", lines) : string.Empty;
         }
 
         internal static string BuildNoteCatalogAudit()
@@ -268,7 +277,15 @@ namespace Y4NGZCompany.Contracts._Shared
             if (progressionEvent == null || string.IsNullOrWhiteSpace(progressionEvent.EventId))
                 return;
 
-            // #1202: the wording lives in the engine-free PerformanceReportWording so the
+            // A side objective is not a contract act. It has its own wording and its own
+            // line rule, so it never reaches the act merge below (its MergeKey is empty anyway).
+            if (PerformanceReportWording.IsSideObjectiveKind(progressionEvent.Kind))
+            {
+                RecordSideObjectiveEvent(progressionEvent);
+                return;
+            }
+
+            // The wording lives in the engine-free PerformanceReportWording so the
             // regression suite can run it. What is resolved here is the count-independent merge
             // key (the line as it reads for a single act) plus the identity - kind, and the
             // audit-lever variant - the note build renders from.
@@ -280,11 +297,11 @@ namespace Y4NGZCompany.Contracts._Shared
             if (!ConsumedProgressionEventIds.Add(progressionEvent.EventId))
                 return;
 
-            // #1201 (Lawson, 2026-09-22): a crew award - every player in the round received this
+            // A crew award - every player in the round received this
             // same occurrence - is not something this player did, so it writes no line on any
-            // peer for any slot. Its XP still counts in the shift total; the ledger keeps it out
-            // of the remainder. A kind with both attributed and crew occurrences therefore shows
-            // only the attributed count. Solo rounds are never crew-wide, so they show everything.
+            // peer for any slot, and the report's Notes never list its XP. A kind
+            // with both attributed and crew occurrences therefore shows only the attributed count.
+            // Solo rounds are never crew-wide, so they show everything.
             if (progressionEvent.CrewWide)
                 return;
 
@@ -322,7 +339,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 .FirstOrDefault(credit => string.Equals(credit.Key, key, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
             {
-                // #794: a completion marker that shares a line - the full blackout restore
+                // A completion marker that shares a line - the full blackout restore
                 // that follows the last breaker - joins the line for its XP but is not another
                 // act of it, so it does not raise the count.
                 if (!PerformanceReportWording.IsCompletionMarker(kind))
@@ -340,51 +357,57 @@ namespace Y4NGZCompany.Contracts._Shared
             return kind == ContractProgressionEventKind.ContainmentBreachWaveSurvived;
         }
 
-        private static string AppendSource(string label, string source)
+        /// <summary>
+        /// One Notes line per side objective (source and entry) for the player a completion
+        /// or a reward claim was credited to; which events qualify is
+        /// <see cref="PerformanceReportWording.TryReadSideObjectiveNote"/> (no step, no crew award).
+        /// The completion and the claim by the same player are one line, never "x2". The line
+        /// remembers which of the two kinds fed it; its XP is those kinds' amounts under
+        /// Y4NGZUpgrades' kind-only keys, allotted by <see cref="PerformanceReportWording.TakeSideObjectiveXp"/>.
+        /// </summary>
+        private static void RecordSideObjectiveEvent(ContractProgressionEvent progressionEvent)
         {
-            string trimmed = string.IsNullOrWhiteSpace(source) ? string.Empty : source.Trim();
-            if (trimmed.Length == 0 || string.Equals(trimmed, "host zone snapshot", StringComparison.OrdinalIgnoreCase))
-                return label;
+            if (!PerformanceReportWording.TryReadSideObjectiveNote(
+                    progressionEvent.Kind, progressionEvent.CrewWide, progressionEvent.EventId, out string source, out string entry))
+            {
+                return;
+            }
 
-            return $"{label} ({trimmed})";
+            if (!ConsumedProgressionEventIds.Add(progressionEvent.EventId))
+                return;
+
+            PlayerRoundStats stats = GetOrCreatePlayerStats(progressionEvent.PlayerClientId);
+            if (stats == null)
+                return;
+
+            for (int i = 0; i < stats.SideObjectives.Count; i++)
+            {
+                SideObjectiveCredit existing = stats.SideObjectives[i];
+                if (string.Equals(existing.Source, source, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.Entry, entry, StringComparison.OrdinalIgnoreCase))
+                {
+                    existing.Kinds.Add(progressionEvent.Kind);
+                    return;
+                }
+            }
+
+            stats.SideObjectives.Add(new SideObjectiveCredit(
+                source,
+                entry,
+                PerformanceReportWording.DescribeSideObjective(source, progressionEvent.SourceLabel),
+                progressionEvent.Kind));
         }
 
+        /// <summary>
+        /// Harmony seam kept for Y4NGZUpgrades: its <c>BlackoutBreakerRestoredPatch</c> postfixes
+        /// this method by name and signature to feed the BREAKERS RESTORED employee statistic, so
+        /// it must keep its name and its <c>(int, int)</c> signature. The body is empty on
+        /// purpose; <see cref="MethodImplOptions.NoInlining"/> stops the JIT inlining the empty
+        /// call away, which would bypass the patch.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         internal static void RecordBlackoutBreakerRestored(int restoredCount, int totalCount)
         {
-            AddObjectiveFact($"* Breakers restored: {Mathf.Max(0, restoredCount)}/{Mathf.Max(1, totalCount)}");
-        }
-
-        internal static void RecordSurveyDronePlaced(int placedCount, int totalCount)
-        {
-            AddObjectiveFact($"* Survey beacons placed: {Mathf.Max(0, placedCount)}/{Mathf.Max(1, totalCount)}");
-        }
-
-        internal static void RecordDefuseWireCut(PlayerControllerB player, bool accepted, int wireSlot)
-        {
-            PlayerRoundStats stats = GetOrCreatePlayerStats(player);
-            if (stats != null)
-            {
-                stats.DefuseWireCuts++;
-                if (!accepted)
-                    stats.DefuseMistakes++;
-            }
-
-            AddObjectiveFact(accepted
-                ? $"* Wire {Mathf.Max(1, wireSlot + 1)} accepted"
-                : $"* Wire {Mathf.Max(1, wireSlot + 1)} rejected");
-        }
-
-        internal static void RecordDefuseCodeSubmitted(PlayerControllerB player, bool accepted)
-        {
-            PlayerRoundStats stats = GetOrCreatePlayerStats(player);
-            if (stats != null)
-            {
-                stats.DefuseCodeSubmits++;
-                if (!accepted)
-                    stats.DefuseMistakes++;
-            }
-
-            AddObjectiveFact(accepted ? "* Defuse code accepted" : "* Defuse code denied");
         }
 
         internal static void RecordPayloadPilotSeconds(PlayerControllerB player, float seconds)
@@ -424,7 +447,7 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// #805: the crew member the enemy-hit ledger last recorded against <paramref name="enemy"/>,
+        /// The crew member the enemy-hit ledger last recorded against <paramref name="enemy"/>,
         /// or the unknown-player sentinel. This is the same ledger the report's own "hostiles
         /// killed" line is built on, so the LGU extermination cull credits exactly the player the
         /// kill would already have been shown against. A bug lost to a landmine, an eyeless dog or
@@ -454,12 +477,10 @@ namespace Y4NGZCompany.Contracts._Shared
                 && PlayerStatsByClientId.TryGetValue(clientId, out PlayerRoundStats stats))
             {
                 stats.MonstersKilled++;
-                AddObjectiveFact("* Monster neutralized");
             }
             else
             {
                 _snapshotEnemyKills++;
-                AddObjectiveFact("* Monster neutralized");
             }
         }
 
@@ -560,7 +581,9 @@ namespace Y4NGZCompany.Contracts._Shared
                 {
                     stats.HasDeathLocation = true;
                     stats.DiedInsideFactory = player.isInsideFactory || stats.LastAliveInsideFactory;
-                    stats.DeathEnemyName = ResolveLikelyDeathEnemyName(player, stats);
+                    // An explicit fall is better evidence than a nearby enemy.
+                    stats.Fell = player.causeOfDeath == CauseOfDeath.Gravity;
+                    stats.DeathEnemyName = stats.Fell ? null : ResolveLikelyDeathEnemyName(player, stats);
                 }
             }
         }
@@ -658,7 +681,7 @@ namespace Y4NGZCompany.Contracts._Shared
             if (enemy == null)
                 return string.Empty;
 
-            // #716/E5: enemyName is the internal id ("Flowerman"), not the name the note
+            // enemyName is the internal id ("Flowerman"), not the name the note
             // catalogue promises ("Bracken"). Unknown ids pass through unchanged.
             if (enemy.enemyType != null && !string.IsNullOrWhiteSpace(enemy.enemyType.enemyName))
                 return EnemyDisplayNames.Resolve(enemy.enemyType.enemyName);
@@ -668,7 +691,15 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal static IEnumerable<PerformanceReportNoteEntry> BuildXpNoteCandidates(int playerIndex)
         {
-            PlayerRoundStats stats = PlayerStatsByClientId.Values.FirstOrDefault(player => player.PlayerIndex == playerIndex);
+            PlayerRoundStats stats = null;
+            foreach (PlayerRoundStats candidate in PlayerStatsByClientId.Values)
+            {
+                if (candidate.PlayerIndex == playerIndex)
+                {
+                    stats = candidate;
+                    break;
+                }
+            }
             if (stats == null)
                 yield break;
             // General XP sources come from the payout authority. Only Company knows the
@@ -677,8 +708,6 @@ namespace Y4NGZCompany.Contracts._Shared
             int order = 0;
             AddSurvivalNoteCandidate(notes, stats, ref order);
             AddSubObjectiveNoteCandidates(notes, stats, ref order);
-            if (stats.DefuseMistakes > 0)
-                AddDefuseNoteCandidate(notes, stats, ref order);
             if (PerformanceReportXpAmounts.AmountFor(playerIndex, PerformanceReportXpAmounts.LineKeys.PayloadPilot) > 0)
                 AddPayloadNoteCandidate(notes, stats, MoonContractType.Payload, true, ref order);
             foreach (NoteCandidate note in notes)
@@ -708,7 +737,6 @@ namespace Y4NGZCompany.Contracts._Shared
             int order = 0;
             AddSurvivalNoteCandidate(candidates, stats, ref order);
             AddSubObjectiveNoteCandidates(candidates, stats, ref order);
-            AddDefuseNoteCandidate(candidates, stats, ref order);
             AddPayloadNoteCandidate(candidates, stats, contract, completed, ref order);
             AddScrapNoteCandidate(candidates, stats, ref order);
             AddCombatNoteCandidate(candidates, stats, ref order);
@@ -763,6 +791,23 @@ namespace Y4NGZCompany.Contracts._Shared
 
                 AddNoteCandidate(candidates, NoteCategory.SubObjective, 92, ref order, amount, text);
             }
+
+            // Side objectives ride the same tier and the same one-line-each rule. They are
+            // authored after the contract's own credits, so at equal priority a contract act keeps
+            // its slot first. Their XP keys name only the kind, so each kind's amount goes to the
+            // first line it fed and a second objective in the round reads none of it.
+            if (stats.SideObjectives.Count == 0)
+                return;
+
+            var spentSideObjectiveKinds = new HashSet<ContractProgressionEventKind>();
+            for (int i = 0; i < stats.SideObjectives.Count; i++)
+            {
+                SideObjectiveCredit credit = stats.SideObjectives[i];
+                int amount = PerformanceReportWording.TakeSideObjectiveXp(
+                    stats.PlayerIndex, credit.Kinds, spentSideObjectiveKinds);
+                AddNoteCandidate(
+                    candidates, NoteCategory.SubObjective, 92, ref order, amount, $"{NoteBullet} {credit.Label}");
+            }
         }
 
         private static void AddSurvivalNoteCandidate(List<NoteCandidate> candidates, PlayerRoundStats stats, ref int order)
@@ -794,6 +839,8 @@ namespace Y4NGZCompany.Contracts._Shared
             string location = stats.HasDeathLocation
                 ? (stats.DiedInsideFactory ? "inside" : "outside")
                 : "on site";
+            if (stats.Fell)
+                return $"{NoteBullet} Died from a fall {location}.";
             string enemy = string.IsNullOrWhiteSpace(stats.DeathEnemyName) ? string.Empty : stats.DeathEnemyName.Trim();
 
             if (!string.IsNullOrWhiteSpace(enemy))
@@ -802,35 +849,6 @@ namespace Y4NGZCompany.Contracts._Shared
             }
 
             return $"{NoteBullet} Died {location}; cause unknown.";
-        }
-
-        private static void AddDefuseNoteCandidate(List<NoteCandidate> candidates, PlayerRoundStats stats, ref int order)
-        {
-            int actions = Mathf.Max(0, stats.DefuseWireCuts) + Mathf.Max(0, stats.DefuseCodeSubmits);
-            if (actions <= 0)
-                return;
-
-            if (stats.DefuseMistakes > 0)
-            {
-                AddNoteCandidate(
-                    candidates,
-                    NoteCategory.ContractObjective,
-                    90,
-                    ref order,
-                    stats.PlayerIndex,
-                    PerformanceReportXpAmounts.LineKeys.DefuseInputs,
-                    $"{NoteBullet} {PerformanceReportWording.FormatCount(actions, "defuse input")}, {PerformanceReportWording.FormatCount(stats.DefuseMistakes, "mistake")}.");
-                return;
-            }
-
-            AddNoteCandidate(
-                candidates,
-                NoteCategory.ContractObjective,
-                88,
-                ref order,
-                stats.PlayerIndex,
-                PerformanceReportXpAmounts.LineKeys.DefuseInputs,
-                $"{NoteBullet} {PerformanceReportWording.FormatCount(actions, "defuse input")}, no mistakes.");
         }
 
         private static void AddCombatNoteCandidate(List<NoteCandidate> candidates, PlayerRoundStats stats, ref int order)
@@ -906,9 +924,10 @@ namespace Y4NGZCompany.Contracts._Shared
             if (stats.TimeInsideFactorySeconds < 20f && stats.StepsTaken < 80)
                 return;
 
-            // #794 (Lawson, 2026-09-03): a crew member who earned a sub-objective line already
-            // has the contract named on the report; the presence line was a second line about
-            // the same work. One act, one line.
+            // A crew member who earned a sub-objective line already
+            // has the contract named on the report; a presence line would be a second line about
+            // the same work. One act, one line. A side-objective line is not about the
+            // contract, so it lives in its own list and does not suppress this one.
             if (stats.SubObjectives.Count > 0)
                 return;
 
@@ -934,7 +953,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 case MoonContractType.Whistleblower:
                     AddNoteCandidate(
                         candidates, NoteCategory.Exposure, 56, ref order, stats.PlayerIndex, key,
-                        $"{NoteBullet} {duration} chasing Whistleblower leads.");
+                        $"{NoteBullet} {duration} hunting the witness.");
                     break;
                 case MoonContractType.ContainmentBreach:
                     AddNoteCandidate(
@@ -951,17 +970,12 @@ namespace Y4NGZCompany.Contracts._Shared
                         candidates, NoteCategory.Exposure, 56, ref order, stats.PlayerIndex, key,
                         $"{NoteBullet} {duration} hauling waste.");
                     break;
-                case MoonContractType.Defuse:
-                    AddNoteCandidate(
-                        candidates, NoteCategory.Exposure, 56, ref order, stats.PlayerIndex, key,
-                        $"{NoteBullet} {duration} on the Defuse site.");
-                    break;
                 case MoonContractType.Payload:
                     AddNoteCandidate(
                         candidates, NoteCategory.Exposure, 56, ref order, stats.PlayerIndex, key,
                         $"{NoteBullet} {duration} escorting the payload.");
                     break;
-                // #805: the five Lategame Upgrades-backed directives. These are the same
+                // The five Lategame Upgrades-backed directives. These are the same
                 // presence filler as their neighbours and not an attribution line: who did what
                 // on an LGU contract is carried by the sub-objective credits above, which
                 // suppress this line for anyone who earned one. What is left to say about a
@@ -1144,20 +1158,6 @@ namespace Y4NGZCompany.Contracts._Shared
             return $"{minutes.ToString(CultureInfo.InvariantCulture)}m {remainingSeconds.ToString("00", CultureInfo.InvariantCulture)}s";
         }
 
-        private static void AddObjectiveFact(string fact)
-        {
-            if (string.IsNullOrWhiteSpace(fact))
-                return;
-
-            fact = fact.Trim();
-            if (ObjectiveFacts.Contains(fact, StringComparer.OrdinalIgnoreCase))
-                return;
-
-            ObjectiveFacts.Add(fact);
-            if (ObjectiveFacts.Count > 24)
-                ObjectiveFacts.RemoveAt(0);
-        }
-
         private static void CaptureDeliveredScrapContributions()
         {
             foreach (PlayerRoundStats stats in PlayerStatsByClientId.Values)
@@ -1186,36 +1186,6 @@ namespace Y4NGZCompany.Contracts._Shared
                    && item.scrapValue > 0;
         }
 
-        private static string FormatInsideTime(float seconds)
-        {
-            seconds = Mathf.Max(0f, seconds);
-            int totalSeconds = Mathf.RoundToInt(seconds);
-            int minutes = totalSeconds / 60;
-            int remainingSeconds = totalSeconds % 60;
-            return $"{minutes.ToString(CultureInfo.InvariantCulture)}:{remainingSeconds.ToString("00", CultureInfo.InvariantCulture)}";
-        }
-
-        private static string ScoreToGrade(float score)
-        {
-            score = Mathf.Clamp(score, 0f, 100f);
-            if (score >= 97f) return "S+";
-            if (score >= 93f) return "S";
-            if (score >= 90f) return "S-";
-            if (score >= 87f) return "A+";
-            if (score >= 83f) return "A";
-            if (score >= 80f) return "A-";
-            if (score >= 77f) return "B+";
-            if (score >= 73f) return "B";
-            if (score >= 70f) return "B-";
-            if (score >= 67f) return "C+";
-            if (score >= 63f) return "C";
-            if (score >= 60f) return "C-";
-            if (score >= 57f) return "D+";
-            if (score >= 53f) return "D";
-            if (score >= 50f) return "D-";
-            return "F";
-        }
-
         private sealed class PlayerRoundStats
         {
             internal ulong ClientId;
@@ -1225,9 +1195,6 @@ namespace Y4NGZCompany.Contracts._Shared
             internal int StepsTaken;
             internal float DistanceMovedMeters;
             internal int MonstersKilled;
-            internal int DefuseWireCuts;
-            internal int DefuseCodeSubmits;
-            internal int DefuseMistakes;
             internal float PayloadPilotSeconds;
             internal int ScrapDiscoveredValue;
             internal int ScrapDeliveredValue;
@@ -1238,27 +1205,29 @@ namespace Y4NGZCompany.Contracts._Shared
             internal Vector3 LastKnownPosition;
             internal bool HasDeathLocation;
             internal bool DiedInsideFactory;
+            internal bool Fell;
             internal string DeathEnemyName;
             internal string LastThreatName;
             internal float LastThreatRealtime;
             internal bool HasLastPosition;
             internal Vector3 LastPosition;
             internal readonly List<SubObjectiveCredit> SubObjectives = new List<SubObjectiveCredit>();
+            internal readonly List<SideObjectiveCredit> SideObjectives = new List<SideObjectiveCredit>();
         }
 
         private sealed class SubObjectiveCredit
         {
-            // #1202: the count-independent merge key (the line as it reads for one act). The
+            // The count-independent merge key (the line as it reads for one act). The
             // rendered wording is rebuilt from LabelKind and Count at note-build time, so it
             // cannot be stored here: a merge changes it.
             internal readonly string Key;
             internal readonly ContractProgressionEventKind LabelKind;
-            // #794: the audit-lever restore reads as its own act, unlike every other
+            // The audit-lever restore reads as its own act, unlike every other
             // BlackoutAuditRestored, so the variant travels with the credit.
             internal readonly bool AuditLever;
             internal int Count;
             // Suppresses the "xN" suffix for credits whose Count the label itself carries: the
-            // wave survival milestone, and every kind that counts inside its sentence (#1202).
+            // wave survival milestone, and every kind that counts inside its sentence.
             internal readonly bool CountIsInLabel;
             // Every event kind that merged into this line, so the XP decoration can sum the
             // amounts recorded under each kind's line key.
@@ -1273,6 +1242,30 @@ namespace Y4NGZCompany.Contracts._Shared
                 AuditLever = auditLever;
                 Count = count;
                 CountIsInLabel = countIsInLabel;
+                Kinds.Add(kind);
+            }
+        }
+
+        /// <summary>
+        /// One side objective's Notes line for one player. Kept apart from
+        /// <see cref="SubObjectiveCredit"/>: it is not a contract act, so it neither merges with one
+        /// nor suppresses the contract presence line.
+        /// </summary>
+        private sealed class SideObjectiveCredit
+        {
+            // The objective: the completion and the claim of one objective share it.
+            internal readonly string Source;
+            internal readonly string Entry;
+            internal readonly string Label;
+            // The side-objective kinds that fed this line (completion, claim), for its XP.
+            internal readonly HashSet<ContractProgressionEventKind> Kinds =
+                new HashSet<ContractProgressionEventKind>();
+
+            internal SideObjectiveCredit(string source, string entry, string label, ContractProgressionEventKind kind)
+            {
+                Source = source;
+                Entry = entry;
+                Label = label;
                 Kinds.Add(kind);
             }
         }

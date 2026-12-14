@@ -1,14 +1,7 @@
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -52,6 +45,14 @@ public abstract partial class BundyAIBase
             return;
         }
 
+        // The door saw stands still facing the door it cuts.
+        if (_actionKind == ActionKind.DoorSaw)
+        {
+            HoldAgentWithoutReset();
+            FaceActionPoint(_doorSawFacePoint);
+            return;
+        }
+
         PlayerControllerB target = ResolveLockedActionTarget(BasicAttackRange + 2f);
         if (!IsLivingPlayer(target))
         {
@@ -59,8 +60,7 @@ public abstract partial class BundyAIBase
             return;
         }
 
-        if ((_actionKind == ActionKind.Finisher && _activeFinisherVictimPaired) ||
-            (_actionKind == ActionKind.Attack && _activeBasicVictimPaired))
+        if (_actionKind == ActionKind.Finisher && _activeFinisherVictimPaired)
         {
             MaintainPairedActionRootLock();
             HoldAgentWithoutReset();
@@ -70,11 +70,12 @@ public abstract partial class BundyAIBase
         if (!LungeAimActive)
             FaceActionTarget(target, ManualActionTurnSpeedDegrees);
 
-        // #281: mid-chain the recovery hold is what made him dead-stop between swings. While the
-        // sequence still owes reps he keeps closing on the live victim instead — the lunge was
-        // already cleared on impact, so this falls through to DriveActionApproach's plain
-        // action-walk branch and the cadence reads surge (during the swing), glide, surge.
-        if ((_actionImpactResolved && !IsChainAttackGlideActive()) || _actionKind == ActionKind.Emote)
+        // Mid-chain the recovery hold would dead-stop him between swings. While the sequence still
+        // owes reps he keeps closing on the live victim instead — the lunge was already cleared on
+        // impact, so this falls through to DriveActionApproach's plain action-walk branch and the
+        // cadence reads surge (during the swing), glide, surge. A spin in its walking advance
+        // (IsSpinAdvanceActive) keeps walking at him the same way.
+        if ((_actionImpactResolved && !IsChainAttackGlideActive() && !IsSpinAdvanceActive()) || _actionKind == ActionKind.Emote)
         {
             HoldAgentWithoutReset();
             return;
@@ -87,365 +88,6 @@ public abstract partial class BundyAIBase
     {
         FaceActionTarget(target);
         HoldAgentWithoutReset();
-    }
-
-    internal void ApplyPairedPlayableRootCorrection(
-        string actionId,
-        Transform attackerAnchor,
-        float elapsed,
-        float fallbackSequenceLength)
-    {
-        if (!_pairedActionRootLockActive ||
-            _actionKind != ActionKind.Finisher ||
-            !_activeFinisherVictimPaired ||
-            attackerAnchor == null ||
-            string.IsNullOrEmpty(actionId))
-        {
-            return;
-        }
-
-        if (!string.IsNullOrEmpty(_activePairedActionId) &&
-            !string.Equals(_activePairedActionId, actionId, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        PlayerControllerB victim = _activeFinisherVictim ?? _grabbedTarget ?? _actionTarget;
-        if (!IsLivingPlayer(victim) ||
-            !BundyPairedActionCatalog.TryGet(actionId, out BundyPairedActionDefinition action) ||
-            action == null)
-        {
-            return;
-        }
-
-        bool victimDebugAvailable = BundyVictimPlayableController.TryGetActiveDebugState(
-            victim,
-            this,
-            out Vector3 victimAnchor,
-            out Vector3 realPlayerAnchor,
-            out Vector3 desiredVictimAnchor,
-            out string victimDebugState);
-        if (!victimDebugAvailable)
-        {
-            if (SyncDebugLogs)
-            {
-                LogDiagnostic(
-                    $"BundySyncDebug root skipped-victim-debug: frame={Time.frameCount}, action='{actionId}', " +
-                    $"victim={PlayerLabel(victim)}, elapsed={elapsed:F3}/{fallbackSequenceLength:F3}, " +
-                    $"bundyRoot={FormatVector(transform.position)}, attackerAnchor={FormatVector(attackerAnchor.position)}.");
-            }
-            return;
-        }
-
-        if (string.Equals(action.kind, "Finisher", StringComparison.OrdinalIgnoreCase))
-        {
-            MaintainPairedActionRootLock();
-            string presentationState = IsChainsawFinisherActionId(actionId)
-                ? DisablePairedPresentationLift(victim, "chainsaw")
-                : ApplyPairedPresentationGrounding(victim);
-            if (SyncDebugLogs && Time.time >= _nextPairedSyncDebugAt)
-            {
-                _nextPairedSyncDebugAt = Time.time + 0.25f;
-                _pairedSyncDebugTick++;
-                LogDiagnostic(
-                    $"BundySyncDebug root pinned: tick={_pairedSyncDebugTick}, frame={Time.frameCount}, " +
-                    $"action='{actionId}', elapsed={elapsed:F3}/{fallbackSequenceLength:F3}, " +
-                    $"bundyRoot={FormatVector(transform.position)}, lockedRoot={FormatVector(_pairedActionRootPosition)}, " +
-                    $"attackerAnchor={FormatVector(attackerAnchor.position)}, victimSourceAnchor={FormatVector(victimAnchor)}, " +
-                    $"victimPlayerAnchor={FormatVector(realPlayerAnchor)}, victimDesiredAnchor={FormatVector(desiredVictimAnchor)}, " +
-                    $"{presentationState}, {victimDebugState}.");
-            }
-            return;
-        }
-
-        bool pelvisPin = false;
-        Vector3 anchorDelta = SamplePairedAnchorDelta(action, elapsed, fallbackSequenceLength);
-        Vector3 desiredAttackerAnchor = victimAnchor - (_pairedActionRootRotation * anchorDelta);
-        Vector3 rawCorrection = desiredAttackerAnchor - attackerAnchor.position;
-        rawCorrection.y = 0f;
-        Vector3 correction = rawCorrection;
-
-        if (!IsFinite(correction))
-        {
-            LogPairedSyncDebug(
-                actionId,
-                pelvisPin,
-                elapsed,
-                fallbackSequenceLength,
-                attackerAnchor.position,
-                victimAnchor,
-                realPlayerAnchor,
-                desiredVictimAnchor,
-                anchorDelta,
-                desiredAttackerAnchor,
-                rawCorrection,
-                Vector3.zero,
-                "skipped-nonfinite",
-                victimDebugState);
-            return;
-        }
-
-        if (correction.sqrMagnitude < PairedRootCorrectionDeadZone * PairedRootCorrectionDeadZone)
-        {
-            LogPairedSyncDebug(
-                actionId,
-                pelvisPin,
-                elapsed,
-                fallbackSequenceLength,
-                attackerAnchor.position,
-                victimAnchor,
-                realPlayerAnchor,
-                desiredVictimAnchor,
-                anchorDelta,
-                desiredAttackerAnchor,
-                rawCorrection,
-                Vector3.zero,
-                "deadzone",
-                victimDebugState);
-            return;
-        }
-
-        float distance = correction.magnitude;
-        float maxDistance = PairedRootCorrectionMaxDistance;
-        if (distance > maxDistance)
-        {
-            LogPairedSyncDebug(
-                actionId,
-                pelvisPin,
-                elapsed,
-                fallbackSequenceLength,
-                attackerAnchor.position,
-                victimAnchor,
-                realPlayerAnchor,
-                desiredVictimAnchor,
-                anchorDelta,
-                desiredAttackerAnchor,
-                rawCorrection,
-                Vector3.zero,
-                "skipped-max",
-                victimDebugState);
-            if (Time.time >= _nextPairedRootCorrectionLogAt)
-            {
-                _nextPairedRootCorrectionLogAt = Time.time + PairedRootCorrectionLogInterval;
-                LogDiagnostic(
-                    $"Paired root correction skipped '{actionId}' ({(pelvisPin ? "pelvis-pin" : "metadata-delta")}): " +
-                    $"correction={distance:F2}m, max={maxDistance:F2}m, " +
-                    $"attackerAnchor={FormatVector(attackerAnchor.position)}, victimAnchor={FormatVector(victimAnchor)}.");
-            }
-            return;
-        }
-
-        if (distance > PairedRootCorrectionMaxStep)
-            correction = correction.normalized * PairedRootCorrectionMaxStep;
-
-        _pairedActionRootPosition += correction;
-        transform.position += correction;
-
-        if (agent != null && agent.enabled && agent.isOnNavMesh)
-            agent.nextPosition = _pairedActionRootPosition;
-
-        LogPairedSyncDebug(
-            actionId,
-            pelvisPin,
-            elapsed,
-            fallbackSequenceLength,
-            attackerAnchor.position,
-            victimAnchor,
-            realPlayerAnchor,
-            desiredVictimAnchor,
-            anchorDelta,
-            desiredAttackerAnchor,
-            rawCorrection,
-            correction,
-            "applied",
-            victimDebugState);
-
-        if (Time.time >= _nextPairedRootCorrectionLogAt)
-        {
-            _nextPairedRootCorrectionLogAt = Time.time + PairedRootCorrectionLogInterval;
-            LogDiagnostic(
-                $"Paired root correction '{actionId}' ({(pelvisPin ? "pelvis-pin" : "metadata-delta")}): " +
-                $"step={FormatVector(correction)}, " +
-                $"remaining={(desiredAttackerAnchor - attackerAnchor.position).magnitude:F2}m, " +
-                $"elapsed={elapsed:F2}/{fallbackSequenceLength:F2}.");
-        }
-    }
-
-    private string ApplyPairedPresentationGrounding(PlayerControllerB victim)
-    {
-        if (!_pairedActionRootLockActive || _actionKind != ActionKind.Finisher)
-            return "presentationLift=<inactive>";
-
-        float groundY = _pairedActionRootPosition.y + PairedPresentationGroundClearance;
-        bool foundMin = false;
-        float minY = float.PositiveInfinity;
-        float attackerMinY = 0f;
-        float victimMinY = 0f;
-        bool attackerBounds = creatureAnimator != null &&
-            TryGetSkinnedRendererMinY(creatureAnimator.gameObject, out attackerMinY);
-        bool victimBounds = BundyVictimPlayableController.TryGetActiveVisibleBoundsMinY(victim, this, out victimMinY);
-
-        if (attackerBounds)
-        {
-            minY = Mathf.Min(minY, attackerMinY);
-            foundMin = true;
-        }
-
-        if (victimBounds)
-        {
-            minY = Mathf.Min(minY, victimMinY);
-            foundMin = true;
-        }
-
-        if (!foundMin || !IsFinite(minY))
-        {
-            ApplyPairedPresentationLift(victim, _pairedPresentationLiftY);
-            return
-                $"presentationLift={_pairedPresentationLiftY:F3}, groundY={groundY:F3}, " +
-                $"minY=<none>, attackerBounds={attackerBounds}, victimBounds={victimBounds}";
-        }
-
-        float requiredLift = groundY - minY;
-        bool changed = false;
-        if (requiredLift > 0.005f)
-        {
-            float nextLift = Mathf.Clamp(_pairedPresentationLiftY + requiredLift, 0f, PairedPresentationMaxLift);
-            if (nextLift > _pairedPresentationLiftY + 0.005f)
-            {
-                _pairedPresentationLiftY = nextLift;
-                changed = true;
-            }
-        }
-
-        ApplyPairedPresentationLift(victim, _pairedPresentationLiftY);
-
-        if ((changed || Time.time >= _nextPairedPresentationLogAt) && _pairedPresentationLiftY > 0.005f)
-        {
-            _nextPairedPresentationLogAt = Time.time + PairedPresentationLogInterval;
-            LogDiagnostic(
-                $"Paired presentation grounding: lift={_pairedPresentationLiftY:F3}, groundY={groundY:F3}, " +
-                $"minY={minY:F3}, attackerMinY={(attackerBounds ? attackerMinY.ToString("F3") : "<none>")}, " +
-                $"victimMinY={(victimBounds ? victimMinY.ToString("F3") : "<none>")}, changed={changed}.");
-        }
-
-        return
-            $"presentationLift={_pairedPresentationLiftY:F3}, groundY={groundY:F3}, minY={minY:F3}, " +
-            $"attackerMinY={(attackerBounds ? attackerMinY.ToString("F3") : "<none>")}, " +
-            $"victimMinY={(victimBounds ? victimMinY.ToString("F3") : "<none>")}";
-    }
-
-    private string DisablePairedPresentationLift(PlayerControllerB victim, string reason)
-    {
-        _pairedPresentationLiftY = 0f;
-        ApplyPairedPresentationLift(victim, 0f);
-        return $"presentationLift=disabled-{reason}";
-    }
-
-    private void ApplyPairedPresentationLift(PlayerControllerB victim, float liftY)
-    {
-        if (creatureAnimator != null && creatureAnimator.transform != transform)
-        {
-            if (!_pairedVisualLocalPositionSaved)
-            {
-                _pairedVisualSavedLocalPosition = creatureAnimator.transform.localPosition;
-                _pairedVisualLocalPositionSaved = true;
-            }
-
-            Vector3 local = _pairedVisualSavedLocalPosition;
-            local.y += Mathf.Max(0f, liftY);
-            creatureAnimator.transform.localPosition = local;
-        }
-
-        BundyVictimPlayableController.ApplyActivePresentationLift(victim, this, liftY);
-    }
-
-    private void RestorePairedPresentationLift()
-    {
-        if (_pairedVisualLocalPositionSaved && creatureAnimator != null && creatureAnimator.transform != transform)
-            creatureAnimator.transform.localPosition = _pairedVisualSavedLocalPosition;
-
-        _pairedVisualLocalPositionSaved = false;
-        _pairedVisualSavedLocalPosition = Vector3.zero;
-        _pairedPresentationLiftY = 0f;
-        _nextPairedPresentationLogAt = 0f;
-    }
-
-    private static bool TryGetSkinnedRendererMinY(GameObject root, out float minY)
-    {
-        minY = 0f;
-        if (root == null)
-            return false;
-
-        bool found = false;
-        float best = float.PositiveInfinity;
-        foreach (SkinnedMeshRenderer renderer in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
-        {
-            if (renderer == null ||
-                renderer.sharedMesh == null ||
-                !renderer.enabled ||
-                !renderer.gameObject.activeInHierarchy)
-            {
-                continue;
-            }
-
-            best = Mathf.Min(best, renderer.bounds.min.y);
-            found = true;
-        }
-
-        if (!found || !IsFinite(best))
-            return false;
-
-        minY = best;
-        return true;
-    }
-
-    private void LogPairedSyncDebug(
-        string actionId,
-        bool pelvisPin,
-        float elapsed,
-        float sequenceLength,
-        Vector3 attackerAnchorPosition,
-        Vector3 victimSourceAnchor,
-        Vector3 victimPlayerAnchor,
-        Vector3 victimDesiredAnchor,
-        Vector3 anchorDelta,
-        Vector3 desiredAttackerAnchor,
-        Vector3 rawCorrection,
-        Vector3 appliedCorrection,
-        string outcome,
-        string victimDebugState)
-    {
-        if (!SyncDebugLogs)
-            return;
-
-        if (Time.time < _nextPairedSyncDebugAt)
-            return;
-
-        _nextPairedSyncDebugAt = Time.time + 0.25f;
-        _pairedSyncDebugTick++;
-        float remaining = Vector3.Distance(desiredAttackerAnchor, attackerAnchorPosition);
-        LogDiagnostic(
-            $"BundySyncDebug root {outcome}: tick={_pairedSyncDebugTick}, frame={Time.frameCount}, " +
-            $"action='{actionId}', mode={(pelvisPin ? "pelvis-pin" : "metadata-delta")}, " +
-            $"elapsed={elapsed:F3}/{sequenceLength:F3}, bundyRoot={FormatVector(transform.position)}, " +
-            $"lockedRoot={FormatVector(_pairedActionRootPosition)}, attackerAnchor={FormatVector(attackerAnchorPosition)}, " +
-            $"victimSourceAnchor={FormatVector(victimSourceAnchor)}, victimPlayerAnchor={FormatVector(victimPlayerAnchor)}, " +
-            $"victimDesiredAnchor={FormatVector(victimDesiredAnchor)}, anchorDelta={FormatVector(anchorDelta)}, " +
-            $"desiredAttackerAnchor={FormatVector(desiredAttackerAnchor)}, rawCorrection={FormatVector(rawCorrection)}, " +
-            $"appliedCorrection={FormatVector(appliedCorrection)}, remaining={remaining:F3}m, {victimDebugState}.");
-    }
-
-    private void LogFinisherSyncPhase(string phase, PlayerControllerB victim, string detail)
-    {
-        if (!SyncDebugLogs)
-            return;
-
-        LogDiagnostic(
-            $"BundySyncDebug finisher phase={phase}: action='{_activePairedActionId ?? "<none>"}', " +
-            $"entry={_activeFinisherEntryIndex}, body={_activeFinisherBodyIndex}, victim={PlayerLabel(victim)}, " +
-            $"detail={detail}, pairedVictim={_activeFinisherVictimPaired}, rootLock={_pairedActionRootLockActive}, " +
-            $"bundyRoot={FormatVector(transform.position)}, lockedRoot={FormatVector(_pairedActionRootPosition)}, " +
-                $"targetRoot={FormatVector(victim != null ? victim.transform.position : Vector3.zero)}.");
     }
 
     private Vector3 ResolveGroundedPairedRoot(Vector3 position, PlayerControllerB victim)
@@ -488,24 +130,39 @@ public abstract partial class BundyAIBase
         return found && IsFinite(groundY);
     }
 
+    private static readonly RaycastHit[] PairedGroundHitBuffer = new RaycastHit[64];
+    private static bool s_pairedGroundOverflowLogged;
+
     private bool TryResolvePhysicsGroundY(Vector3 position, PlayerControllerB victim, float referenceY, out float groundY)
     {
         groundY = 0f;
         Vector3 origin = new Vector3(position.x, position.y + PairedGroundProbeHeight, position.z);
-        RaycastHit[] hits = Physics.RaycastAll(
+        // Same floors a player stands on (cart SurfaceMask: vanilla world mask + the Railing layer of
+        // the Facility catwalk grates, #1422), not ~0: ragdolls, gibs, enemies and props are not ground.
+        // RaycastNonAlloc replaces RaycastAll's per-call RaycastHit[]; the result keeps the highest hit.
+        int hitCount = Physics.RaycastNonAlloc(
             origin,
             Vector3.down,
+            PairedGroundHitBuffer,
             PairedGroundProbeDistance,
-            ~0,
+            Y4NGZCompany.Contracts.Payload.PayloadCartGroundSampler.SurfaceMask,
             QueryTriggerInteraction.Ignore);
-        if (hits == null || hits.Length == 0)
+        if (hitCount <= 0)
             return false;
+
+        // A full buffer may have dropped hits; keep the best of what came back and log once.
+        if (hitCount >= PairedGroundHitBuffer.Length && !s_pairedGroundOverflowLogged)
+        {
+            s_pairedGroundOverflowLogged = true;
+            BundyPlugin.Log?.LogDebug(
+                $"[{VariantName}] Paired ground raycast filled its {PairedGroundHitBuffer.Length}-hit buffer; using the best returned hit.");
+        }
 
         bool found = false;
         float bestY = float.NegativeInfinity;
-        for (int i = 0; i < hits.Length; i++)
+        for (int i = 0; i < hitCount; i++)
         {
-            RaycastHit hit = hits[i];
+            RaycastHit hit = PairedGroundHitBuffer[i];
             if (hit.collider == null || IsIgnoredPairedGroundHit(hit.collider.transform, victim))
                 continue;
 
@@ -575,6 +232,7 @@ public abstract partial class BundyAIBase
             transform.position = desired;
 
         transform.rotation = rotation;
+        ResetDirectionalLocomotionSmoothing();
 
         LogInfo(
             $"Paired finisher root snap: victim={PlayerLabel(victim)}, " +
@@ -590,16 +248,6 @@ public abstract partial class BundyAIBase
         _pairedActionRootLockActive = true;
         _pairedActionRootPosition = position;
         _pairedActionRootRotation = rotation;
-        _pairedSyncDebugTick = 0;
-        _nextPairedSyncDebugAt = 0f;
-        _pairedPresentationLiftY = 0f;
-        _nextPairedPresentationLogAt = 0f;
-        if (SyncDebugLogs)
-        {
-            LogDiagnostic(
-                $"BundySyncDebug root lock begin: action='{_activePairedActionId ?? "<pending>"}', " +
-                $"root={FormatVector(position)}, yaw={rotation.eulerAngles.y:F1}.");
-        }
         MaintainPairedActionRootLock();
     }
 
@@ -631,19 +279,9 @@ public abstract partial class BundyAIBase
 
     private void ClearPairedActionRootLock()
     {
-        if (_pairedActionRootLockActive && SyncDebugLogs)
-        {
-            LogDiagnostic(
-                $"BundySyncDebug root lock clear: action='{_activePairedActionId ?? "<none>"}', " +
-                $"root={FormatVector(transform.position)}, lockedRoot={FormatVector(_pairedActionRootPosition)}, " +
-                $"ticks={_pairedSyncDebugTick}.");
-        }
         _pairedActionRootLockActive = false;
         _pairedActionRootPosition = Vector3.zero;
         _pairedActionRootRotation = Quaternion.identity;
-        _pairedSyncDebugTick = 0;
-        _nextPairedSyncDebugAt = 0f;
-        RestorePairedPresentationLift();
 
         if (creatureAnimator != null)
             creatureAnimator.applyRootMotion = false;
@@ -658,19 +296,15 @@ public abstract partial class BundyAIBase
             return;
 
         if ((agent.nextPosition - transform.position).sqrMagnitude > 0.25f)
+        {
             agent.Warp(transform.position);
+            ResetDirectionalLocomotionSmoothing();
+        }
         else
             agent.nextPosition = transform.position;
 
         agent.ResetPath();
         agent.isStopped = false;
-        if (SyncDebugLogs)
-        {
-            LogDiagnostic(
-                $"BundySyncDebug root lock agent restored: isStopped={agent.isStopped}, " +
-                $"updatePosition={agent.updatePosition}, updateRotation={agent.updateRotation}, " +
-                $"nextPosition={FormatVector(agent.nextPosition)}.");
-        }
     }
 
     private void UpdateManualTargetFacing()
@@ -684,6 +318,13 @@ public abstract partial class BundyAIBase
         if (IsTurnClipRootLockActive())
             return;
 
+        // The door saw faces the door it cuts, never a player beside it.
+        if (_actionKind == ActionKind.DoorSaw)
+        {
+            FaceActionPoint(_doorSawFacePoint);
+            return;
+        }
+
         // Committed basic-attack lunge: keep the aim fixed to where the player was at lunge start
         // (no re-tracking), so a dodge can make it miss.
         if (LungeAimActive)
@@ -696,17 +337,7 @@ public abstract partial class BundyAIBase
         // so the authored turn animation is visible instead of being overridden
         // frame-by-frame by FaceActionTarget().
         if (IsAnimatorInTurnState())
-        {
-            if (ShouldLog(BundyLogCategory.Anim, 2) && !_loggedTurnSuppressThisFrame)
-            {
-                _loggedTurnSuppressThisFrame = true;
-                string stateName = GetCurrentAnimatorStateName();
-                Debug.Log(
-                    $"[{VariantName}] MANUAL_FACING_SUPPRESSED: turnStateActive, animState={stateName}", this);
-            }
             return;
-        }
-        _loggedTurnSuppressThisFrame = false;
 
         PlayerControllerB target = IsActionLocked()
             ? ResolveLockedActionTarget(BasicAttackRange + 2f)
@@ -748,24 +379,15 @@ public abstract partial class BundyAIBase
 
         float turnSpeed = IsActionLocked() ? ManualActionTurnSpeedDegrees : ManualPursuitTurnSpeedDegrees;
         float yawBefore = Vector3.SignedAngle(transform.forward, target.transform.position - transform.position, Vector3.up);
-        if (!IsActionLocked() && TurnClipsEnabled && TurnClipsCanInterruptMovement &&
+        if (!IsActionLocked() && TurnClipsEnabled &&
             Mathf.Abs(yawBefore) >= TurnClipMinYawDegrees)
         {
-            TryPlayPursuitTurnClip(target, distance, allowMovementDirectionFallback: false);
+            TryPlayPursuitTurnClip(target, distance, allowMovementDirectionFallback: false, isPursuitLaunch: false);
             if (IsTurnClipRootLockActive())
                 return;
         }
 
         FaceActionTarget(target, turnSpeed);
-        float yawAfter = Vector3.SignedAngle(transform.forward, target.transform.position - transform.position, Vector3.up);
-        if (ShouldLog(BundyLogCategory.Anim, 2) && Mathf.Abs(yawBefore) > 5f)
-        {
-            string stateName = GetCurrentAnimatorStateName();
-            Debug.Log(
-                $"[{VariantName}] MANUAL_FACING: yawBefore={yawBefore:F1}, yawAfter={yawAfter:F1}, " +
-                $"corrected={Mathf.Abs(yawBefore) - Mathf.Abs(yawAfter):F1}, turnSpeed={turnSpeed:F0}, " +
-                $"animState={stateName}, actionLocked={IsActionLocked()}", this);
-        }
     }
 
     private void MaintainCommittedLungeFacing()
@@ -813,7 +435,6 @@ public abstract partial class BundyAIBase
         _lungeAttackDirection = Vector3.zero;
         _hasLungeAttackDirection = false;
         _nextLungeFacingLogAt = 0f;
-        _nextLungeDriveLogAt = 0f;
     }
 
     // Job 2a: re-aim a committed basic-attack lunge at the live player until AttackLungeCommitFraction
@@ -839,8 +460,7 @@ public abstract partial class BundyAIBase
     }
 
     // The lunge aim freezes once AttackLungeCommitFraction of the swing's impact delay has elapsed.
-    // A finisher run-in has no impact delay to scale, so it counts as frozen from the start (its aim is
-    // committed at BeginFinisherLunge and MaintainFinisherLunge owns its contact test).
+    // A finisher run-in has no impact delay to scale, so it counts as frozen from the start.
     private bool IsLungeAimFrozen()
     {
         if (_finisherLungeActive || _activeAttackIndex < 0)
@@ -854,50 +474,6 @@ public abstract partial class BundyAIBase
             return true;
 
         return Time.time - _actionStartedAt >= impactDelay * AttackLungeCommitFraction;
-    }
-
-    // Job 2a instrumentation: the one line that makes the lunge fix verifiable in a playtest log.
-    // Answers, per lunge: what standoff was used, is the aim still tracking or frozen, how far the
-    // destination sits from the live player, and how the blade-capsule reach compares to the contact
-    // sphere the standoff is derived from (item 5 — the two are compared here before anyone changes
-    // the damage path).
-    private void LogLungeDriveDiagnostic(
-        PlayerControllerB target,
-        Vector3 destination,
-        float bladeStandoff,
-        float aimDistance,
-        string outcome)
-    {
-        if (!ShouldLog(BundyLogCategory.Combat, 1) || Time.time < _nextLungeDriveLogAt)
-            return;
-
-        _nextLungeDriveLogAt = Time.time + 0.15f;
-
-        float liveDistance = IsLivingPlayer(target)
-            ? Vector3.Distance(transform.position, target.transform.position)
-            : -1f;
-        // Effective, not authored: on a chain rep this is the shifted delay everything else is
-        // timed to, so the log and the behaviour cannot disagree.
-        float impactDelay = EffectiveBasicAttackImpactDelay;
-        float bladeCapsuleReach = _chainsawBladeHitbox != null
-            ? Mathf.Max(0.01f, _chainsawBladeHitbox.radius + _chainsawBladeHitbox.padding)
-            : -1f;
-
-        LogDiagnostic(
-            BundyLogCategory.Combat,
-            1,
-            $"BundyLungeDrive outcome={outcome}, attackIndex={_activeAttackIndex}, aimFrozen={IsLungeAimFrozen()}, " +
-            $"elapsed={Time.time - _actionStartedAt:F2}s, impactDelay={impactDelay:F2}s, " +
-            $"commitFraction={AttackLungeCommitFraction:F2}, windupHold={EffectiveAttackLungeWindupHoldSeconds:F2}s, " +
-            $"standoff={bladeStandoff:F2}m, " +
-            $"aimDistance={aimDistance:F2}m, liveDistance={liveDistance:F2}m, " +
-            $"destination={FormatVector(destination)}, aimPoint={FormatVector(_lungeTargetPoint)}, " +
-            $"contactSphereReach={BasicAttackContactForwardOffset + BasicAttackContactRadius:F2}m, " +
-            $"bladeCapsuleRadius={bladeCapsuleReach:F2}m, agentSpeed={(agent != null && agent.enabled ? agent.speed : -1f):F2}, " +
-            // R1 readout: whichever of these two is lower is what governed the last drive frame.
-            // timed < stoppable means the swing clock is in charge (the intended state). stoppable <
-            // timed means he is braking to make the standoff, which is the case run 5 could not reach.
-            $"timedSpeed={_lastLungeTimedSpeed:F2}, stoppableSpeed={_lastLungeStoppableSpeed:F2}");
     }
 
     private bool ShouldHoldFacingForDirectionalLocomotion()
@@ -929,8 +505,6 @@ public abstract partial class BundyAIBase
         if (direction.sqrMagnitude > 0.0001f)
         {
             transform.rotation = Quaternion.LookRotation(direction.normalized, Vector3.up);
-            if (DebugLogs)
-                NoteFacingWriter("FaceActionPoint(instant)");
         }
     }
 
@@ -945,12 +519,6 @@ public abstract partial class BundyAIBase
             ? 360f
             : Mathf.Max(0f, turnSpeedDegrees) * Time.deltaTime;
         transform.rotation = Quaternion.RotateTowards(transform.rotation, desired, maxDegrees);
-        if (DebugLogs)
-        {
-            NoteFacingWriter(float.IsPositiveInfinity(turnSpeedDegrees)
-                ? "FaceActionDirection(+inf)"
-                : $"FaceActionDirection({turnSpeedDegrees:F0})");
-        }
     }
 
     private void FaceActionTarget(PlayerControllerB target, float turnSpeedDegrees)
@@ -964,12 +532,10 @@ public abstract partial class BundyAIBase
             return;
 
         Quaternion desired = Quaternion.LookRotation(direction.normalized, Vector3.up);
-        transform.rotation = Quaternion.RotateTowards(
-            transform.rotation,
-            desired,
-            Mathf.Max(0f, turnSpeedDegrees) * Time.deltaTime);
-        if (DebugLogs)
-            NoteFacingWriter($"FaceActionTarget({turnSpeedDegrees:F0})");
+        float maxDegrees = float.IsPositiveInfinity(turnSpeedDegrees)
+            ? 360f
+            : Mathf.Max(0f, turnSpeedDegrees) * Time.deltaTime;
+        transform.rotation = Quaternion.RotateTowards(transform.rotation, desired, maxDegrees);
     }
 
     private void DriveActionApproach(PlayerControllerB target)
@@ -1021,16 +587,13 @@ public abstract partial class BundyAIBase
             float windupHold = Mathf.Max(0f, EffectiveAttackLungeWindupHoldSeconds);
             if (windupHold > 0f && Time.time - _actionStartedAt < windupHold)
             {
-                LogLungeDriveDiagnostic(target, approachPoint, bladeStandoff, aimDistance, "hold:windup");
                 HoldAgentWithoutReset();
                 return;
             }
 
             if (aimDistance <= bladeStandoff + LungeArrivalToleranceMeters)
             {
-                // Arrived in blade reach. This is the run-4 failure frame — logged so a future run can
-                // tell "arrived and waiting for the contact frame" apart from "parked at a stale point".
-                LogLungeDriveDiagnostic(target, approachPoint, bladeStandoff, aimDistance, "hold:in-reach");
+                // Arrived in blade reach.
                 HoldAgentWithoutReset();
                 return;
             }
@@ -1042,7 +605,6 @@ public abstract partial class BundyAIBase
             if (IsLungeAimFrozen() &&
                 Vector3.Distance(transform.position, target.transform.position) <= bladeStandoff)
             {
-                LogLungeDriveDiagnostic(target, approachPoint, bladeStandoff, aimDistance, "hold:live-brake");
                 HoldAgentWithoutReset();
                 return;
             }
@@ -1052,7 +614,6 @@ public abstract partial class BundyAIBase
             if (approachDirection.sqrMagnitude > 0.0001f)
                 approachPoint -= approachDirection.normalized * bladeStandoff;
             desiredStopDistance = Mathf.Max(0.01f, LungeArrivalToleranceMeters);
-            LogLungeDriveDiagnostic(target, approachPoint, bladeStandoff, aimDistance, IsLungeAimFrozen() ? "drive:committed" : "drive:tracking");
         }
 
         float distance = Vector3.Distance(transform.position, approachPoint);
@@ -1102,16 +663,10 @@ public abstract partial class BundyAIBase
             float speedCeiling = Mathf.Min(AttackLungeSpeed, stoppableSpeed);
             float speedFloor = Mathf.Min(RunSpeed * 1.5f, speedCeiling);
             agent.speed = Mathf.Clamp(timedSpeed, speedFloor, speedCeiling);
-
-            // Recorded for the BundyLungeDrive line so the next run can falsify R1 directly: if
-            // stoppable is what is binding, applied tracks it and he stops on the standoff; if timed is
-            // binding, the close is being governed by the swing clock as designed.
-            _lastLungeTimedSpeed = timedSpeed;
-            _lastLungeStoppableSpeed = stoppableSpeed;
         }
         else
         {
-            agent.speed = Mathf.Max(1f, WalkSpeed * ActionApproachSpeedMultiplier);
+            agent.speed = Mathf.Max(1f, IsSpinAdvanceActive() ? WalkSpeed : WalkSpeed * ActionApproachSpeedMultiplier);
         }
         agent.angularSpeed = AgentAngularSpeedDegrees;
         agent.acceleration = _lungeActive
@@ -1126,7 +681,15 @@ public abstract partial class BundyAIBase
         moveTowardsDestination = true;
         // Action layer, not pursuit: the lunge/approach drive intentionally overrides navigation
         // while an attack is running (movement authority, plan step 8, scope boundary).
-        SetDestinationToPosition(approachPoint);
+        if (_isAfterlifePossessed)
+        {
+            destination = approachPoint;
+            agent.SetDestination(approachPoint);
+        }
+        else
+        {
+            SetDestinationToPosition(approachPoint);
+        }
         HoldLocomotionIntent(_lungeActive || _finisherLungeActive ? 0.35f : 0.2f);
         SetLocalBehaviourState(BehaviourStateTracking);
     }

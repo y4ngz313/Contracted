@@ -1,4 +1,5 @@
 using System;
+using Y4NGZCompany.Contracts.Payload;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // #874 S6.4a: what a holder release decided, and why. One value instead of a bool plus an out
@@ -22,12 +23,28 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     // and #1305 C4's NoStandingPoint write the objective off as lost. Appended, so no existing value
     // is renumbered.
     internal enum BlacksiteObjectiveWithdrawal { None, LocalProbes, AttemptsExhausted, NoStandingPoint, MissionAttemptsExhausted, CartImmovable }
-    // #1219 D3: the mission's one answer to a cart whose stuck verdict latched. None: no verdict,
+    // #1219 D3: the mission's one answer to a cart whose stuck memory latched (#1305 J2: BlacksiteObjectiveAttempts.Stuck). None: no verdict,
     // the record takes its ordinary release. ShipLift: the cart stands outside within the ship's
     // lift reach, so it stays owed and the ship's own device loads it (ground magnet, hover cable);
     // #1293 R2: Refresh's lift-reach measurement stages it. WriteOff: inside the facility, or
     // outside where no ship device reaches - withdrawn as CartImmovable and lost.
     internal enum BlacksiteCartStuckAnswer : byte { None, ShipLift, WriteOff }
+    // #1305 J2: why a hold ends - the one vocabulary every exit from a Reserved or Carried record names
+    // (BlacksiteObjectiveManifestController.Release). Append-only. ApproachRefused: a Reserved holder found no
+    // reachable standing point after the bounded probes.
+    internal enum BlacksiteReleaseCause : byte { PlanRefused, NoProgress, Threat, Separated, Stunned, PlayerTook, PortalRefused, Delivered, HolderLost, ApproachRefused }
+    // #1305 J2: what one release decided (BlacksiteObjectivePolicy.DecideRelease). The manifest applies it and recomputes nothing.
+    internal readonly struct BlacksiteReleaseDecision
+    {
+        internal readonly BlacksiteAttemptOutcome Outcome;
+        internal readonly BlacksiteCartStuckAnswer Stuck;
+        internal readonly BlacksiteObjectiveWithdrawal Withdrawal;
+        internal readonly BlacksiteObjectiveCloseCause CloseCause;
+        internal readonly float RetryAt; // NaN: the record's retry is cleared
+        internal BlacksiteReleaseDecision(BlacksiteAttemptOutcome outcome, BlacksiteCartStuckAnswer stuck,
+            BlacksiteObjectiveWithdrawal withdrawal, BlacksiteObjectiveCloseCause closeCause, float retryAt)
+        { Outcome = outcome; Stuck = stuck; Withdrawal = withdrawal; CloseCause = closeCause; RetryAt = retryAt; }
+    }
     // #874 S6.5a: which rule ordered the extraction. The 2026-09-09 log said only
     // "outstanding=False" one line after the sixth failure, which is a symptom, not a rule.
     // #1271 S1: Stalled (the motion monitor's squad verdict) is deleted. Nothing serialises this
@@ -68,6 +85,21 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => now <= retainedUntil && distance <= ImmediateCargoThreatMetres;
         internal static bool CanExtract(bool loaded, bool exists, bool playerHeld, bool cartPlayerAttached, bool departureConfirmed)
             => departureConfirmed && loaded && exists && !playerHeld && !cartPlayerAttached;
+        /// <summary>
+        /// #1702 S8: whether a Carried or Loaded record's item is drawn, on every peer from replicated facts. A Loaded
+        /// record in a closed crate is hidden (#951 S11H). A Loaded record riding a hidden hull - on its rack, or in a
+        /// crate standing on its deck or hanging from its rope - is hidden with it and drawn again the frame the hull
+        /// is. A crate standing on the moon rides nothing, and a Carried record is in a raider's hands.
+        /// </summary>
+        internal static bool CargoMeshDrawn(bool loaded, bool containerCargo, bool containerOpen, bool containerRidesHull, bool hullHidden)
+            => !loaded || ((!containerCargo || containerOpen) && !CargoRidesHiddenHull(loaded, containerCargo, containerRidesHull, hullHidden));
+        /// <summary>
+        /// #1702 S19: whether a record rides a hidden hull - Loaded on its rack, or in a crate standing on its deck or
+        /// hanging from its rope, while the hull is hidden. Its vanilla radar icon hides with it. A closed crate on the
+        /// moon hides its cargo's meshes (<see cref="CargoMeshDrawn"/>) but rides nothing, so that cargo keeps its icon.
+        /// </summary>
+        internal static bool CargoRidesHiddenHull(bool loaded, bool containerCargo, bool containerRidesHull, bool hullHidden)
+            => loaded && hullHidden && (!containerCargo || containerRidesHull);
         /// <summary>
         /// #874 (2026-09-22, Rend): whether ONE record still owes the raid work. This is the
         /// <c>outstanding</c> term <see cref="ReturnRule"/> reads.
@@ -256,16 +288,118 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 : BlacksiteCartStuckAnswer.WriteOff;
 
         /// <summary>
-        /// #1219 D3: the withdrawal a dropped record takes once its stuck-cart answer is known.
+        /// #1219 D3: the withdrawal a released record takes once its stuck-cart answer is known.
         /// A ship lift is no withdrawal at all - the record stays owed and nothing is written off,
         /// even on the release that spent the six-failure budget: it is the lift's to load. A
         /// write-off is <see cref="BlacksiteObjectiveWithdrawal.CartImmovable"/>, ahead of the
         /// budget. No verdict is <see cref="WithdrawalCause"/>'s own answer, so A4's budget stays
-        /// the backstop for every cart without one.
+        /// the backstop for every cart without one. #1305 J2: every release takes it (DecideRelease).
         /// </summary>
-        internal static BlacksiteObjectiveWithdrawal DropWithdrawal(bool missionObjective, bool exhausted, BlacksiteCartStuckAnswer stuck)
+        internal static BlacksiteObjectiveWithdrawal DropWithdrawal(bool missionObjective, bool exhausted, BlacksiteCartStuckAnswer stuck,
+            int localAttempts = 0, BlacksiteRouteReach holderRoute = BlacksiteRouteReach.Reachable, int failures = 0)
             => stuck == BlacksiteCartStuckAnswer.ShipLift ? BlacksiteObjectiveWithdrawal.None
-                : WithdrawalCause(missionObjective, exhausted, 0, cartImmovable: stuck == BlacksiteCartStuckAnswer.WriteOff);
+                : WithdrawalCause(missionObjective, exhausted, localAttempts, holderRoute, failures, cartImmovable: stuck == BlacksiteCartStuckAnswer.WriteOff);
+
+        /// <summary>
+        /// #1305 J2: the per-cause release table. No cause benches the holder (the 5 s / 30 s bench is gone): the
+        /// cargo-threat latch, the stun gate, death and player custody already exclude him, and a place that cannot
+        /// be left is the stuck memory's (BlacksiteObjectiveAttempts.Stuck), never a benched man.
+        /// <code>
+        /// cause                 outcome      retry   Unavailable when                           close (Carried / Reserved)
+        /// PlanRefused           Failed       yes     stuck memory latches, or budget spent       NoCartRoute / NoDeliverablePose
+        /// NoProgress            Failed       yes     stuck memory latches, or budget spent       ProgressBudget (Reserved: holder's route)
+        /// Separated             Failed       yes     budget spent                                ProgressBudget
+        /// Threat, Stunned, PlayerTook,
+        /// HolderLost, PortalRefused Interrupted yes  never                                       Interrupted
+        /// Delivered             Completed    yes     never: Staged/Loaded, or a ship device holds it Completed
+        /// ApproachRefused       Interrupted  yes     LocalProbes / NoStandingPoint               ApproachUnreachable (holder's route)
+        /// </code>
+        /// #1305 K2 (R31): only the motor latches - a PlanRefused/NoProgress refusal whose blocker is Physical
+        /// (<see cref="IsMotorRefusal"/>). The wait rule: PortalRefused, and a PlanRefused/NoProgress refusal at a Door or a
+        /// WrongLeg, take PortalRefused's row (no failure charged, never latched). Retry: <see cref="ReleaseRetrySeconds"/>,
+        /// raised to the attempt backoff on a Failed close and to the probe backoff on a deferred probe close; a stuck
+        /// answer clears it.
+        /// </summary>
+        private static (BlacksiteAttemptOutcome Outcome, BlacksiteObjectiveCloseCause Carried, BlacksiteObjectiveCloseCause Reserved)
+            ReleaseRule(BlacksiteReleaseCause cause)
+        {
+            switch (cause)
+            {
+                case BlacksiteReleaseCause.PlanRefused:
+                    return (BlacksiteAttemptOutcome.Failed, BlacksiteObjectiveCloseCause.NoCartRoute, BlacksiteObjectiveCloseCause.NoDeliverablePose);
+                case BlacksiteReleaseCause.NoProgress:
+                case BlacksiteReleaseCause.Separated:
+                    return (BlacksiteAttemptOutcome.Failed, BlacksiteObjectiveCloseCause.ProgressBudget, BlacksiteObjectiveCloseCause.ProgressBudget);
+                case BlacksiteReleaseCause.Delivered:
+                    return (BlacksiteAttemptOutcome.Completed, BlacksiteObjectiveCloseCause.Completed, BlacksiteObjectiveCloseCause.Completed);
+                case BlacksiteReleaseCause.ApproachRefused:
+                    return (BlacksiteAttemptOutcome.Interrupted, BlacksiteObjectiveCloseCause.ApproachUnreachable, BlacksiteObjectiveCloseCause.ApproachUnreachable);
+                default:
+                    return (BlacksiteAttemptOutcome.Interrupted, BlacksiteObjectiveCloseCause.Interrupted, BlacksiteObjectiveCloseCause.Interrupted);
+            }
+        }
+        /// <summary>#1305 J2: the one record retry floor (a carry's drop used 2 s, a reservation's release 1 s).</summary>
+        internal const float ReleaseRetrySeconds = 2f;
+        /// <summary>#1305 J2 / #1305 C4 (R11): the Reserved releases the holder's own route to the standing point judges.</summary>
+        internal static bool JudgesHolderReach(BlacksiteReleaseCause cause)
+            => cause == BlacksiteReleaseCause.NoProgress || cause == BlacksiteReleaseCause.ApproachRefused;
+
+        /// <summary>#1305 K2 (R31): the motor refused the cart - the one blocker that feeds the stuck memory; every other named one is waited out.</summary>
+        internal static bool IsMotorRefusal(PayloadCartBlockerKind kind) => kind == PayloadCartBlockerKind.Physical;
+
+        /// <summary>
+        /// #1305 J2: THE release decision, Unity-free. It feeds <paramref name="history"/>'s stuck memory, answers a stuck
+        /// cart (<see cref="CartStuckAnswer"/>), adjusts the table's outcome, closes the history and names the withdrawal,
+        /// the retry and the close. #1305 K2 (R31): only a Carried PlanRefused/NoProgress release with a cart proof writes the
+        /// memory (the cart proves only for its attached pusher; a Reserved holder never writes it): a proven route disarms
+        /// it, a refusal whose <paramref name="blocker"/> is the motor's (<see cref="IsMotorRefusal"/>) arms it or latches it
+        /// on the same pose and leg (<paramref name="outside"/>, the cart's world), any other blocker leaves it be. Outcome
+        /// rules, in order: the wait rule (PortalRefused, or a Door or WrongLeg refusal: PortalRefused's row); a Reserved
+        /// holder outside the objective's world is no Failed close (#1305 C4); his own Unsupported route is (#1305 G1); a
+        /// stuck answer is terminal and charges nothing (#1233 S1); an attempt that was not open is never charged.
+        /// <paramref name="holderReach"/> is read only where <see cref="JudgesHolderReach"/>; any other answer than
+        /// Reachable there names the close Unreachable. <paramref name="probes"/> is the record's probe-close backoff
+        /// (#1078), advanced on a deferred ApproachRefused close.
+        /// </summary>
+        internal static BlacksiteReleaseDecision DecideRelease(BlacksiteReleaseCause cause, BlacksiteObjectiveAttempts history, float now,
+            bool reserved, bool attemptOpen, bool missionObjective, bool? routeProven, PayloadCartBlockerKind blocker, float x, float y, float z,
+            float samePoseMetres, bool outside, bool shipCanLift, bool holderInWorld = true, BlacksiteRouteReach holderReach = BlacksiteRouteReach.Reachable,
+            int localAttempts = 0, BlacksiteObjectiveAttempts probes = null)
+        {
+            bool proof = cause == BlacksiteReleaseCause.PlanRefused || cause == BlacksiteReleaseCause.NoProgress;
+            if (!reserved && proof && routeProven.HasValue)
+            {
+                if (routeProven.Value) history.Disarm();
+                else if (IsMotorRefusal(blocker)) history.NoteBlocked(x, y, z, samePoseMetres, outside);
+            }
+            bool waits = cause == BlacksiteReleaseCause.PortalRefused || (proof && blocker != PayloadCartBlockerKind.None && !IsMotorRefusal(blocker));
+            var rule = ReleaseRule(waits ? BlacksiteReleaseCause.PortalRefused : cause);
+            bool judged = reserved && holderInWorld && JudgesHolderReach(cause);
+            if (!judged) holderReach = BlacksiteRouteReach.Reachable;
+            var outcome = rule.Outcome;
+            if (reserved && !holderInWorld && outcome == BlacksiteAttemptOutcome.Failed) outcome = BlacksiteAttemptOutcome.Interrupted;
+            if (holderReach == BlacksiteRouteReach.Unsupported) outcome = BlacksiteAttemptOutcome.Failed;
+            var stuck = cause == BlacksiteReleaseCause.Delivered ? BlacksiteCartStuckAnswer.None : CartStuckAnswer(history.Stuck, outside, shipCanLift);
+            if (stuck != BlacksiteCartStuckAnswer.None) outcome = BlacksiteAttemptOutcome.Interrupted; // #1233 S1: terminal, no squad failure
+            if (!attemptOpen && outcome == BlacksiteAttemptOutcome.Failed) outcome = BlacksiteAttemptOutcome.Interrupted;
+            if (cause == BlacksiteReleaseCause.Delivered) history.CreditHaulProgress();
+            history.Close(outcome);
+            bool probeDeferred = probes != null && cause == BlacksiteReleaseCause.ApproachRefused && DefersLocalProbeClose(missionObjective, localAttempts);
+            if (probeDeferred) probes.Fail();
+            var withdrawal = DropWithdrawal(missionObjective, history.Exhausted, stuck, localAttempts, holderReach, history.Failures);
+            var close = stuck != BlacksiteCartStuckAnswer.None ? BlacksiteObjectiveCloseCause.Abandoned
+                : holderReach != BlacksiteRouteReach.Reachable ? BlacksiteObjectiveCloseCause.Unreachable
+                : reserved ? rule.Reserved : rule.Carried;
+            float retryAt = float.NaN;
+            // #1305 H1: Delivered keeps the floor, since a ship device may still hold an Available record's cart and AssignReservations would re-reserve it this frame.
+            if (stuck == BlacksiteCartStuckAnswer.None)
+            {
+                retryAt = now + ReleaseRetrySeconds;
+                if (outcome == BlacksiteAttemptOutcome.Failed) retryAt = Math.Max(retryAt, history.RetryAt(now));
+                if (probeDeferred) retryAt = Math.Max(retryAt, probes.RetryAt(now));
+            }
+            return new BlacksiteReleaseDecision(outcome, stuck, withdrawal, close, retryAt);
+        }
 
         /// <summary>#1219 D3: the answer= token on the [UAT][Objective] event=cartStuck line.</summary>
         internal static string CartStuckAnswerToken(BlacksiteCartStuckAnswer answer)
@@ -336,11 +470,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         /// <summary>
         /// #1078 rework: whether a release on the spent local probe budget must be deferred on the
-        /// objective's own capped attempt backoff instead of the flat one-second retry.
+        /// objective's own capped attempt backoff instead of the flat retry (#1305 J2: ReleaseRetrySeconds).
         ///
         /// The three-probe close is reported as Interrupted with cause ApproachUnreachable, and
         /// Interrupted spends no failure history (BlacksiteObjectiveAttempts.Close only fails on
-        /// Failed), does not bench the operator (only a Failed close does) and used to set the retry
+        /// Failed), benches nobody and used to set the retry
         /// one second out. Once the record also re-arms instead of withdrawing - which is the rest of
         /// #1078 - that is a loop: reserve, three probes over about three seconds, Available, the
         /// same operator, forever, with nothing but the 480 s clock to end it. Re-arming without a

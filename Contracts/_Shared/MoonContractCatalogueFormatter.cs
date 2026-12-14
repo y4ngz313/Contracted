@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Y4NGZCore.Moons;
+using AliasCandidate = Y4NGZCore.Moons.MoonRowText.Candidate<Y4NGZCompany.Contracts._Shared.MoonContractCatalogueLabel>;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
@@ -24,12 +26,12 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>The full contract name; identifies the assignment.</summary>
         internal string ContractName { get; }
-        /// <summary>Lawson's short name, the only name a catalogue tag shows (#874).</summary>
+        /// <summary>Lawson's short name, the only name a catalogue tag shows.</summary>
         internal string ShortName { get; }
         internal IReadOnlyList<string> Aliases { get; }
     }
 
-    /// <summary>One line of the <c>contracts</c> command, already resolved from its level.</summary>
+    /// <summary>One moon's <c>contracts</c> entry, already resolved from its level.</summary>
     internal readonly struct MoonContractCommandRow
     {
         internal MoonContractCommandRow(string moonName, string contractName)
@@ -58,8 +60,8 @@ namespace Y4NGZCompany.Contracts._Shared
         internal const string ContractTagColor = "#00D7E6";
 
         /// <summary>
-        /// Brackets rather than parentheses, because vanilla's own weather tag is
-        /// parenthesised and the two were indistinguishable. Only the appended tag is
+        /// Brackets rather than parentheses: vanilla's own weather tag is parenthesised, so
+        /// brackets keep the two distinguishable. Only the appended tag is
         /// decorated: the moon name itself is left byte-for-byte intact, so other terminal
         /// mods that re-parse the catalogue by moon name still match it.
         /// </summary>
@@ -83,8 +85,8 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>
         /// The body of the renderer-independent <c>contracts</c> command: one
-        /// <see cref="FormatContractLine"/> per moon, in the order given. Rows without a
-        /// moon or contract name are skipped rather than printed half-empty.
+        /// <see cref="FormatContractLine"/> per moon, in the order given. Rows without a moon
+        /// or contract name are skipped.
         /// </summary>
         internal static string FormatContractsCommand(IEnumerable<MoonContractCommandRow> rows)
         {
@@ -94,7 +96,9 @@ namespace Y4NGZCompany.Contracts._Shared
                 foreach (MoonContractCommandRow row in rows)
                 {
                     string line = FormatContractLine(row.ContractName, row.MoonName);
-                    if (line != null) lines.Add(line);
+                    if (line == null)
+                        continue;
+                    lines.Add(line);
                 }
             }
 
@@ -141,11 +145,11 @@ namespace Y4NGZCompany.Contracts._Shared
             List<AliasCandidate> candidates = BuildCandidates(labels);
             int NameEnd(string line)
             {
-                int start = FindMoonNameStart(line);
+                int start = MoonRowText.FindMoonNameStart(line);
                 foreach (AliasCandidate candidate in candidates)
                 {
-                    int at = FindAliasAtMoonName(line, start, candidate.Alias);
-                    if (at >= 0) return at + candidate.Alias.Length;
+                    if (MoonRowText.MatchesAtMoonName(line, start, candidate.Alias))
+                        return start + candidate.Alias.Length;
                 }
                 return -1;
             }
@@ -155,11 +159,11 @@ namespace Y4NGZCompany.Contracts._Shared
                 text = TerminalCompatibility.MoonCatalogueColumns.PromoteToDetails(text);
                 return TerminalCompatibility.MoonCatalogueDetailRow.Annotate(text, line =>
                 {
-                    int start = FindMoonNameStart(line);
+                    int start = MoonRowText.FindMoonNameStart(line);
                     foreach (AliasCandidate candidate in candidates)
                     {
-                        if (FindAliasAtMoonName(line, start, candidate.Alias) >= 0)
-                            return candidate.Label.ShortName;
+                        if (MoonRowText.MatchesAtMoonName(line, start, candidate.Alias))
+                            return candidate.Payload.ShortName;
                     }
                     return null;
                 }, contract: true);
@@ -173,21 +177,20 @@ namespace Y4NGZCompany.Contracts._Shared
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i];
-                int moonNameStart = FindMoonNameStart(line);
+                int moonNameStart = MoonRowText.FindMoonNameStart(line);
                 if (moonNameStart < 0)
                     continue;
 
                 foreach (AliasCandidate candidate in candidates)
                 {
-                    int aliasIndex = FindAliasAtMoonName(line, moonNameStart, candidate.Alias);
-                    if (aliasIndex < 0)
+                    if (!MoonRowText.MatchesAtMoonName(line, moonNameStart, candidate.Alias))
                         continue;
 
-                    int insertAt = aliasIndex + candidate.Alias.Length;
+                    int insertAt = moonNameStart + candidate.Alias.Length;
                     // A cached catalogue may already contain last orbit's assignment. Remove
                     // only our colour-tagged annotations; weather and other mods' tags survive.
                     string clean = RemovePreviousLabels(line, insertAt);
-                    string name = candidate.Label.ShortName;
+                    string name = candidate.Payload.ShortName;
                     lines[i] = InsertPreservingColumns(clean, insertAt, " " + FormatContractTag(name), name);
                     if (lines[i] == line) break;
                     changed = true;
@@ -244,86 +247,23 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static List<AliasCandidate> BuildCandidates(IEnumerable<MoonContractCatalogueLabel> labels)
         {
-            var candidates = labels
-                .Where(label => label != null && !string.IsNullOrWhiteSpace(label.ContractName))
-                .SelectMany(label => label.Aliases.Select(alias => new AliasCandidate(alias, label)))
-                .Where(candidate => candidate.Alias.Length >= 2)
-                .GroupBy(candidate => candidate.Alias, StringComparer.OrdinalIgnoreCase)
-                // A duplicate display alias can exist in very large moon packs. If those
-                // levels have different assignments, showing no label is safer than showing
-                // the wrong level's contract.
-                .Where(group => group
-                    .Select(candidate => candidate.Label.ContractName)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Count() == 1)
-                .Select(group => group.First())
-                .OrderByDescending(candidate => candidate.Alias.Length)
-                .ThenBy(candidate => candidate.Alias, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            return candidates;
-        }
-
-        private static int FindMoonNameStart(string line)
-        {
-            if (string.IsNullOrWhiteSpace(line))
-                return -1;
-
-            int index = SkipWhitespaceAndRichTextTags(line, 0);
-            if (index >= line.Length || line[index] != '*')
-                return -1;
-
-            index = SkipWhitespaceAndRichTextTags(line, index + 1);
-            return index < line.Length ? index : -1;
-        }
-
-        private static int SkipWhitespaceAndRichTextTags(string line, int index)
-        {
-            while (index < line.Length)
+            var candidates = new List<AliasCandidate>();
+            foreach (MoonContractCatalogueLabel label in labels)
             {
-                while (index < line.Length && char.IsWhiteSpace(line[index]))
-                    index++;
+                if (label == null || string.IsNullOrWhiteSpace(label.ContractName))
+                    continue;
 
-                if (index >= line.Length || line[index] != '<')
-                    return index;
-
-                int tagEnd = line.IndexOf('>', index + 1);
-                if (tagEnd < 0)
-                    return line.Length;
-
-                index = tagEnd + 1;
+                foreach (string alias in label.Aliases)
+                {
+                    if (alias.Length >= 2)
+                        candidates.Add(new AliasCandidate(alias, label.ContractName, label));
+                }
             }
 
-            return index;
-        }
-
-        private static int FindAliasAtMoonName(string line, int moonNameStart, string alias)
-        {
-            if (moonNameStart < 0 || moonNameStart + alias.Length > line.Length)
-                return -1;
-            if (line.IndexOf(alias, moonNameStart, StringComparison.OrdinalIgnoreCase) != moonNameStart)
-                return -1;
-
-            int end = moonNameStart + alias.Length;
-            bool endsAtBoundary = end >= line.Length || !IsNameCharacter(line[end]);
-            return endsAtBoundary ? moonNameStart : -1;
-        }
-
-        private static bool IsNameCharacter(char value)
-        {
-            return char.IsLetterOrDigit(value) || value == '_' || value == '-';
-        }
-
-        private readonly struct AliasCandidate
-        {
-            internal AliasCandidate(string alias, MoonContractCatalogueLabel label)
-            {
-                Alias = alias;
-                Label = label;
-            }
-
-            internal string Alias { get; }
-            internal MoonContractCatalogueLabel Label { get; }
+            // A duplicate display alias can exist in very large moon packs. If those
+            // levels have different assignments, showing no label is safer than showing
+            // the wrong level's contract.
+            return MoonRowText.DedupeLongestFirst(candidates, StringComparer.OrdinalIgnoreCase);
         }
     }
 }

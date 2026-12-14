@@ -19,7 +19,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <summary>A postfix on the monster's attack animation event (the Old Bird's stomp).</summary>
         AnimationEvent,
         /// <summary>A hook on the monster's native contact method (dog collision, slime ray, barber beat).</summary>
-        NativeHook
+        NativeHook,
+        /// <summary>Y4NGZMonsters#346: a registered modded predator's own strike and capture
+        /// (<see cref="BlacksiteMonsterPrey"/>). Never a contact, so its touch takes no generic contact damage.</summary>
+        PredatorCapture
     }
 
     /// <summary>
@@ -115,6 +118,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 LeasedMotor = true, SquadHunter = true },
             new BlacksiteMonsterCapability { Type = typeof(FlowermanAI), DisplayName = "Bracken", Support = BlacksiteMonsterSupportLevel.ExplicitStateAdapter,
                 LeasedMotor = true, Attaches = true },
+            // #1702 S9: classed and fought like the Bracken; it grabs a member through the prey seam and kills him at
+            // vanilla's timing (MaskedVsSoldiers, its Attacks.cs contact row).
+            new BlacksiteMonsterCapability { Type = typeof(MaskedPlayerEnemy), DisplayName = "Masked", Support = BlacksiteMonsterSupportLevel.ExplicitStateAdapter,
+                LeasedMotor = true, Attaches = true },
             // #1293 D3: any player or soldier looking at it freezes it (native stop/go plus
             // BlacksiteCoilObservationPatch); while it moves its contact kills (Attacks.cs, SpringManAI row).
             new BlacksiteMonsterCapability { Type = typeof(SpringManAI), DisplayName = "Coil-Head", Support = BlacksiteMonsterSupportLevel.ExplicitStateAdapter,
@@ -164,8 +171,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 Support = BlacksiteMonsterSupportLevel.Unsupported, AttackWindow = BlacksiteAttackWindow.NativeState, EscortObjective = true },
         };
 
+        // The static rows plus the modded predators RegisterPredator adds at plugin load; the Harmony
+        // scans (BlacksiteVanillaMonsterPatches) read Rows, never this, so a predator is never patched.
         private static readonly Dictionary<Type, BlacksiteMonsterCapability> Listed = BuildListed();
-        // Per concrete type, so the ancestor walk runs once per type for the process.
+        // Per concrete type, so the ancestor walk runs once per type for the process (cleared by RegisterPredator).
         private static readonly Dictionary<Type, BlacksiteMonsterCapability> Resolved = new Dictionary<Type, BlacksiteMonsterCapability>();
         private static readonly HashSet<JesterAI> PoppedJesters = new HashSet<JesterAI>();
         private static bool _logged;
@@ -175,6 +184,32 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             var listed = new Dictionary<Type, BlacksiteMonsterCapability>();
             foreach (var row in Rows) listed.Add(row.Type, row);
             return listed;
+        }
+
+        /// <summary>
+        /// Y4NGZMonsters#346: lists a modded predator that owns its own strike and capture through
+        /// <see cref="BlacksiteMonsterPrey"/>. Its row has the default row's facts - Unsupported, no lease,
+        /// hunter, attachment, footprint, gaze or escort duty, the default profile, reach and reaction - so
+        /// every reader treats it exactly as an unknown type, except that its
+        /// <see cref="BlacksiteAttackWindow.PredatorCapture"/> window keeps it out of
+        /// <c>BlacksiteVanillaMonsters.UsesGenericContact</c>. A subclass inherits it (no MotorExactType).
+        /// Any peer, main thread, at plugin load; idempotent. False for a null, abstract or non-EnemyAI
+        /// type and for a type the static table already names, whose row it must not replace.
+        /// </summary>
+        internal static bool RegisterPredator(Type type, string displayName)
+        {
+            if (type == null || type.IsAbstract || !type.IsSubclassOf(typeof(EnemyAI))) return false;
+            if (Listed.TryGetValue(type, out var listed)) return listed.AttackWindow == BlacksiteAttackWindow.PredatorCapture;
+            var row = new BlacksiteMonsterCapability
+            {
+                Type = type, DisplayName = string.IsNullOrEmpty(displayName) ? type.Name : displayName,
+                Support = BlacksiteMonsterSupportLevel.Unsupported, AttackWindow = BlacksiteAttackWindow.PredatorCapture,
+            };
+            Listed.Add(type, row);
+            // A type already resolved (the predator itself or a subclass, to the default row) resolves again.
+            Resolved.Clear();
+            LogRow(row);
+            return true;
         }
 
         /// <summary>This contact's row: its own type, else its nearest listed ancestor, else <see cref="Default"/>.</summary>

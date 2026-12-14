@@ -11,7 +11,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         [HarmonyPriority(Priority.Last)]
         private static void Postfix(GrabbableObject __instance)
         {
-            if (__instance.isHeld && __instance.TryGetComponent<BreachDrillItem>(out var drill))
+            if (BreachDrillItem.HasLive && __instance.isHeld && __instance.TryGetComponent<BreachDrillItem>(out var drill))
                 drill.ApplyHeldPoseAfterVanilla();
         }
     }

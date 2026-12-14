@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Reflection;
 using GameNetcodeStuff;
@@ -6,7 +7,7 @@ using UnityEngine.InputSystem;
 using UnityEngine.Rendering;
 
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Contracts.Defuse;
+using Y4NGZCompany.Contracts._Shared;
 namespace Y4NGZCompany.Contracts.Payload
 {
     /// <summary>
@@ -84,11 +85,16 @@ namespace Y4NGZCompany.Contracts.Payload
     }
 
     /// <summary>
-    /// Self-contained port of the Diagnostics force-third-person toggle (DebugGUI.SetThirdPersonCam /
-    /// ApplyThirdPersonCamLate — see PAYLOAD_CONTRACT_HANDOFF.md §4c/§8). Pushes the local player's
-    /// gameplay camera back off the camera-container pivot each LateUpdate, forces the body renderers
-    /// visible (shadows on) and hides the first-person arms. Camera + renderers only — WASD/input untouched.
-    /// One instance per cart; only ever drives the LOCAL player while that player is pushing.
+    /// Third-person camera for the local player while that player pushes a cart: each LateUpdate the
+    /// gameplay camera orbits back off the camera-container pivot, the body renderers are forced
+    /// visible with shadows on, and the first-person arms and helmet visor are hidden. When another
+    /// mod parks the body on a layer the gameplay camera's culling mask skips, the body moves to the
+    /// Default layer, with shadows on, only while HDRP culls that camera, and moves back when the cull
+    /// returns; other cameras and the body's state outside that cull are untouched. While a Model
+    /// Replacement API suit replaces the body, that mod owns the vanilla body's renderer flags and the
+    /// same cull draws its replacement body instead (<see cref="PayloadModelReplacementCompat"/>).
+    /// Camera, renderers and layer only — WASD/input untouched. One instance per cart; only ever
+    /// drives the LOCAL player while that player is pushing.
     /// </summary>
     internal sealed class PayloadThirdPersonView
     {
@@ -117,6 +123,7 @@ namespace Y4NGZCompany.Contracts.Payload
         private readonly List<RendererState> _bodyRenderers = new List<RendererState>();
         private readonly List<RendererState> _armsRenderers = new List<RendererState>();
         private readonly List<RendererState> _visorRenderers = new List<RendererState>();
+        private readonly PayloadModelReplacementCompat _modelReplacement = new PayloadModelReplacementCompat();
         private PlayerControllerB _player;
         private Vector3 _savedCameraLocalPosition;
         private Quaternion _savedCameraLocalRotation;
@@ -135,6 +142,29 @@ namespace Y4NGZCompany.Contracts.Payload
         private bool _cameraLookRigSuppressLogged;
         private bool _cameraOcclusionLogged;
         private bool _closeCameraBodyHiddenLogged;
+        private bool _bodyHiddenForCloseCamera;
+        private bool _cullSwapLogged;
+
+        // Layer the local body takes during the gameplay camera's cull: Default.
+        private const int OverrideLayer = 0;
+
+        /// <summary>One TryCull call's own record of what its prefix changed on the local body.</summary>
+        internal struct CullSwapState
+        {
+            internal Renderer Renderer;
+            internal int Layer;
+            internal ShadowCastingMode Shadow;
+            internal bool LayerChanged;
+            internal bool ShadowChanged;
+            // Set instead of Renderer when the call applied the model-replacement body's override.
+            internal PayloadModelReplacementCompat Replacement;
+            internal bool Suspended;
+        }
+
+        private static PayloadThirdPersonView s_cullingView;
+        // The override that is applied (or suspended by another camera's cull); Renderer and Replacement are null when none.
+        private static CullSwapState s_live;
+        private static bool s_liveSuspended;
 
         public bool IsApplied => _applied;
 
@@ -149,6 +179,7 @@ namespace Y4NGZCompany.Contracts.Payload
 
             _player = player;
             _applied = true;
+            s_cullingView = this;
             _savedCameraLocalPositionValid = false;
             _currentCameraDistance = CameraDistanceMeters;
             _bodyRenderers.Clear();
@@ -225,8 +256,8 @@ namespace Y4NGZCompany.Contracts.Payload
             else
                 _currentCameraDistance = Mathf.MoveTowards(_currentCameraDistance, targetDistance, CameraOcclusionReturnSpeed * dt);
 
-            bool hideBodyForCloseCamera = _currentCameraDistance <= MinCameraDistance + 0.05f;
-            ApplyRendererVisibility(hideBodyForCloseCamera);
+            _bodyHiddenForCloseCamera = _currentCameraDistance <= MinCameraDistance + 0.05f;
+            ApplyRendererVisibility(_bodyHiddenForCloseCamera, _modelReplacement.Refresh(player));
 
             cameraTransform.position = target + desiredDirection * _currentCameraDistance;
             Vector3 lookDirection = target - cameraTransform.position;
@@ -237,6 +268,9 @@ namespace Y4NGZCompany.Contracts.Payload
         /// <summary>Restore the captured camera/renderer state.</summary>
         public void Disable()
         {
+            if (s_cullingView == this)
+                s_cullingView = null;
+
             if (_applied)
             {
                 if (_player != null && _player.gameplayCamera != null && _savedCameraLocalPositionValid)
@@ -248,7 +282,8 @@ namespace Y4NGZCompany.Contracts.Payload
                 // Do not resurrect the captured living arms or body during teardown.
                 if (_player != null && !_player.isPlayerDead)
                 {
-                    Restore(_bodyRenderers);
+                    // A model replacement owns the vanilla body's enabled flags; the push-start ones are stale.
+                    Restore(_bodyRenderers, enabled: !_modelReplacement.Refresh(_player));
                     Restore(_armsRenderers);
                 }
                 // Vanilla moves this separately rooted visor away on death, then back on revival.
@@ -260,6 +295,7 @@ namespace Y4NGZCompany.Contracts.Payload
             _bodyRenderers.Clear();
             _armsRenderers.Clear();
             _visorRenderers.Clear();
+            _modelReplacement.Clear();
             _player = null;
             _applied = false;
             _orbitYaw = 0f;
@@ -270,14 +306,170 @@ namespace Y4NGZCompany.Contracts.Payload
             _cameraLookRigSuppressLogged = false;
             _cameraOcclusionLogged = false;
             _closeCameraBodyHiddenLogged = false;
+            _bodyHiddenForCloseCamera = false;
+            _cullSwapLogged = false;
+        }
+
+        // HDRP culls every camera before rendering any and reads layer and shadow mode at cull time, so
+        // the override spans only the gameplay camera's TryCull. Each TryCull call carries its own
+        // CullSwapState: the call that applies the override restores it, a call for another camera that
+        // starts inside it takes the override off for its own cull and puts it back, and a nested cull
+        // of the gameplay camera changes nothing. The override is the vanilla body's, or the whole
+        // model-replacement group's while a replacement is active.
+        internal static void BeforeCameraCull(Camera camera, out CullSwapState state)
+        {
+            state = default;
+            if (s_live.Renderer != null || s_live.Replacement != null)
+            {
+                if (!s_liveSuspended && !(s_cullingView != null && s_cullingView.IsGameplayCamera(camera)))
+                {
+                    WriteOverride(on: false);
+                    s_liveSuspended = true;
+                    state.Suspended = true;
+                }
+                return;
+            }
+
+            s_cullingView?.BeforeCull(camera, ref state);
+        }
+
+        internal static void AfterCameraCull(CullSwapState state)
+        {
+            if (state.Suspended)
+            {
+                s_liveSuspended = false;
+                WriteOverride(on: true);
+                return;
+            }
+
+            if (state.Replacement != null)
+            {
+                s_live = default;
+                s_liveSuspended = false;
+                state.Replacement.EndCullOverride();
+                return;
+            }
+
+            // This call applied nothing.
+            if (ReferenceEquals(state.Renderer, null))
+                return;
+
+            s_live = default;
+            s_liveSuspended = false;
+            Renderer renderer = state.Renderer;
+            // The renderer was destroyed mid-cull.
+            if (renderer == null)
+                return;
+
+            GameObject bodyObject = renderer.gameObject;
+            if (state.LayerChanged && bodyObject.layer == OverrideLayer)
+                bodyObject.layer = state.Layer;
+            if (state.ShadowChanged && renderer.shadowCastingMode == ShadowCastingMode.On)
+                renderer.shadowCastingMode = state.Shadow;
+        }
+
+        // Writes the live override's values (on) or the originals (off), only for the fields it changed.
+        private static void WriteOverride(bool on)
+        {
+            if (s_live.Replacement != null)
+            {
+                s_live.Replacement.WriteCullOverride(on);
+                return;
+            }
+
+            Renderer renderer = s_live.Renderer;
+            if (renderer == null)
+                return;
+
+            GameObject bodyObject = renderer.gameObject;
+            if (s_live.LayerChanged)
+            {
+                int layer = on ? OverrideLayer : s_live.Layer;
+                if (bodyObject.layer != layer)
+                    bodyObject.layer = layer;
+            }
+            if (s_live.ShadowChanged)
+            {
+                ShadowCastingMode mode = on ? ShadowCastingMode.On : s_live.Shadow;
+                if (renderer.shadowCastingMode != mode)
+                    renderer.shadowCastingMode = mode;
+            }
+        }
+
+        private bool IsGameplayCamera(Camera camera)
+        {
+            return _player != null && camera == _player.gameplayCamera;
+        }
+
+        private void BeforeCull(Camera camera, ref CullSwapState state)
+        {
+            // Active only while this view is applied. The vanilla body stays off (the replacement mod
+            // keeps it so) and the replacement's body is drawn instead, unless the camera is forced close.
+            if (_modelReplacement.Active)
+            {
+                if (IsGameplayCamera(camera) && _modelReplacement.BeginCullOverride(showBody: !_bodyHiddenForCloseCamera))
+                {
+                    state.Replacement = _modelReplacement;
+                    s_live = state;
+                    s_liveSuspended = false;
+                }
+                return;
+            }
+
+            if (!_applied || _bodyHiddenForCloseCamera || !IsGameplayCamera(camera))
+                return;
+
+            SkinnedMeshRenderer body = _player.thisPlayerModel;
+            if (body == null || !body.enabled)
+                return;
+
+            int layer = body.gameObject.layer;
+            int mask = camera.cullingMask;
+            bool layerChanged = (mask & (1 << layer)) == 0 && (mask & (1 << OverrideLayer)) != 0;
+            bool shadowChanged = body.shadowCastingMode != ShadowCastingMode.On;
+            if (!layerChanged && !shadowChanged)
+                return;
+
+            state.Renderer = body;
+            state.Layer = layer;
+            state.Shadow = body.shadowCastingMode;
+            state.LayerChanged = layerChanged;
+            state.ShadowChanged = shadowChanged;
+            s_live = state;
+            s_liveSuspended = false;
+            WriteOverride(on: true);
+
+            if (layerChanged && !_cullSwapLogged)
+            {
+                _cullSwapLogged = true;
+                ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload.Camera] Drawing the local body for the third-person camera: layer {layer} -> 0 while that camera culls.");
+            }
         }
 
         private void UpdateOrbitOffsets()
         {
-            if (Mouse.current == null)
+            // A5-F9: do not spin the third-person orbit camera while paused, typing in chat,
+            // using the terminal, or in another special menu.
+            if (_player == null
+                || (_player.quickMenuManager != null && _player.quickMenuManager.isMenuOpen)
+                || _player.inTerminalMenu
+                || _player.isTypingChat
+                || _player.inSpecialMenu
+                || _player.disableLookInput)
+            {
                 return;
+            }
 
-            Vector2 delta = Mouse.current.delta.ReadValue() * 0.008f;
+            Vector2 delta = Vector2.zero;
+            if (Mouse.current != null)
+                delta += Mouse.current.delta.ReadValue() * 0.008f;
+            if (Gamepad.current != null)
+            {
+                Vector2 stick = Gamepad.current.rightStick.ReadValue();
+                if (stick.sqrMagnitude > 0.01f)
+                    delta += stick * (Time.deltaTime * 110f * 0.01f);
+            }
+
             if (IngamePlayerSettings.Instance != null)
             {
                 delta *= IngamePlayerSettings.Instance.settings.lookSensitivity;
@@ -329,7 +521,7 @@ namespace Y4NGZCompany.Contracts.Payload
             }
         }
 
-        private void ApplyRendererVisibility(bool hideBodyForCloseCamera)
+        private void ApplyRendererVisibility(bool hideBodyForCloseCamera, bool modelReplacementActive)
         {
             if (hideBodyForCloseCamera && !_closeCameraBodyHiddenLogged)
             {
@@ -339,7 +531,9 @@ namespace Y4NGZCompany.Contracts.Payload
 
             // Read-then-write (#716 B7): the setters are native property writes that dirty renderer state
             // every frame. Reading first is cheap and still corrects anything vanilla flipped back.
-            for (int i = 0; i < _bodyRenderers.Count; i++)
+            // An active model replacement owns the vanilla body's flags and keeps them off.
+            int bodyCount = modelReplacementActive ? 0 : _bodyRenderers.Count;
+            for (int i = 0; i < bodyCount; i++)
             {
                 RendererState state = _bodyRenderers[i];
                 Renderer renderer = state.Renderer;
@@ -597,14 +791,15 @@ namespace Y4NGZCompany.Contracts.Payload
             });
         }
 
-        private static void Restore(List<RendererState> states)
+        private static void Restore(List<RendererState> states, bool enabled = true)
         {
             for (int i = 0; i < states.Count; i++)
             {
                 RendererState state = states[i];
                 if (state.Renderer == null)
                     continue;
-                state.Renderer.enabled = state.Enabled;
+                if (enabled)
+                    state.Renderer.enabled = state.Enabled;
                 state.Renderer.shadowCastingMode = state.ShadowCastingMode;
             }
         }
@@ -628,8 +823,8 @@ namespace Y4NGZCompany.Contracts.Payload
     }
 
     /// <summary>
-    /// Builds an <see cref="InteractTrigger"/> on the cart's HandleGrab child so a player can press [E]
-    /// to grab/release the cart (mirrors the DefuseInteractor InteractTrigger build). onInteract fires on
+    /// Builds an <see cref="InteractTrigger"/> on the cart's HandleGrab child so a player can press Interact
+    /// to grab/release the cart (configured through <see cref="InteractTriggerSetup"/>). onInteract fires on
     /// the interacting client's local player; it forwards to <see cref="PayloadCartController"/>.
     /// </summary>
     internal sealed class PayloadHandleInteractable : MonoBehaviour
@@ -663,8 +858,8 @@ namespace Y4NGZCompany.Contracts.Payload
             if (_trigger == null)
                 _trigger = gameObject.AddComponent<InteractTrigger>();
 
-            // Reuse the proven Defuse trigger setup (icons, events, non-hold).
-            DefuseInteractor.ConfigureCommonTrigger(_trigger, holdInteraction: false, holdSeconds: 0.1f);
+            // Shared contract trigger setup (icons, events, non-hold).
+            InteractTriggerSetup.ConfigureCommonTrigger(_trigger, holdInteraction: false, holdSeconds: 0.1f);
             _trigger.onInteract.RemoveListener(OnInteract);
             _trigger.onInteract.AddListener(OnInteract);
             _stateApplied = false;
@@ -676,20 +871,29 @@ namespace Y4NGZCompany.Contracts.Payload
             if (_trigger == null)
                 return;
 
-            // A failed cart must refuse the grab on every peer, exactly like a delivered one (#716 E9).
+            // A5-F4: reflect cable, magnet, and NPC holds honestly in the handle prompt and disabled tip.
             bool failed = Cart != null && Cart.IsFailed;
-            bool canGrab = Cart != null && !Cart.IsDelivered && !failed;
+            bool onCable = Cart != null && Cart.IsOnBlacksiteCable;
+            bool magnetPull = Cart != null && Cart.IsMagnetPulling;
+            bool npcHeld = Cart != null && Cart.IsNpcAttached;
+            bool canGrab = Cart != null && !Cart.IsDelivered && !failed && !onCable && !magnetPull && !npcHeld;
             bool attachedByLocal = Cart != null && Cart.IsAttachedToLocalPlayer;
             bool attachedByOther = Cart != null && Cart.IsAttached && !attachedByLocal;
 
             bool interactable = canGrab && !attachedByOther;
-            // RefreshState runs from PayloadCartController.Update on every peer, every frame; the state
-            // it writes only changes on a grab/release/deliver/fail edge (#716 B7).
+            string disabledHoverTip = onCable
+                ? "[ On extraction cable ]"
+                : magnetPull
+                    ? "[ Magnetizing ]"
+                    : (attachedByOther || npcHeld)
+                        ? "[ In use ]"
+                        : (failed ? "[ Payload lost ]" : "[ Delivered ]");
             if (_stateApplied
                 && _lastInteractable == interactable
                 && _lastAttachedByLocal == attachedByLocal
                 && _lastAttachedByOther == attachedByOther
-                && _lastFailed == failed)
+                && _lastFailed == failed
+                && string.Equals(_trigger.disabledHoverTip, disabledHoverTip, StringComparison.Ordinal))
             {
                 return;
             }
@@ -701,13 +905,9 @@ namespace Y4NGZCompany.Contracts.Payload
             _lastFailed = failed;
 
             _trigger.interactable = interactable;
-            // [LMB] is vanilla's interact-key token: PlayerControllerB rewrites it to the player's bound
-            // key (or the controller glyph) before the prompt renders, where a literal [E] never updates.
-            _trigger.hoverTip = attachedByLocal ? "Release cart : [LMB]" : "Push cart : [LMB]";
-            _trigger.disabledHoverTip = attachedByOther
-                ? "[ In use ]"
-                : (failed ? "[ Payload lost ]" : "[ Delivered ]");
-            DefuseInteractor.ApplyInteractionIcons(_trigger);
+            InteractPrompt.Set(_trigger, attachedByLocal ? "Release cart" : "Push cart");
+            _trigger.disabledHoverTip = disabledHoverTip;
+            InteractTriggerSetup.ApplyInteractionIcons(_trigger);
             if (_collider != null)
                 _collider.enabled = _trigger.interactable;
         }

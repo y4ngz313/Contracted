@@ -18,7 +18,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         private sealed class PlayerAssignment
         {
-            // #1293 R1: the Player row of the squad's world model this response is about, and its
+            // The Player row of the squad's world model this response is about, and its
             // player's client id. The row is read from the table on every use, never held.
             internal ulong Key, ClientId;
             internal bool Tracker, HasGoal, Outside, Cover, WasVisible;
@@ -30,10 +30,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly Dictionary<ulong, PlayerAssignment> _playerAssignments = new Dictionary<ulong, PlayerAssignment>();
         private readonly Dictionary<ulong, PlayerSearch> _playerSearches = new Dictionary<ulong, PlayerSearch>();
         private float _nextPlayerAssignments;
-        // #1293 R1: the table's ChangeCount at the last refresh; a new, reacquired or forgotten row refreshes at once.
+        // The table's ChangeCount at the last refresh; a new, reacquired or forgotten row refreshes at once.
         private int _playerRowsChangeCount;
         private readonly Dictionary<ulong, float> _playerResponseRetry = new Dictionary<ulong, float>();
-        // #1293 R1: RefreshPlayerAssignments' scratch, refilled on every refresh instead of LINQ arrays.
+        // RefreshPlayerAssignments' scratch, refilled on every refresh.
         private readonly List<BlacksiteWorldRow> _playerRows = new List<BlacksiteWorldRow>();
         private readonly List<BlacksiteSoldierAI> _playerResponders = new List<BlacksiteSoldierAI>();
         private readonly HashSet<ulong> _usedResponders = new HashSet<ulong>();
@@ -65,7 +65,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // A carried object or an extraction commitment retains its existing safety policy.
             // An ordinary sweep or guard patrol can yield without losing its job; an operator with
             // an open reservation attempt and a member holding a Coil-Head still cannot, because
-            // pulling either one starves work that nobody else can take over. #1293 R2: a stranded
+            // pulling either one starves work that nobody else can take over. A stranded
             // member cannot walk to a player, so he is not a responder.
             return soldier != null && soldier.isActiveAndEnabled && !Returning && !soldier.isEnemyDead && !soldier.HasBoardedShip
                 && !soldier.HasLostTransport && !soldier.IsRaidWithdrawing && !IsCarrier(soldier.NetworkObjectId)
@@ -77,10 +77,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 && !(soldier.HasActiveWorldInteraction && HoldsAnyRecord(soldier.NetworkObjectId));
         }
 
-        // #1219 B4: CanRespondToPlayer's three record scans as index loops (the #1018 S4 G10 pattern
-        // EscortWorkOutstanding uses). The planner now asks it several times per member per pass,
-        // and `Snapshots.Any(lambda)` allocated an iterator and a closure on every call. Same rows,
-        // same predicates, same order.
+        // CanRespondToPlayer's three record scans, as index loops (the pattern
+        // EscortWorkOutstanding uses): the planner asks them several times per member per pass,
+        // so they allocate nothing.
         private bool HoldsOpenReservationAttempt(ulong member)
         {
             for (int i = 0; i < Records.Count; i++)
@@ -116,7 +115,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             var world = _mission.SquadDirector.World;
             if (Time.time < _nextPlayerAssignments && world.ChangeCount == _playerRowsChangeCount) return;
             _nextPlayerAssignments = Time.time + .5f; _playerRowsChangeCount = world.ChangeCount;
-            // #1293 R1: the contacts are the Player rows of the squad's world model, of any source,
+            // The contacts are the Player rows of the squad's world model, of any source,
             // newest evidence first. A response lasts while its row does.
             var rows = world.Rows;
             _playerRows.Clear();
@@ -229,7 +228,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         internal bool HasPlayerResponse(BlacksiteSoldierAI soldier) => TryPlayerResponse(soldier, out _, out _);
 
-        // #1293 R1: an assignment is live while its Player row is in the squad's world model.
+        // An assignment is live while its Player row is in the squad's world model.
         private bool TryPlayerResponse(BlacksiteSoldierAI soldier, out PlayerAssignment assignment, out BlacksiteWorldRow row)
         {
             RefreshPlayerAssignments();
@@ -245,7 +244,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _planningBlocked.Remove(soldier.NetworkObjectId);
             if (soldier.isOutside != row.Outside)
             {
-                // #1305 G2 (R16): the far side of the squad's door, in the player's world; the route crosses.
+                // The far side of the squad's door, in the player's world; the route crosses.
                 Vector3 entrance = Planner.CrossingFor(soldier);
                 order = PlayerOrder(row, entrance, entrance);
                 return true;
@@ -304,12 +303,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 row.InSight ? BlacksiteSquadOrderKind.Contact : BlacksiteSquadOrderKind.SearchLastKnown,
                 BlacksiteFormationKind.SearchSectors, row.Position, facing - point, row.Confidence(Time.time),
                 Mathf.Min(24f, row.Age(Time.time) * .8f));
-            // #874 S4.2: a 0.8 m arrival gate under a 1.1 m movement default is a gate the agent
-            // was never told to satisfy, so the order carries the reach contract that makes it
+            // A 0.8 m arrival gate under a 1.1 m movement default is a gate the agent is never
+            // told to satisfy, so the order carries the reach contract that makes it
             // reachable. The stop is derived, not chosen: the gate less the agent's settle slack
             // (0.2) less the sampled-destination margin (0.1) is 0.5 m. Facing and the operator
             // lane stay off - the responder faces the contact itself in ExecuteSquadOrder, and a
-            // player responder is not an interaction operator, so avoidance priority is unchanged.
+            // player responder is not an interaction operator, so it keeps the ordinary avoidance
+            // priority.
             var reach = new BlacksiteApproachProfile(
                 BlacksitePlayerResponseStopDistance, PlayerResponseReachDistance, facing,
                 requiresFacing: false, operatorLane: false);
@@ -320,9 +320,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             PlayerSearch search, bool cover, out Vector3 goal, out int key)
         {
             goal = default; key = 0;
-            // #874 S10.2, #1293 R1: the search centre is the Player row carried forward at its measured
-            // velocity (BlacksiteWorldRow.PredictedPosition), projected onto the navmesh at the S7.6 3 m
-            // sample, so a member walks to where the contact went rather than to where it was.
+            // The search centre is the Player row carried forward at its measured velocity
+            // (BlacksiteWorldRow.PredictedPosition), projected onto the navmesh at a 3 m sample,
+            // so a member walks to where the contact went rather than to where it was.
             Vector3 center = row.PredictedPosition(Time.time);
             if (NavMesh.SamplePosition(center, out var centerHit, 3f, NavMesh.AllAreas)) center = centerHit.position;
             if (!cover && assignment.Tracker && !search.Checked.Contains(0)
@@ -333,20 +333,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // approach to melee reach; rifle helpers retain a useful firing lane.
                 var candidates = new List<(Vector3 Point, int Key, float Score)>();
                 bool melee = soldier.UsesBaton;
-                // #874 S10.4: the ring is the melee gate's own stand-off, not a number of its own.
-                // 1.6 m was 0.02 m INSIDE BatonAttackMinRange 1.62, so a melee member that reached
-                // its cover goal was immediately BatonInsideMinimumReach and told to back out again:
-                // 53 action=cover lines in the 2026-09-09 run. BlacksiteCombatPolicy.CoverRingRadius
+                // The ring is the melee gate's own stand-off, not a number of its own, so a melee
+                // member that reaches its cover goal is inside the gate rather than inside the
+                // minimum reach and told to back out again. BlacksiteCombatPolicy.CoverRingRadius
                 // holds the derivation, including why a melee ring has no second, wider circle.
                 float coverRadius = BlacksiteCombatPolicy.CoverRingRadius(melee, 0);
-                // #874 S11 U2 (I6): the ring keeps its golden-angle bearings, its radii and its
-                // travel and radius terms; only the cover term changes. It used to be ONE linecast
-                // from 1.6 m to the contact's chest, penalised +12 when blocked - a firing-lane
-                // test, so the ring preferred a slot standing in the open on a circle around the
-                // player to a slot behind a crate. What a cover ring wants is the opposite, and the
-                // scorer for it already existed and was proven in the combat reposition search:
-                // body occluded +2.5, a clear peek from one shoulder's step +3.5, a blind slot -4
-                // (BlacksiteCombatController.PeekCoverScore). Both shoulders are probed because a
+                // The cover term is the combat reposition search's own peek-cover scorer
+                // (BlacksiteCombatController.PeekCoverScore): body occluded +2.5, a clear peek from
+                // one shoulder's step +3.5, a blind slot -4. A firing-lane test would prefer a slot
+                // standing in the open to a slot behind a crate. Both shoulders are probed because a
                 // ring slot, unlike a lateral reposition candidate, has no side of its own; the
                 // better of the two is the slot's cover, and the best a slot can score is the 6.0
                 // that beats an open one's 3.5 by two and a half. Subtracted, because this ring
@@ -369,7 +364,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
                 foreach (var candidate in candidates.OrderBy(c => c.Score))
                 {
-                    // #874 S10.4: the mission ring and Combat's lane sweep are two placements around
+                    // The mission ring and Combat's lane sweep are two placements around
                     // one contact. A slot another melee attacker already stands on or has claimed is
                     // not available to this one either, on the same BatonBodySeparation the sweep
                     // uses, so the two never converge on the same point.

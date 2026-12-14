@@ -547,4 +547,114 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
         }
     }
+
+    /// <summary>
+    /// #1614 P5: the Blacksite objective row before the mission controller turns it into a
+    /// <c>MoonContractObjective</c>. An activity row defers to the belt's debounced status line
+    /// and carries no label; an action row is the sentence that tells the player what to do.
+    /// </summary>
+    internal readonly struct BlacksiteObjectiveRow
+    {
+        internal readonly bool Activity;
+        /// <summary>The action sentence; null on an activity row.</summary>
+        internal readonly string Label;
+        internal readonly int Progress;
+
+        internal BlacksiteObjectiveRow(bool activity, string label, int progress)
+        {
+            Activity = activity;
+            Label = label;
+            Progress = progress;
+        }
+    }
+
+    /// <summary>
+    /// #1614 P5: which row <c>BlacksiteRetrievalMissionController.BuildObjective</c> shows, lifted
+    /// out of the controller so the arm order is pinned headlessly. First arm that matches wins.
+    /// Pure: replicated integers in, a row out.
+    ///
+    /// #959 S13: squad-activity states defer to the belt's debounced line; the action arms tell
+    /// the player what to do about the Blacksite team.
+    /// </summary>
+    internal static class BlacksiteObjectiveRows
+    {
+        // #1614 P5: a drive state other than Missing, and the EscortingCarrier, RecoveringDrive and
+        // TrackingMissingDrive mission states, only occur on Shadow Raid, so the drive sentences
+        // name the hard drive instead of "the objective".
+        internal const string RecoverDrive = "Recover the hard drive from the Blacksite team";
+        internal const string KeepDrive = "Keep the hard drive away from the Blacksite team";
+        internal const string HoldDrive = "Hold the hard drive aboard against the Blacksite team";
+        internal const string RecoverLooseDrive = "Recover the displaced hard drive";
+        internal const string LocateDrive = "Locate the hard drive";
+        internal const string ProtectObjective = "Protect the contract objective from the Blacksite team";
+
+        internal static BlacksiteObjectiveRow Select(bool terminal, int missionState, int driveState, bool shadowRaid)
+        {
+            // #959 S13: squad-activity states defer to the belt's debounced line; the action arms below tell the player what to do about the Blacksite team.
+            if (terminal)
+                return Activity(1);
+
+            if (missionState == BlacksiteActivityWire.MissionInbound
+                || missionState == BlacksiteActivityWire.MissionDeploying
+                || missionState == BlacksiteActivityWire.MissionInfiltrating
+                || missionState == BlacksiteActivityWire.MissionOverriding
+                || missionState == BlacksiteActivityWire.MissionInspecting)
+            {
+                // #725: "contesting", "overriding" and "inspecting" named internal states, not
+                // anything a player could see. The activity line says where the team is.
+                return Activity(0);
+            }
+
+            if (missionState == BlacksiteActivityWire.MissionEscortingCarrier
+                || driveState == BlacksiteActivityWire.DriveSoldierHeld)
+            {
+                return Action(RecoverDrive, 0);
+            }
+
+            if (driveState == BlacksiteActivityWire.DrivePlayerHeld)
+                return Action(KeepDrive, 0);
+
+            if (driveState == BlacksiteActivityWire.DriveInShip)
+            {
+                // The ship-leave capture decides payout off objective IsComplete
+                // (MoonContractRoundEndState.IsContractComplete), so InShip must report complete or
+                // the contract can never resolve as a win no matter how the fight ends.
+                return Action(HoldDrive, 1);
+            }
+
+            if (driveState == BlacksiteActivityWire.DriveLoose)
+                return Action(RecoverLooseDrive, 0);
+
+            // #1614 P5: the boarding order sets Extracting for every return rule, the empty-handed
+            // ones included, so "extracting the cargo" could claim a haul the team did not have and
+            // named the wrong object on Payload, Shadow Raid and Whistleblower. The activity line is
+            // TEAM WITHDRAWING (Resolve rung 2), which is true either way. It sits below the drive
+            // arms so a Shadow Raid drive that is held, aboard the crew ship or loose still reads
+            // its instruction while the team withdraws.
+            if (missionState == BlacksiteActivityWire.MissionExtracting)
+                return Activity(0);
+
+            if (driveState == BlacksiteActivityWire.DriveMissing)
+            {
+                // Shadow Raid keeps its player instruction; every other contract has no drive to
+                // locate, so the line is the squad's activity instead.
+                return shadowRaid ? Action(LocateDrive, 0) : Activity(0);
+            }
+
+            if (missionState == BlacksiteActivityWire.MissionApproachingExpectedDrive
+                || missionState == BlacksiteActivityWire.MissionTrackingMissingDrive)
+            {
+                return Activity(0);
+            }
+
+            if (missionState == BlacksiteActivityWire.MissionRecoveringDrive)
+                return Action(KeepDrive, 0);
+
+            return Action(ProtectObjective, 0);
+        }
+
+        private static BlacksiteObjectiveRow Activity(int progress) => new BlacksiteObjectiveRow(true, null, progress);
+
+        private static BlacksiteObjectiveRow Action(string label, int progress) => new BlacksiteObjectiveRow(false, label, progress);
+    }
 }

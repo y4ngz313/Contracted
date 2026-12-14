@@ -25,7 +25,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     // and the Duty plan state, with SEVEN writers of duty.Order between them (design note A.2). All
     // of that is BlacksiteSquadPlanner's now, and there is one writer.
     //
-    // Four things stay here, each for a stated reason:
+    // Three things stay here, each for a stated reason:
     //   * the interior anchor scan (TickInteriorReachability, InteriorFloors,
     //     InteriorTiles*), which is the manifest's own facility knowledge and is what the planner
     //     asks rather than owns - BlacksiteSquadPlanner.Tick calls it, and that call is what the
@@ -33,8 +33,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     //   * the shared route-query budget (SpendCandidatePath, _candidatePathFrame,
     //     _memberCandidatePaths) and _planningBlocked, because SupportPoint and the objective half
     //     of …Jobs.cs still write them - one budget for the squad, one blocked map (fix batch 1, B2);
-    //   * _idleDoorwayVisited, per-member state the planner reads through this type for the
-    //     same reason;
     //   * TryGetOrder (the old OrderFor) and ClearDutyJobs, which are NOT forwarders. TryGetOrder
     //     is a one-line projection with live production callers; ClearDutyJobs is 35 lines of
     //     mission reset only the manifest can do.
@@ -65,20 +63,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         /// <summary>#1018 S4: the planner's order read (<see cref="BlacksiteSquadPlanner.TryGetOrder"/>).</summary>
         internal bool TryGetOrder(BlacksiteSoldierAI soldier, out BlacksiteMemberOrder order) => Planner.TryGetOrder(soldier, out order);
-
-        /// <summary>
-        /// #990 S16 D3: how long a doorway this member has already been sent to stays spent.
-        /// SearchGoal's own stamp, because this rule is the same kind of rule against the same kind
-        /// of target: "somewhere I have not tried lately", not "somewhere new forever". Without it a
-        /// routeless member alternates between the two openings of a corridor and calls it progress.
-        /// </summary>
-        internal const float IdleDoorwayVisitedSeconds = 90f;
-
-        // Per member, per doorway identity (the same half-metre key the entrance column uses).
-        // #1018 S4 (fix batch 1, B3): the planner PROVES a doorway without writing this, and the
-        // idle Action spends the stamp when it actually issues the FrontierTile successor.
-        private readonly Dictionary<(ulong Member, long Doorway), float> _idleDoorwayVisited
-            = new Dictionary<(ulong, long), float>();
 
         // #874 S12 U4: the interior anchor scan's own verdicts, read once per scan. Run 1's
         // HangarFlow (run1-2026-09-10-veld.log 52475 ff.) excluded 47 of 64 tiles as unreachable
@@ -151,7 +135,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _supportFallback.Clear();
             _patrolPoints.Clear(); _guardDuty.Clear();
             _patrolSource.Clear();
-            _searchRoutes.Clear(); _idleDoorwayVisited.Clear();
+            _searchRoutes.Clear();
             _planningBlocked.Clear(); _operatorLane.Clear();
             _memberCandidatePaths.Clear(); _candidatePathFrame = -1;
             _visited.Clear(); _insideSearchNodes = null; _outsideSearchNodes = null;

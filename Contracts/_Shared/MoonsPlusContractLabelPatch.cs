@@ -7,12 +7,13 @@ using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Moons;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
     /// Optional TerminalStuff 3.10.x adapter. Never changes moon identity or routing.
-    /// Two channels (#1219): a best-effort inline short tag on each row, and a mandatory
+    /// Two channels: a best-effort inline short tag on each row, and a mandatory
     /// full contract line in the footer for the highlighted moon.
     /// </summary>
     internal static class MoonsPlusContractLabelPatch
@@ -26,7 +27,7 @@ namespace Y4NGZCompany.Contracts._Shared
         private static bool _reportedFailure, _reportedDrop;
         private static readonly Vector3[] ReelCorners = new Vector3[4];
 
-        // #653: a missing optional mod must not become a zero-target PatchAll error.
+        // A missing optional mod must not become a zero-target PatchAll error.
         internal static void Apply(Harmony harmony)
         {
             _harmony = harmony;
@@ -37,8 +38,7 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             if (terminal != null) _terminal = terminal;
             if (_harmony == null) return;
-            Assembly assembly = AppDomain.CurrentDomain.GetAssemblies()
-                .FirstOrDefault(a => a.GetName().Name == "darmuhsTerminalStuff");
+            Assembly assembly = MoonRowText.FindTerminalStuffAssembly();
             if (assembly == null || assembly == _attemptedAssembly) return;
             _attemptedAssembly = assembly;
 
@@ -72,10 +72,10 @@ namespace Y4NGZCompany.Contracts._Shared
                 _displayVideo = typeof(TerminalNode).GetField("displayVideo", Members | BindingFlags.Instance);
 
                 bool shared = _level?.FieldType == typeof(SelectableLevel)
-                    && IsStringProperty(_name) && _enabled?.PropertyType == typeof(ConfigEntry<bool>)
+                    && MoonRowText.IsStringProperty(_name) && _enabled?.PropertyType == typeof(ConfigEntry<bool>)
                     && _menu != null;
                 bool rows = shared && refresh != null && refresh.ReturnType == typeof(void)
-                    && IsStringProperty(_prefix) && IsStringProperty(_suffix) && _suffix.CanWrite
+                    && MoonRowText.IsStringProperty(_prefix) && MoonRowText.IsStringProperty(_suffix) && _suffix.CanWrite
                     && _reels?.PropertyType == typeof(ConfigEntry<bool>)
                     && _showingReel?.PropertyType == typeof(bool)
                     && _menuNode?.FieldType == typeof(TerminalNode)
@@ -106,15 +106,6 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
-        private static bool IsStringProperty(PropertyInfo property) => property != null
-            && property.CanRead && property.PropertyType == typeof(string)
-            && property.GetIndexParameters().Length == 0;
-
-        // These are the renderer's concealment placeholders. Do not disclose contracts on
-        // undiscovered/locked routes or run their side-effectful visibility getters again.
-        private static bool IsConcealed(string name) =>
-            string.IsNullOrEmpty(name) || name == "[ ??? ]" || name == "[ROUTE LOCKED]";
-
         private static bool MoonsPlusEnabled() => (_enabled.GetValue(null) as ConfigEntry<bool>)?.Value == true;
 
         private static void Postfix(object __instance)
@@ -128,15 +119,17 @@ namespace Y4NGZCompany.Contracts._Shared
                 string name = _name.GetValue(item) as string;
                 string suffix = MoonsPlusContractLabelFormatter.RemoveLabel(_suffix.GetValue(item) as string);
 
-                if (IsConcealed(name))
+                // Concealment placeholders: do not disclose contracts on undiscovered or locked
+                // routes or run their side-effectful visibility getters again.
+                if (MoonRowText.IsConcealed(name))
                 {
                     _suffix.SetValue(item, suffix);
                     return;
                 }
 
                 MoonContractState.RefreshAssignments("moons plus row");
-                string title = MoonContractState.GetDisplayNameForLevel(level);
-                if (title == "None")
+                // A moon that never takes a contract and has none gets no tag.
+                if (MoonContractState.PresentsNoContract(level))
                 {
                     _suffix.SetValue(item, suffix);
                     return;
@@ -196,13 +189,13 @@ namespace Y4NGZCompany.Contracts._Shared
                 object item = items[selection];
                 if (item == null || !_menuItem.FieldType.IsInstanceOfType(item)) return;
                 string name = _name.GetValue(item) as string;
-                if (IsConcealed(name)) return;
+                if (MoonRowText.IsConcealed(name)) return;
                 object moon = _moonInfo.GetValue(item);
                 if (moon == null || !(_level.GetValue(moon) is SelectableLevel level) || level == null) return;
 
                 MoonContractState.RefreshAssignments("moons plus footer");
+                if (MoonContractState.PresentsNoContract(level)) return;
                 string title = MoonContractState.GetDisplayNameForLevel(level);
-                if (title == "None") return;
                 __result = MoonsPlusContractLabelFormatter.AddFooterLine(__result, title, name);
             }
             catch (Exception e)

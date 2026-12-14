@@ -196,8 +196,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             Vector3 routeOrigin = mission != null && mission.Objectives != null
                 ? mission.Objectives.ReachabilityOrigin(supportFloor, _soldier != null && _soldier.isOutside)
                 : origin;
+            // #1788 W2-S2: and it avoids the board's failed standing points, read off the same record's history; a
+            // lock ring measures no pickup line (the drive is behind the door it opens).
+            ulong driveId = mission != null ? mission.DriveNetworkId : 0UL;
+            BlacksiteObjectiveAttempts failedStands = mission != null && mission.Objectives != null
+                ? mission.Objectives.ObjectiveAttemptHistory(driveId)
+                : null;
             if (BlacksiteObjectiveApproach.TryResolve(supportFloor, supportFloor, true, anchor, bounds,
-                    origin, body, routeOrigin, mask, attempt, out Vector3 point, out string refusal))
+                    origin, body, routeOrigin, mask, attempt, driveId, null, null, failedStands, out Vector3 point, out string refusal))
             {
                 destination = point;
                 reason = null;

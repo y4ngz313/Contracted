@@ -10,6 +10,13 @@ namespace Y4NGZCompany.Contracts._Shared
 
     internal readonly struct MoonContractObjective
     {
+        /// <summary>
+        /// #1684. <see cref="Key"/> of the shared closing row every contract ends on
+        /// (MoonContractState.GetObjectives). It lives here, on the engine-free row type, so the card's step-sound
+        /// rule (ContractHudRowFeedback.IsReturnRow) and its headless fixture read the same value.
+        /// </summary>
+        internal const string ReturnObjectiveKey = "contract.return";
+
         internal readonly string Text;
         internal readonly int Complete;
         internal readonly int Total;
@@ -36,10 +43,14 @@ namespace Y4NGZCompany.Contracts._Shared
         /// something the crew can still act on. Only meaningful beside <see cref="Failed"/>:
         /// ContractHUDManager.FormatObjectiveLine renders a failed-and-lost row in the dim tier
         /// instead of the danger tier, because a danger tint reads as "do something about this"
-        /// and there is nothing left to do. The argument is last and defaults to false, so every
-        /// existing caller, pin and reconstruction is unchanged.
+        /// and there is nothing left to do.
         /// </summary>
         internal readonly bool Lost;
+
+        // A different instruction can wake the card without changing the step's identity.
+        // Timers leave this off. A reversible action must also opt out of completion pinning.
+        internal readonly bool WakeOnTextChange;
+        internal readonly bool CanReopen;
 
         internal MoonContractObjective(
             string text,
@@ -49,7 +60,9 @@ namespace Y4NGZCompany.Contracts._Shared
             MoonContractObjectiveKind kind = MoonContractObjectiveKind.Action,
             string key = null,
             bool lethal = false,
-            bool lost = false)
+            bool lost = false,
+            bool wakeOnTextChange = false,
+            bool canReopen = false)
         {
             Text = text;
             Complete = Mathf.Clamp(complete, 0, Mathf.Max(total, 0));
@@ -59,6 +72,8 @@ namespace Y4NGZCompany.Contracts._Shared
             Key = key;
             Lethal = lethal;
             Lost = lost;
+            WakeOnTextChange = wakeOnTextChange;
+            CanReopen = canReopen;
         }
 
         internal bool IsComplete => !Failed && (Total <= 0 || Complete >= Total);

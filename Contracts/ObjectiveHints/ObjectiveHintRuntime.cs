@@ -12,16 +12,21 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
     /// <c>RoundManager.Update</c> chain on every peer. Everything here is local to this client and
     /// nothing is sent: it reads the local player, samples the current contract's locate row four
     /// times a second through <see cref="MoonContractState.CollectLocateTargets"/>, feeds
-    /// <see cref="ContractPityTimer"/> a <see cref="ContractPityReading"/>, and while a blink window
-    /// is open holds the card word's <see cref="ContractHudWordPulse"/> request and blinks the
-    /// outline on the same clock.
+    /// <see cref="ContractPityTimer"/> a <see cref="ContractPityReading"/>, and while a pity window
+    /// is open holds the card word's <see cref="ContractHudWordPulse"/> request and the window's
+    /// outline (the halo pops in when the window opens and holds for it; no blink). It also
+    /// ticks the two one-shot cues, the locate-completion glint (<see cref="ObjectiveGlintRuntime"/>)
+    /// and the first-sight outline (<see cref="FirstSightOutlineRuntime"/>, #1684 S11), clears the scan
+    /// reveal's outlines (<see cref="ObjectiveScanRevealRuntime"/>) once they are switched off, and ticks the
+    /// outline driver's envelopes (<see cref="ObjectiveHintOutlines.Tick"/>), which cost one check each while
+    /// idle. The scan reveal reads the last sample (<see cref="CopyUnfoundTargets"/>).
     ///
-    /// <para>Idle cost is a config read, a few player-field reads and two reference compares per
+    /// <para>Idle cost is a config read, a few player-field reads and a few reference compares per
     /// frame; the row is only sampled while the local player is alive inside the facility. The
-    /// window closes, and the outline is torn down, when it runs out, when the objective is found,
-    /// finished or changes, when the player dies, starts spectating or leaves the facility, when the
+    /// window closes when it runs out, when the objective is found, finished or changes, and when
+    /// the player dies, starts spectating or leaves the facility; its outline then fades. When the
     /// local player or its gameplay camera is replaced or destroyed, when the hint is disabled, and
-    /// on every run reset.</para>
+    /// on every run reset, the window closes and its outline is removed at once.</para>
     /// </summary>
     internal static class ObjectiveHintRuntime
     {
@@ -29,9 +34,11 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
 
         private static readonly ContractPityTimer Timer = new ContractPityTimer();
         private static readonly List<Component> Targets = new List<Component>(8);
+        private static readonly List<Vector3> TargetPositions = new List<Vector3>(8);
         private static readonly List<Component> PreviousLocateTargets = new List<Component>(8);
         private static readonly List<Component> LocatedTargets = new List<Component>(8);
         private static readonly List<Component> WindowTargets = new List<Component>(8);
+        private static readonly List<Vector3> WindowPositions = new List<Vector3>(8);
 
         private static float _nextSampleAt;
         /// <summary>Last sample's row key and found progress, found or not, to see progress.</summary>
@@ -39,6 +46,7 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
         private static int _trackedFoundCount;
         private static bool _trackedRowUnfound;
         private static bool _glintFailureLogged;
+        private static bool _firstSightOutlineFailureLogged;
 
         /// <summary>The local player the timer is counting for; another player starts over.</summary>
         private static PlayerControllerB _timerPlayer;
@@ -46,6 +54,7 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
         private static bool _windowOpen;
         private static int _windowSerial;
         private static string _pulseKey;
+        private static float _windowOpenedAt;
         private static float _pulseUntil;
         /// <summary>The gameplay camera the open window's outline is on; null for a word-only window.</summary>
         private static Camera _windowCamera;
@@ -67,15 +76,36 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             return false;
         }
 
+        /// <summary>
+        /// Adds the targets of the last sample while its locate row is unfound and the local player it counted
+        /// for is inside the facility, the only place it samples; nothing otherwise. At most one sample
+        /// interval old.
+        /// </summary>
+        internal static void CopyUnfoundTargets(List<Component> into)
+        {
+            PlayerControllerB player = _timerPlayer;
+            if (_trackedRowUnfound && player != null && player.isInsideFactory)
+                into.AddRange(Targets);
+        }
+
         internal static void UpdateRuntime()
         {
+            float now = Time.unscaledTime;
+            // This frame's outline envelopes; faded targets come down.
+            ObjectiveHintOutlines.Tick(now);
             bool hintsEnabled = ContractsBootstrap.ObjectiveHintsEnabled != null
                 && ContractsBootstrap.ObjectiveHintsEnabled.Value;
             if (!hintsEnabled)
             {
                 TickGlint(null, false);
+                TickFirstSightOutline(null, false);
                 if (_windowOpen || Timer.Phase != ContractPityTimerPhase.Idle)
                     ResetHints();
+                // A window that already closed may still be fading, and a scan reveal may be up; disabling
+                // removes both at once.
+                ObjectiveHintOutlines.Clear(ObjectiveOutlineOwner.Pity);
+                ObjectiveHintOutlines.Clear(ObjectiveOutlineOwner.Reveal);
+                ObjectiveHintChevronHud.DestroyImmediate();
                 return;
             }
 
@@ -95,12 +125,15 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             Camera camera = alive ? local.gameplayCamera : null;
             TickGlint(camera, ContractsBootstrap.ObjectiveFirstSightGlintEnabled != null
                 && ContractsBootstrap.ObjectiveFirstSightGlintEnabled.Value && alive);
-            float now = Time.unscaledTime;
+            TickFirstSightOutline(camera, ContractsBootstrap.ObjectiveFirstSightOutlineEnabled != null
+                && ContractsBootstrap.ObjectiveFirstSightOutlineEnabled.Value && alive);
+            ObjectiveHintOutlines.ClearUnlessShowingOn(ObjectiveOutlineOwner.Reveal, camera, alive);
 
             if (_windowOpen && !(_windowCamera is null)
                 && (_windowCamera == null || local == null || local.gameplayCamera != _windowCamera))
             {
-                // The camera the outline is on was replaced or destroyed: close, and let a fresh count decide.
+                // The camera the outline is on was replaced or destroyed: close and remove at once,
+                // and let a fresh count decide.
                 CloseWindow();
                 Timer.Reset();
             }
@@ -132,24 +165,34 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             if (Timer.Tick(input, settings) != ContractPityTimerPhase.Blinking)
             {
                 if (_windowOpen)
-                    CloseWindow();
+                    FinishWindow(now);
                 return;
             }
 
             if (!_windowOpen || Timer.BlinkSerial != _windowSerial)
                 OpenWindow(local, now);
             else if (reading != ContractPityReading.NotSampled)
-                // The card clears every pulse request when it hides; re-assert it on each sample.
+            {
+                // The card clears every pulse request when it hides; re-assert it on each sample,
+                // and keep the window's world positions synchronized with remaining unfound targets.
                 ContractHudWordPulse.Begin(_pulseKey, _pulseUntil);
+                SyncOpenWindowTargets(camera, now);
+            }
 
-            ObjectiveHintOutlines.SetLit(ContractHudWordPulse.IsLit(now));
+            if (_windowOpen && alive && inside && camera != null)
+                ObjectiveHintChevronHud.Tick(camera, WindowPositions, WindowTargets, now, _windowOpenedAt, _pulseUntil);
+            else
+                ObjectiveHintChevronHud.HideImmediate();
         }
 
         /// <summary>Round reset, disconnect and lobby change: close presentation and forget round sightings.</summary>
         internal static void ResetRunState()
         {
             ResetHints();
+            ObjectiveHintChevronHud.DestroyImmediate();
             ObjectiveGlintRuntime.ResetRunState();
+            FirstSightOutlineRuntime.ResetRunState();
+            ObjectiveHintOutlines.Clear(ObjectiveOutlineOwner.Reveal);
         }
 
         private static void ResetHints()
@@ -157,6 +200,7 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             CloseWindow();
             Timer.Reset();
             Targets.Clear();
+            TargetPositions.Clear();
             PreviousLocateTargets.Clear();
             LocatedTargets.Clear();
             _nextSampleAt = 0f;
@@ -180,7 +224,7 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             // dungeon with more than 256 tiles (or more than any before it this session), once per
             // such dungeon.
             MoonContractState.PrepareLocateTileBounds();
-            if (!MoonContractState.CollectLocateTargets(Targets, out string rowKey, out bool rowFound, out int foundCount))
+            if (!MoonContractState.CollectLocateTargets(Targets, TargetPositions, out string rowKey, out bool rowFound, out int foundCount))
             {
                 _trackedRowKey = null;
                 _trackedFoundCount = 0;
@@ -232,7 +276,9 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             // still-unfound breaker boxes on the same Blackout row.
             PreviousLocateTargets.AddRange(Targets);
             key = rowKey;
-            return Targets.Count > 0 ? ContractPityReading.TargetInside : ContractPityReading.TargetOutside;
+            return (Targets.Count > 0 || TargetPositions.Count > 0)
+                ? ContractPityReading.TargetInside
+                : ContractPityReading.TargetOutside;
         }
 
         private static void RememberLocatedTargets(bool allFound, int progressDelta)
@@ -259,12 +305,19 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
 
         private static void OpenWindow(PlayerControllerB local, float now)
         {
+            // A new window while one is open: its outline carries over, so Show below only moves the
+            // hold of the targets both windows share and lets the others fade.
             if (_windowOpen)
-                CloseWindow();
+                EndWindow();
             WindowTargets.Clear();
             WindowTargets.AddRange(Targets);
+            WindowPositions.Clear();
+            WindowPositions.AddRange(TargetPositions);
             // A just-opened pity window owns even a word-only target and takes precedence over
-            // any still-running first-sight accent on its current unfound targets.
+            // any still-running locate-completion glint or first-sight outline on its current
+            // unfound targets. The first-sight requests on them end and fade; the pity outline
+            // then takes their renderers over at their current level, so a renderer never
+            // carries both.
             try
             {
                 ObjectiveGlintRuntime.CancelTargets(WindowTargets);
@@ -273,16 +326,35 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             {
                 LogGlintFailure(e);
             }
+            try
+            {
+                FirstSightOutlineRuntime.CancelTargets(WindowTargets, now);
+            }
+            catch (Exception e)
+            {
+                LogFirstSightOutlineFailure(e);
+            }
 
             _windowOpen = true;
             _windowSerial = Timer.BlinkSerial;
             _pulseKey = Timer.Key;
+            _windowOpenedAt = now;
             _pulseUntil = now + Timer.BlinkRemaining;
             ContractHudWordPulse.Begin(_pulseKey, _pulseUntil);
             ContractHudAudio.Play(ContractHudAudioKind.PityBlink);
-            // Word only when this returns false (shaders missing, no camera, no eligible renderer).
+            // Word/chevron only when Show returns false (shaders missing, no camera, or a meshless Survey room).
             Camera camera = local != null ? local.gameplayCamera : null;
-            _windowCamera = ObjectiveHintOutlines.Show(camera, Targets) ? camera : null;
+            _windowCamera = ObjectiveHintOutlines.Show(ObjectiveOutlineOwner.Pity, camera, Targets, now, _pulseUntil) ? camera : null;
+        }
+
+        private static void SyncOpenWindowTargets(Camera camera, float now)
+        {
+            WindowTargets.Clear();
+            WindowTargets.AddRange(Targets);
+            WindowPositions.Clear();
+            WindowPositions.AddRange(TargetPositions);
+            if (Targets.Count > 0 && camera != null)
+                _windowCamera = ObjectiveHintOutlines.Show(ObjectiveOutlineOwner.Pity, camera, Targets, now, _pulseUntil) ? camera : _windowCamera;
         }
 
         private static void TickGlint(Camera camera, bool enabled)
@@ -294,6 +366,18 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             catch (Exception e)
             {
                 LogGlintFailure(e);
+            }
+        }
+
+        private static void TickFirstSightOutline(Camera camera, bool enabled)
+        {
+            try
+            {
+                ObjectiveHintOutlines.ClearUnlessShowingOn(ObjectiveOutlineOwner.FirstSight, camera, enabled);
+            }
+            catch (Exception e)
+            {
+                LogFirstSightOutlineFailure(e);
             }
         }
 
@@ -317,15 +401,40 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Objective glint failed: {e}");
         }
 
+        private static void LogFirstSightOutlineFailure(Exception e)
+        {
+            if (_firstSightOutlineFailureLogged)
+                return;
+            _firstSightOutlineFailureLogged = true;
+            ContractsBootstrap.Log?.LogWarning($"[MoonContracts] First-sight outline failed: {e}");
+        }
+
+        /// <summary>Round reset, a replaced player or camera, disabled hints: the window closes and its
+        /// outline is removed at once.</summary>
         private static void CloseWindow()
+        {
+            EndWindow();
+            ObjectiveHintOutlines.Clear(ObjectiveOutlineOwner.Pity);
+        }
+
+        /// <summary>The window ran out, or its objective or a gate ended it: the outline fades.</summary>
+        private static void FinishWindow(float now)
+        {
+            EndWindow();
+            ObjectiveHintOutlines.Release(ObjectiveOutlineOwner.Pity, now);
+        }
+
+        private static void EndWindow()
         {
             if (_pulseKey != null)
                 ContractHudWordPulse.End(_pulseKey);
             _pulseKey = null;
             _windowOpen = false;
+            _windowOpenedAt = 0f;
             _windowCamera = null;
             WindowTargets.Clear();
-            ObjectiveHintOutlines.Clear();
+            WindowPositions.Clear();
+            ObjectiveHintChevronHud.HideImmediate();
         }
     }
 }

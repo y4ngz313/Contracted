@@ -8,27 +8,26 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     {
         internal sealed partial class BlacksiteNavigator : IDisposable
         {
-            // #874 S4.0a: the observation surface behind [UAT][Motion]. Nothing in this file
+            // The observation surface behind [UAT][Motion]. Nothing in this file
             // decides anything; every member is written by the existing owner at the moment it
             // already acts, and read only when diagnostics are on.
 
             // The destination actually handed to the agent, after ResolveNavMeshPosition, the
-            // abandonment detour, ClaimDestination and the ground-route substitution. The
-            // 2026-09-09 log had no field for this, so claim-driven goal oscillation could not be
-            // proven from a log at all.
+            // abandonment detour, ClaimDestination and the ground-route substitution. A log carries
+            // it, so claim-driven goal oscillation can be proven from a log.
             private Vector3 _issuedDestination;
             private bool _hasIssuedDestination;
             private string _issuer = "none";
             private float _issuedAt = float.NegativeInfinity;
             // Horizontal metres between the requested destination and the claim-adjusted one.
             private float _claimOffset;
-            // #874 P-S1: the GOAL the issued destination is a leg of - the request's own position -
+            // The GOAL the issued destination is a leg of - the request's own position -
             // and which substitution the issued point is ("groundRoute", "interim", "claim",
             // "follow", "interaction"), or null when the issued point is the goal itself. Written
             // with the issued destination; the identical-issue gate and [UAT][Motion] remaining= read them.
             private Vector3 _issuedGoal;
             private string _issuedLeg;
-            // #874 Q1: the completion test of the goal the last accepted request asked for - its
+            // The completion test of the goal the last accepted request asked for - its
             // point, its radius and the stop distance a leg of it settles at. Written by the motion
             // owner on every request before anything below it may substitute a point, and read by
             // every substitution (the coordinator's and the director's claims, a follow leg) and by
@@ -38,12 +37,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             private bool _hasGoalTest;
             private static readonly BlacksiteChangeGate SubstitutionGate = new BlacksiteChangeGate();
 
-            // #956 S12A U3: the term of BlacksiteMotionPolicy.CommandedSpeed that bound agent.speed
+            // The term of BlacksiteMotionPolicy.CommandedSpeed that bound agent.speed
             // at the moment ApplyAgentMoveSpeed wrote it, so the printed owner is the one that was
             // actually in force rather than one re-derived from the number a frame later.
             private BlacksiteSpeedOwner _commandedSpeedOwner = BlacksiteSpeedOwner.None;
 
-            // #955 S12A U2: identical re-issues this member's issue gate refused, and the room
+            // Identical re-issues this member's issue gate refused, and the room
             // advance that lets the next one through. The counter is observation only and is
             // printed as dropped= on the [UAT][Motion] line; the flag is written by the duty board
             // from the route planner's own advanced event and consumed by the next gated issue.
@@ -51,10 +50,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             private bool _roomAdvancePending;
 
             internal int DroppedIssues => _droppedIssues;
-            internal bool RoomAdvancePending => _roomAdvancePending;
 
             /// <summary>
-            /// #955 S12A U2: the squad advanced a room, so this member's next gated destination is
+            /// The squad advanced a room, so this member's next gated destination is
             /// worth issuing however close it lands to the last one. Set by the duty board on the
             /// tick <c>BlacksiteSquadRoutePlanner.Observe</c> returns true.
             /// </summary>
@@ -62,30 +60,29 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
             internal bool HasIssuedDestination => _hasIssuedDestination;
             internal Vector3 IssuedDestination => _issuedDestination;
-            /// <summary>#874 S4: the planner's goal the issued destination serves (not the leg).</summary>
+            /// <summary>The planner's goal the issued destination serves (not the leg).</summary>
             internal Vector3 IssuedGoal => _issuedGoal;
             /// <summary>
-            /// #1293 R2: the planner goal the progress ledger opens a commitment on - the last
+            /// The planner goal the progress ledger opens a commitment on - the last
             /// accepted request's own goal (its goal test), which no raw step, leg or issuer flip
             /// rewrites; the issued goal before any request.
             /// </summary>
             internal Vector3 CommitmentGoal => _hasGoalTest ? _goalTestCentre : _issuedGoal;
             internal string Issuer => _issuer;
             internal float IssuedAge => float.IsNegativeInfinity(_issuedAt) ? -1f : Time.time - _issuedAt;
-            /// <summary>#1293 R2: where the route in force ends (the issued point with no path); the ledger's route identity.</summary>
+            /// <summary>Where the route in force ends (the issued point with no path); the ledger's route identity.</summary>
             internal Vector3 RouteEnd => AgentBound && _agent.hasPath ? _agent.pathEndPosition : _issuedDestination;
-            /// <summary>#1293 R2: how near its point the leg in force counts as walked - the contract's own advance radius (1.10 m on the ground route).</summary>
+            /// <summary>How near its point the leg in force counts as walked - the contract's own advance radius (1.10 m on the ground route).</summary>
             internal float LegReach => ArrivalContract.AdvanceRadius;
-            internal float ClaimOffset => _claimOffset;
 
             private bool AgentBound => _agent != null && _agent.enabled && _agent.isOnNavMesh;
             internal float DesiredSpeed => _agent != null ? _agent.speed : 0f;
             internal float AgentVelocity => AgentBound ? _agent.velocity.magnitude : 0f;
             /// <summary>
-            /// #1271 S1: metres the body still has to walk on the path in force, always finite; -1
+            /// Metres the body still has to walk on the path in force, always finite; -1
             /// with no path. It is the agent's own number when that is finite. Unity reports Infinity
             /// (or NaN) when the path's end lies past an off-mesh link or past the agent's corner
-            /// look-ahead, which is every long walk of the 2026-09-29 log, and then it is the sum from
+            /// look-ahead, which is every long walk, and then it is the sum from
             /// the body along the path's corners - a link is the straight segment between its two.
             /// </summary>
             internal float RemainingDistance
@@ -98,7 +95,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
             }
 
-            // #1271 S1: the corners of the path in force, in one reused buffer. NavMeshAgent.path
+            // The corners of the path in force, in one reused buffer. NavMeshAgent.path
             // allocates a NavMeshPath on every read, so the buffer is refreshed only when the path
             // changes - a new issue, or an end that moved - never per frame. Grows once, like the
             // combat controller's cover-corner buffer.
@@ -139,7 +136,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 || Vector3.Distance(_agent.pathEndPosition, _routeCornersEnd) > BlacksiteArrivalPolicy.MinDestinationChange;
 
             // The in-force corner the agent is steering for (buffer refreshed when stale), or 0 for a
-            // route of fewer than two corners. #1305 H (C3): the route ahead the disc admission reads.
+            // route of fewer than two corners. It is the route ahead the disc admission reads.
             // Callers do not ask while a new path is pending.
             private int SteeredCorner()
             {
@@ -173,7 +170,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
 
             /// <summary>
-            /// #1219 C1: the one computation of how far the path in force ends short of the point
+            /// The one computation of how far the path in force ends short of the point
             /// it serves. Partial: 3D metres from the path's end to the issued destination. None or
             /// Invalid with an issue standing: 3D metres from the body's floor point to the goal
             /// (a consumed path at arrival reads near zero; a goal on another storey does not).
@@ -197,9 +194,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
             }
 
-            /// <summary>#1219 C1: the path in force ends short of its point (BlacksiteMotionPolicy.PathStopsShort).</summary>
+            /// <summary>The path in force ends short of its point (BlacksiteMotionPolicy.PathStopsShort).</summary>
             internal bool PathStopsShort => BlacksiteMotionPolicy.PathStopsShort(PathState, PathEndGap, ArrivalTolerance);
-            /// <summary>#1233 S5: the body rests where a route that stops short of its goal ends, or (#1271 S1) has no path left (BlacksiteMotionPolicy.StandsAtRouteEnd).</summary>
+            /// <summary>The body rests where a route that stops short of its goal ends, or has no path left (BlacksiteMotionPolicy.StandsAtRouteEnd).</summary>
             internal bool StandsAtRouteEnd
                 => BlacksiteMotionPolicy.StandsAtRouteEnd(PathState, PathEndGap, RemainingDistance, StopDistance, ArrivalTolerance);
 
@@ -211,17 +208,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _hasIssuedDestination = true;
                 _issuer = string.IsNullOrWhiteSpace(issuer) ? "raw" : issuer;
                 _issuedAt = Time.time;
-                // #1015 S1 defect fix 2: the room advance is one event, and it is spent by the
+                // The room advance is one event, and it is spent by the
                 // gated destination that actually reached the agent - never by a gated request the
                 // navigator went on to refuse.
                 if (IsGatedIssuer(_issuer)) _roomAdvancePending = false;
-                // #956 S12A U3: the commanded speed and braking rule belong to the GOAL, so a speed
+                // The commanded speed and braking rule belong to the GOAL, so a speed
                 // lerped for a goal 0.5 m away never survives onto the next; every issue path calls this.
                 ApplyAgentMoveSpeed();
             }
 
             /// <summary>
-            /// #874 P-S1: the goal the destination just issued is a leg of and the leg's name.
+            /// The goal the destination just issued is a leg of and the leg's name.
             /// Called immediately after <see cref="RecordIssuedDestination"/>.
             /// </summary>
             internal void NoteIssuedGoal(Vector3 goal, string leg)
@@ -231,14 +228,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
 
             /// <summary>
-            /// #874 P-S2: the Follow request. The motion owner re-derives the goal from the live
+            /// The Follow request. The motion owner re-derives the goal from the live
             /// anchor as it walks; the position carried here is only the anchor when asked.
             /// </summary>
             internal BlacksiteMotionVerdict RequestFollow(in BlacksiteFollow follow, string issuer)
                 => _motion.Request(new BlacksiteGoal(follow.Anchor.transform.position,
                     validatePath: true, groundRouteOutbound: null, issuer: issuer, follow: follow));
 
-            /// <summary>#874 Q1: the motion owner names the goal test every substitution below it must pass.</summary>
+            /// <summary>The motion owner names the goal test every substitution below it must pass.</summary>
             internal void NoteGoalTest(Vector3 goal, float radius, float stopDistance)
             {
                 _goalTestCentre = goal;
@@ -250,7 +247,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             private static float Flat(Vector3 a, Vector3 b) { a.y = b.y; return Vector3.Distance(a, b); }
 
             /// <summary>
-            /// #874 Q1: how far a claim may move <paramref name="leg"/> and still leave its member
+            /// How far a claim may move <paramref name="leg"/> and still leave its member
             /// inside the goal test. With no test in force the table's widest ring applies.
             /// </summary>
             internal float ClaimAllowance(Vector3 leg)
@@ -258,20 +255,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     ? BlacksiteArrivalPolicy.ClaimAllowance(_goalTestRadius, _goalTestStop, Flat(leg, _goalTestCentre))
                     : BlacksiteArrivalPolicy.MaxClaimOffset;
 
-            /// <summary>#874 Q1: a substituted standing point passes the goal test in force.</summary>
-            internal bool SubstituteSatisfiesGoal(Vector3 substitute)
-                => !_hasGoalTest
-                   || BlacksiteArrivalPolicy.SubstituteSatisfies(Flat(substitute, _goalTestCentre), _goalTestRadius, _goalTestStop);
-
             /// <summary>
-            /// #874 Q1: the member itself is inside the goal test in force - the one arrival.
-            /// #1219 C1: and path-true, as HasArrived is - a path ending short of its point is not it.
+            /// The member itself is inside the goal test in force - the one arrival -
+            /// and path-true, as HasArrived is: a path ending short of its point is not it.
             /// </summary>
             internal bool PassesGoalTest()
                 => _hasGoalTest && Flat(_soldier.transform.position, _goalTestCentre) <= _goalTestRadius && !PathStopsShort;
 
             /// <summary>
-            /// #874 Q1: a substitution that would have left the member outside its goal's test was
+            /// A substitution that would have left the member outside its goal's test was
             /// refused. One [UAT][Motion] line per member, substitution kind and goal: the refusal
             /// is answered by handing back the requested point, so it repeats every refresh until the
             /// goal changes and only its first occurrence is news.
@@ -291,7 +283,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     + $", distance={Flat(substitute, goal):0.00}, allowed={allowed:0.00}, test={test}");
             }
 
-            // #874: a destination the caller drops (InvalidateDestination, #1305 R18: a withdrawn goal or an authored warp,
+            // A destination the caller drops (InvalidateDestination: a withdrawn goal or an authored warp,
             // which the next issue sets again) or resolved in the world the member left (NoteWorldChanged) is evidence of nothing
             // here - not of an identical re-issue for DropIdenticalIssue to fold against, an issue age or a claim offset - so it is forgotten.
             private void ForgetIssuedDestination()
@@ -301,18 +293,18 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _issuedAt = float.NegativeInfinity;
                 _claimOffset = 0f;
                 _issuedLeg = null;
-                // #874 Q1: and the goal test, which tested that goal.
+                // And the goal test, which tested that goal.
                 _hasGoalTest = false;
             }
 
             internal BlacksiteMotionSample BuildMotionSample(float measuredSpeed)
             {
-                // #874 S4.2: the arrival contract is read once and carried in the sample, so the
+                // The arrival contract is read once and carried in the sample, so the
                 // classifier and the printed line quote one computation.
                 var contract = ArrivalContract;
-                // #874 P-S1: the leg in force and the distance to the goal it serves. Remaining is
+                // The leg in force and the distance to the goal it serves. Remaining is
                 // the agent's own distance to the issued point; with a leg in force the goal is the
-                // straight line from that point further on. #874 S4: an agent that has consumed its
+                // straight line from that point further on. An agent that has consumed its
                 // path at arrival still has a goal, measured horizontally from the body.
                 float remaining = RemainingDistance;
                 string leg = _hasIssuedDestination ? _issuedLeg : null;
@@ -336,7 +328,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     PathEndGap = PathEndGap,
                     StoppingDistance = contract.StopDistance,
                     StoppingDistanceOwner = contract.StopOwner,
-                    // #956 S12A U3: the speed half of the same frame. The Unity reads are here and
+                    // The speed half of the same frame. The Unity reads are here and
                     // the arbitration is in BlacksiteMotionPolicy, so the regression replays the
                     // same rows the log prints.
                     CommandedSpeed = DesiredSpeed,
@@ -348,7 +340,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     AgentBound = AgentBound,
                     PathPending = !AgentBound || _agent.pathPending || !_agent.hasPath,
                     OffMeshLink = AgentBound && _agent.isOnOffMeshLink,
-                    // #874 P-S2: the follow half. The gap and the anchor's motion are the owner's
+                    // The follow half. The gap and the anchor's motion are the owner's
                     // own sampled state, so the classifier and the pace quote one computation.
                     Follow = _motion.IsFollowing,
                     FollowSource = _motion.IsFollowing ? _motion.ActiveFollow.Source : null,
@@ -361,11 +353,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
             /// <summary>
             /// The navigation half of the [UAT][Motion] line, in the exact order and spelling the
-            /// S4.0 diagnostic contract specifies. Built only under BlacksiteDiagnostics.Enabled.
+            /// diagnostic contract specifies. Built only under BlacksiteDiagnostics.Enabled.
             /// </summary>
             internal string MotionDetails(BlacksiteMotionSample sample, Vector3? goal)
             {
-                // #874 P-S2: a Follow's goal is the anchor plus the offset NOW, not the point the
+                // A Follow's goal is the anchor plus the offset NOW, not the point the
                 // planner stamped when it issued the follow.
                 if (_motion.TryGetFollowGoal(out Vector3 followGoal)) goal = followGoal;
                 return $"movementOwner={MovementOwner}"
@@ -373,7 +365,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     + $", issuer={_issuer}"
                     + $", issuedAge={IssuedAge:0.00}"
                     + $", goal={(goal.HasValue ? goal.Value.ToString("0.00") : "none")}"
-                    // #874 P-S1: the distance to the GOAL, same key and position. It equals the
+                    // The distance to the GOAL, same key and position. It equals the
                     // agent's remaining distance whenever no leg is in force; legRemaining= at the end
                     // of the line carries the agent's own number.
                     + $", remaining={sample.GoalRemaining:0.00}"
@@ -381,14 +373,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     + $", stop={sample.StoppingDistance:0.00}"
                     + $", stopOwner={sample.StoppingDistanceOwner}"
                     + $", arrivalFloor={sample.ArrivalFloor:0.00}"
-                    // #874 S4.2: the tolerance the ordered contract actually puts in force, not
-                    // the vanished Mathf.Max(1.8, order.ArrivalTolerance) the board used to apply.
+                    // The tolerance the ordered contract actually puts in force.
                     + $", tolerance={sample.ArrivalTolerance:0.00}"
                     + $", claimOffset={_claimOffset:0.00}";
             }
 
             /// <summary>
-            /// #874 P-S1: the leg half of the [UAT][Motion] line, appended after waitFor= so every key
+            /// The leg half of the [UAT][Motion] line, appended after waitFor= so every key
             /// a parser already reads keeps its name and position. <c>leg=</c> names the substitution
             /// the issued point is (none when it is the goal itself) and <c>legRemaining=</c> is the
             /// agent's own distance to it.
@@ -396,45 +387,43 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             internal static string MotionLegDetails(BlacksiteMotionSample sample)
                 => $", leg={(BlacksiteMotionPolicy.LegInForce(sample.Leg) ? sample.Leg : BlacksiteDiagnosticFormat.None)}"
                    + $", legRemaining={sample.Remaining:0.00}"
-                   // #874 P-S2: a Follow names what its goal is derived from and the band it holds in.
+                   // A Follow names what its goal is derived from and the band it holds in.
                    + (sample.Follow
                        ? $", goalSource={sample.FollowSource ?? BlacksiteDiagnosticFormat.None}, band={sample.FollowBand:0.00}"
                        : string.Empty);
 
             /// <summary>
-            /// #955 S12A U2: the issue gate. A destination is issued when it is worth issuing.
+            /// The issue gate. A destination is issued when it is worth issuing.
             ///
-            /// The 2026-09-10 March run gave members 1 to 3 seventy per cent byte-identical
-            /// re-issues at 36 to 45 a minute. Two things let them through, and neither is the
-            /// distance test itself:
+            /// Byte-identical re-issues must not reach the agent. Two things would let them
+            /// through, and neither is the distance test itself:
             ///
             ///   1. The 1 m <c>reissueThreshold</c> in SetDestinationThrottled returns early only
             ///      while <c>_agent.hasPath</c>. An arrived agent has consumed its path
-            ///      (path=none on 30.9 % of the run's samples, 92.8 % of those with agentVelocity
-            ///      under 0.2 m/s), so the identical point goes straight through. This gate
-            ///      therefore does not look at hasPath at all.
+            ///      (path=none on most arrived samples), so the identical point goes straight through.
+            ///      This gate therefore does not look at hasPath at all.
             ///   2. <c>TrySetSmartDestination</c>, the issuer=interaction path, runs BEFORE that
             ///      threshold and is never measured against the last issued point. This gate runs
             ///      before it.
             ///
-            /// What it covers, and what keeps today's thresholds: the issuers that hand out a place
+            /// What it covers, and what keeps its existing thresholds: the issuers that hand out a place
             /// to walk to (<c>order</c>, <c>duty:*</c>, <c>interaction</c>) are gated; a ground
             /// route corridor waypoint (<c>groundRoute</c>, 0.01 m), a combat or melee lane
             /// (<c>combat</c>, <c>melee</c>), a raw point (<c>order:*</c>,
             /// <c>raw</c>) and any order carrying a reach contract are not, because each of those
             /// is a precise point whose whole purpose is to be re-approached as it moves.
             ///
-            /// #874 P-S1: "identical" is decided against the GOAL
+            /// "Identical" is decided against the GOAL
             /// (<see cref="BlacksiteMotionPolicy.IsIdenticalIssue"/>): the same goal, the same leg,
-            /// and not a leg the member has already reached short of that goal. On 2026-09-23 the
-            /// last leg was all this compared, so a guard standing on a leashed ring point had every
-            /// request for the ladder mount 30.9 m away dropped as identical. The goal comparison is
-            /// also what retires #1015 S1's IssuePredatesLease clause here: a goal that moved under
-            /// a lease is a different goal from the one the carried destination was issued for.
+            /// and not a leg the member has already reached short of that goal. Comparing only the
+            /// last leg would drop every request a guard standing on a leashed ring point makes for
+            /// a ladder mount far away as identical. The goal comparison also covers a lease: a
+            /// goal that moved under a lease is a different goal from the one the carried
+            /// destination was issued for.
             ///
             /// The alternative the cross-cutting rule requires: a room advance releases the gate
             /// outright, and a member whose route ended short of its goal (<c>routeEnded</c>) is
-            /// never folded. #1293 R2: no leg age re-validates it; a member whose walk stops
+            /// never folded. No leg age re-validates it; a member whose walk stops
             /// progressing is the progress ledger's miss.
             /// </summary>
             private bool DropIdenticalIssue(Vector3 goal, Vector3 resolved, string issuer, bool routeEnded)
@@ -443,12 +432,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // A reach contract owns precise points of its own.
                 if (_approach.HasValue || _combatApproach.HasValue)
                     return false;
-                // #1015 S1 defect fix 2: the advance is READ here and consumed where a gated
-                // destination actually reaches the agent (RecordIssuedDestination). It used to be
-                // consumed on the way through this gate, so an advance spent on a request that was
-                // then refused downstream - by the path validation, the hazard footprint, the
-                // abandonment record or the sameGoal hysteresis - was lost without any issue ever
-                // benefiting from it. The gate's position and thresholds are unchanged.
+                // The advance is READ here and consumed where a gated
+                // destination actually reaches the agent (RecordIssuedDestination), so an advance
+                // spent on a request that is then refused downstream - by the path validation, the
+                // hazard footprint, the abandonment record or the sameGoal hysteresis - is not lost
+                // without any issue ever benefiting from it.
                 if (_roomAdvancePending) return false;
                 if (!BlacksiteMotionPolicy.IsIdenticalIssue(
                         Vector3.Distance(goal, _issuedGoal),

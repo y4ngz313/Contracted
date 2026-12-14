@@ -13,6 +13,22 @@ namespace Y4NGZCompany.Contracts.Payload
         private const float MinWheelBase = 0.35f;
         private const float MinTrackWidth = 0.25f;
 
+        /// <summary>
+        /// Vanilla's Railing layer. The Facility catwalk's walkway floor is collision-only
+        /// boxes on it (the grate mesh has no collider), and so are its rail panels.
+        /// </summary>
+        internal const int RailingLayer = 28;
+
+        /// <summary>
+        /// The one layer mask of every cart geometry query - the wheel probes, the motion
+        /// sweep and overlap, the spawn gates and the route proof. Vanilla's
+        /// collidersAndRoomMaskAndDefault leaves out Railing, which players stand on and collide
+        /// with, so the cart would read no floor on a catwalk and pass through its rails.
+        /// </summary>
+        internal static int SurfaceMask => (StartOfRound.Instance != null
+            ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
+            : Physics.DefaultRaycastLayers) | (1 << RailingLayer);
+
         // Reuse query buffers and the immutable wheel footprint. Physical contact is always fresh:
         // even two fixed ticks within a render frame can observe different terrain/platform poses.
         private const int GroundHitBufferSize = 32;
@@ -58,7 +74,7 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         /// <summary>
-        /// #1219 D1: the same four-wheel probe for a pose the cart may never have stood in - the
+        /// The same four-wheel probe for a pose the cart may never have stood in - the
         /// route proof's strides and a spawn candidate before any cart exists. A live cart passes
         /// its root, so its real wheel footprint is sampled and its own colliders are ignored; a
         /// null root samples the authored default footprint.
@@ -127,9 +143,7 @@ namespace Y4NGZCompany.Contracts.Payload
         private static bool TryRaycastGround(Vector3 position, Transform ignoreRoot, out RaycastHit hit)
         {
             hit = default;
-            int mask = StartOfRound.Instance != null
-                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
-                : Physics.DefaultRaycastLayers;
+            int mask = SurfaceMask;
             Vector3 origin = position + Vector3.up * GroundProbeOriginHeight;
             float distance = GroundProbeOriginHeight + GroundProbeDistance;
             int hitCount = Physics.RaycastNonAlloc(
@@ -140,15 +154,13 @@ namespace Y4NGZCompany.Contracts.Payload
                 mask,
                 QueryTriggerInteraction.Ignore);
 
-            // #874/#1054: a saturated query is not a reading, and "no floor" is the most dangerous
+            // A saturated query is not a reading, and "no floor" is the most dangerous
             // answer it could give. A corner with no fresh hit drops its bit out of the support
             // mask, and PayloadCartMotionMath.IsLedgeAhead turns a lost bit into a ledge, so a
             // wheel over a crowded column - a stairwell with railings, treads and room colliders
             // all crossing one 3 m ray - refuses the step as a drop that is not there. Fall back to
             // the engine's own first-hit ray, which cannot saturate, rather than inventing floor or
-            // growing the buffer until some other geometry overruns it too. Not the cause of the
-            // 2026-09-21 Corrosion refusals, which were measured at turns: this is the wrong-probe
-            // path beside them, closed so a real edge stays the only thing that reads as one.
+            // growing the buffer until some other geometry overruns it too.
             if (hitCount >= s_groundHits.Length)
                 return Physics.Raycast(origin, Vector3.down, out hit, distance, mask, QueryTriggerInteraction.Ignore)
                     && hit.normal.y >= 0.5f && !IsIgnoredPayloadGroundCollider(hit.collider, ignoreRoot);
@@ -237,7 +249,7 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         /// <summary>
-        /// Wheel scan, cached per cart root (#716 B7). The wheel children are authored on the prefab, so
+        /// Wheel scan, cached per cart root. The wheel children are authored on the prefab, so
         /// the hierarchy walk and the per-child name compare only need to run once; a scan that finds no
         /// wheels is retried at most once a second in case the visual child had not spawned yet.
         /// </summary>
@@ -446,6 +458,8 @@ namespace Y4NGZCompany.Contracts.Payload
             internal readonly int FreshMask;
             internal readonly float SupportY;
             internal bool HasStableSupport => PayloadCartMotionMath.HasStableSupport(FreshMask);
+            internal PayloadCartMotionMath.WheelContacts Wheels
+                => new PayloadCartMotionMath.WheelContacts(FreshMask, FrontLeftY, FrontRightY, RearLeftY, RearRightY);
 
             internal GroundSample(
                 float rootY,
@@ -505,11 +519,6 @@ namespace Y4NGZCompany.Contracts.Payload
 
                 Vector3 normalized = flatDirection.normalized;
                 return Vector3.Dot(normalized, Forward) * ForwardGrade + Vector3.Dot(normalized, Right) * RightGrade;
-            }
-
-            internal float SignedSlopeAngleAlong(Vector3 flatDirection)
-            {
-                return Mathf.Atan(VerticalGradeAlong(flatDirection)) * Mathf.Rad2Deg;
             }
         }
 

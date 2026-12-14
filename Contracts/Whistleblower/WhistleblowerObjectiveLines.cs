@@ -5,14 +5,14 @@ using Y4NGZCompany.Contracts._Shared;
 namespace Y4NGZCompany.Contracts.Whistleblower
 {
     /// <summary>
-    /// #966 S14 U4. The Whistleblower contract card, as a pure function of five booleans.
+    /// The Whistleblower contract card, as a pure function of booleans.
     ///
     /// This file has no UnityEngine and no Unity.Netcode using of its own: every input is a
     /// primitive the caller has already measured, and the output is the same
     /// <see cref="MoonContractObjective"/> list the card consumes, so the headless
     /// <c>tests/ContractHudPresentationRegression</c> drives the real rows through
-    /// <c>Select</c>, <c>WithStatusContext</c>, <c>PinCompletedActions</c> and
-    /// <c>IsCurrentContractFailed</c>'s scan without a game running. This is the
+    /// <c>Select</c>, <c>WithStatusContext</c>, <c>PinCompletedActions</c> and the round-end
+    /// completion scan without a game running. This is the
     /// <c>ContractHudObjectivePresentation</c> precedent: the row policy is worth pinning, the
     /// state that feeds it is not.
     ///
@@ -33,7 +33,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         internal const string LocateText = "Locate the witness";
         internal const string NeutralizeText = "Neutralize the witness";
 
-        // #1076: the failed row says what happened to him rather than naming a state, and renders
+        // The failed row says what happened to him rather than naming a state, and renders
         // dim rather than danger, because a man who has left the moon is not a thing to act on.
         internal const string ExtractedText = "BLACKSITE TEAM LEFT WITH THE WITNESS";
 
@@ -43,13 +43,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         /// <param name="located">A player has had him in sight recently.</param>
         /// <param name="inCustody">A Blacksite escort holds him.</param>
         /// <param name="beingExtracted">He is in custody and no longer inside the facility.</param>
-        /// <param name="neutralized">He is dead.</param>
+        /// <param name="neutralized">The crew completed either outcome.</param>
         /// <param name="extracted">Their ship departed with him aboard: the contract has voided.</param>
         /// <param name="aboard">
-        /// #1076: he is stowed aboard their ship and has not left yet. Measured from the replicated
+        /// He is stowed aboard their ship and has not left yet. Measured from the replicated
         /// manifest snapshot rather than from custody, because custody says who holds him and this
-        /// says where he is. Since the card no longer names either reading, this and
-        /// <paramref name="beingExtracted"/> simply both feed the lethal term.
+        /// says where he is. The card names neither reading; this and
+        /// <paramref name="beingExtracted"/> both feed the lethal term.
         /// </param>
         internal static List<MoonContractObjective> Build(
             bool located,
@@ -57,30 +57,33 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             bool beingExtracted,
             bool neutralized,
             bool extracted,
-            bool aboard = false)
+            bool aboard = false,
+            bool canSecure = false,
+            bool secured = false)
         {
             var objectives = new List<MoonContractObjective>();
-            // #1076, amended by the 2026-09-16 playtest: the custody status rows are gone, because
-            // the belt already says WITNESS IN CUSTODY / EXTRACTING WITNESS / WITNESS ABOARD. The
-            // card is the action row alone, and its lethal flag is the only card-side danger tint
-            // the two late custody readings still get.
+            // The belt already says WITNESS IN CUSTODY / EXTRACTING WITNESS / WITNESS ABOARD, so
+            // the card has no custody status rows: it is the action row alone, and its lethal flag
+            // is the only card-side danger tint the two late custody readings get.
             bool lethal = !neutralized && !extracted && (aboard || beingExtracted);
 
-            // The catalog has promised "or the contract voids" since #694 and nothing ever emitted
-            // it. This is that row, and it is the whole failure mechanism: there is no NotifyFailed
-            // on this contract, MoonContractState.IsCurrentContractFailed scans the rows for
-            // IsFailed, and PublishContractResolved carries the answer to the performance report.
+            // This row is the whole failure mechanism: there is no NotifyFailed on this contract;
+            // a failed row is never complete, so the round-end capture
+            // (MoonContractRoundEndState.IsContractComplete) resolves the contract as failed and
+            // PublishContractResolved carries that to the performance report.
             if (extracted)
             {
                 objectives.Add(new MoonContractObjective(
                     ExtractedText, 0, 1, true, MoonContractObjectiveKind.Status, key: ExtractedKey, lost: true));
             }
 
-            // A man in an escort's hands has been found, whether or not anybody is looking at him
-            // this second, so custody reads as "Neutralize" the same way line of sight does.
-            bool killObjective = neutralized || located || inCustody || aboard;
+            // Only offer a hold when the host has opened a live opportunity.
+            string action = neutralized ? (secured ? "Witness secured" : NeutralizeText)
+                : aboard || inCustody ? NeutralizeText
+                : canSecure ? "Hold to secure the witness"
+                : located ? "Corner the witness" : LocateText;
             objectives.Add(new MoonContractObjective(
-                killObjective ? NeutralizeText : LocateText,
+                action,
                 neutralized ? 1 : 0,
                 1,
                 extracted,

@@ -4,10 +4,11 @@ using Unity.Collections;
 using Unity.Netcode;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Modules.Net;
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
-    /// #1195. Host-authoritative carriage of the side-objective snapshot, on the
+    /// Host-authoritative carriage of the side-objective snapshot, on the
     /// <see cref="ContractProgressionNetwork"/> pattern.
     ///
     /// The host is the only author: it folds each source reading into the published snapshot
@@ -42,17 +43,19 @@ namespace Y4NGZCompany.Contracts._Shared
         private const int MaxReplayRequests = 6;
         private const float ReplayRequestRetrySeconds = 3f;
 
-        /// <summary>The messaging manager, not the NetworkManager, carries the handlers (#435).</summary>
-        private static CustomMessagingManager _registeredMessaging;
+        private static readonly NamedMessageRegistration Messages = BuildMessages();
 
         private static readonly SideObjectivePublication Published = new SideObjectivePublication();
         private static SideObjectiveSnapshot _current;
 
-        // Client-side replay bookkeeping: asked until any state for this round has been applied.
+        // Client-side replay bookkeeping: asked until a populated state for this round arrives
+        // (or the bounded retry window ends after the host answered with an empty snapshot).
         private static string _clientRoundId = string.Empty;
         private static bool _stateAppliedThisRound;
+        private static bool _hostAnsweredThisRound;
         private static int _replayRequests;
         private static float _nextReplayRequestAt;
+        private static bool _replayGaveUpLogged;
 
         // Client-side sighting throttle.
         private static float _nextSightingSendAt;
@@ -78,46 +81,33 @@ namespace Y4NGZCompany.Contracts._Shared
             Published.Reset();
             _clientRoundId = string.Empty;
             _stateAppliedThisRound = false;
+            _hostAnsweredThisRound = false;
             _replayRequests = 0;
+            _replayGaveUpLogged = false;
             _nextReplayRequestAt = 0f;
             _nextSightingSendAt = 0f;
+        }
+
+        private static NamedMessageRegistration BuildMessages()
+        {
+            var registration = new NamedMessageRegistration(
+                "side objectives",
+                new NamedMessageHandler(StateMessage, OnStateMessage),
+                new NamedMessageHandler(ReplayMessage, OnReplayMessage),
+                new NamedMessageHandler(SightingMessage, OnSightingMessage));
+            registration.Registered += _ =>
+            {
+                // A new messaging manager is a new lobby: nothing published in the last one applies.
+                SideObjectiveState.ResetRunState();
+                ContractsBootstrap.Log?.LogDebug("[MoonContracts.Side] Side objective message handlers registered.");
+            };
+            return registration;
         }
 
         /// <summary>Called every tick. A reference compare once the handlers are in place.</summary>
         internal static void EnsureNetworkHandlers()
         {
-            NetworkManager network = NetworkManager.Singleton;
-            if (network == null || network.CustomMessagingManager == null || !network.IsListening)
-                return;
-
-            CustomMessagingManager messaging = network.CustomMessagingManager;
-            if (ReferenceEquals(messaging, _registeredMessaging))
-                return;
-
-            if (_registeredMessaging != null)
-            {
-                try { _registeredMessaging.UnregisterNamedMessageHandler(StateMessage); }
-                catch { }
-                try { _registeredMessaging.UnregisterNamedMessageHandler(ReplayMessage); }
-                catch { }
-                try { _registeredMessaging.UnregisterNamedMessageHandler(SightingMessage); }
-                catch { }
-            }
-
-            try
-            {
-                messaging.RegisterNamedMessageHandler(StateMessage, OnStateMessage);
-                messaging.RegisterNamedMessageHandler(ReplayMessage, OnReplayMessage);
-                messaging.RegisterNamedMessageHandler(SightingMessage, OnSightingMessage);
-                _registeredMessaging = messaging;
-                // A new messaging manager is a new lobby: nothing published in the last one applies.
-                SideObjectiveState.ResetRunState();
-                ContractsBootstrap.Log?.LogDebug("[MoonContracts.Side] Side objective message handlers registered.");
-            }
-            catch (Exception ex)
-            {
-                ContractsBootstrap.Log?.LogDebug($"[MoonContracts.Side] Handler registration skipped: {ex.Message}");
-            }
+            Messages.EnsureRegistered();
         }
 
         /// <summary>
@@ -198,17 +188,31 @@ namespace Y4NGZCompany.Contracts._Shared
             if (network == null || network.IsServer || !network.IsListening || !network.IsConnectedClient)
                 return;
 
-            CustomMessagingManager messaging = network.CustomMessagingManager;
-            if (messaging == null || !ReferenceEquals(messaging, _registeredMessaging))
+            // The host's answer is read only by handlers on this lobby's messaging manager.
+            if (!Messages.IsRegistered)
                 return;
+
+            CustomMessagingManager messaging = network.CustomMessagingManager;
 
             string roundId = ContractProgressionEvents.CurrentRoundId();
             if (!string.Equals(roundId, _clientRoundId, StringComparison.Ordinal))
             {
                 _clientRoundId = roundId;
                 _stateAppliedThisRound = false;
+                _hostAnsweredThisRound = false;
                 _replayRequests = 0;
+                _replayGaveUpLogged = false;
                 _nextReplayRequestAt = now + 1f;
+            }
+
+            // Latched: the give-up warning fires only when the host never answered at all; an empty
+            // answer (e.g., before Wesley's ~2.5 s pick or on a non-Wesley moon) retries up to
+            // MaxReplayRequests and then stops quietly.
+            if (!_replayGaveUpLogged && !_stateAppliedThisRound && !_hostAnsweredThisRound
+                && _replayRequests >= MaxReplayRequests && now >= _nextReplayRequestAt)
+            {
+                _replayGaveUpLogged = true;
+                ContractMessageDrops.ReplayGaveUp(ContractsBootstrap.Log, "Side", "the side objective state", _replayRequests, roundId);
             }
 
             if (_stateAppliedThisRound || _replayRequests >= MaxReplayRequests || now < _nextReplayRequestAt)
@@ -266,7 +270,10 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             bool newObjective = !snapshot.SameObjective(_current);
             _current = snapshot;
-            if (Published.Apply(snapshot) || newObjective)
+            // A trial's header is the moon it is on, read from this peer's own level.
+            StartOfRound start = StartOfRound.Instance;
+            string planetName = start != null && start.currentLevel != null ? start.currentLevel.PlanetName : null;
+            if (Published.Apply(snapshot, planetName) || newObjective)
             {
                 ContractsBootstrap.Log?.LogDebug(
                     $"[MoonContracts.Side] {snapshot.Source} '{snapshot.Entry}' ({snapshot.Scope}) {snapshot.Count}/{snapshot.Required}"
@@ -288,7 +295,7 @@ namespace Y4NGZCompany.Contracts._Shared
             try
             {
                 reader.ReadValueSafe(out int schema);
-                if (schema != SchemaVersion)
+                if (!ContractMessageDrops.SchemaMatches(ContractsBootstrap.Log, "Side", schema, SchemaVersion, senderClientId))
                     return;
                 ReadText(ref reader, out roundId);
                 reader.ReadValueSafe(out byte source);
@@ -312,7 +319,7 @@ namespace Y4NGZCompany.Contracts._Shared
             }
             catch (Exception ex)
             {
-                ContractsBootstrap.Log?.LogDebug($"[MoonContracts.Side] Malformed side objective state: {ex.Message}");
+                ContractMessageDrops.ReadFailed(ContractsBootstrap.Log, "Side", "State message unreadable", senderClientId, ex);
                 return;
             }
 
@@ -331,9 +338,12 @@ namespace Y4NGZCompany.Contracts._Shared
             {
                 _clientRoundId = roundId;
                 _replayRequests = 0;
+                _replayGaveUpLogged = false;
             }
 
-            _stateAppliedThisRound = true;
+            _hostAnsweredThisRound = true;
+            if (snapshot.HasObjective)
+                _stateAppliedThisRound = true;
             Apply(snapshot);
         }
 
@@ -345,12 +355,13 @@ namespace Y4NGZCompany.Contracts._Shared
             try
             {
                 reader.ReadValueSafe(out int schema);
-                if (schema != SchemaVersion)
+                if (!ContractMessageDrops.SchemaMatches(ContractsBootstrap.Log, "Side", schema, SchemaVersion, senderClientId))
                     return;
                 ReadText(ref reader, out _);
             }
-            catch
+            catch (Exception ex)
             {
+                ContractMessageDrops.ReadFailed(ContractsBootstrap.Log, "Side", "Replay message unreadable", senderClientId, ex);
                 return;
             }
 
@@ -389,15 +400,16 @@ namespace Y4NGZCompany.Contracts._Shared
             try
             {
                 reader.ReadValueSafe(out int schema);
-                if (schema != SchemaVersion)
+                if (!ContractMessageDrops.SchemaMatches(ContractsBootstrap.Log, "Side", schema, SchemaVersion, senderClientId))
                     return;
                 ReadText(ref reader, out roundId);
                 reader.ReadValueSafe(out source);
                 ReadText(ref reader, out scope);
                 ReadText(ref reader, out entry);
             }
-            catch
+            catch (Exception ex)
             {
+                ContractMessageDrops.ReadFailed(ContractsBootstrap.Log, "Side", "Sighting message unreadable", senderClientId, ex);
                 return;
             }
 

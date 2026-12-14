@@ -10,48 +10,40 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     internal sealed partial class BlacksiteObjectiveManifestController
     {
         private readonly Dictionary<ulong, BlacksiteRaidJob> _jobs = new Dictionary<ulong, BlacksiteRaidJob>();
-        private readonly Dictionary<(ulong, ulong), float> _operatorRetry = new Dictionary<(ulong, ulong), float>();
         private readonly Dictionary<ulong, Vector3> _approachTargets = new Dictionary<ulong, Vector3>();
         private readonly Dictionary<ulong, ulong> _approachOwners = new Dictionary<ulong, ulong>();
         private readonly Dictionary<ulong, float> _approachRetry = new Dictionary<ulong, float>();
         private readonly Dictionary<ulong, string> _lastApproachRefusal = new Dictionary<ulong, string>();
+        // The last pickupRejected reason per object, for EndRefusedPickupLease's release line; dies with the attempt.
+        private readonly Dictionary<ulong, string> _lastPickupRejection = new Dictionary<ulong, string>();
         private readonly Dictionary<ulong, string> _closedApproachRefusal = new Dictionary<ulong, string>();
         private readonly Dictionary<ulong, Vector3> _supportPoints = new Dictionary<ulong, Vector3>();
         private readonly Dictionary<ulong, Vector3> _supportCenters = new Dictionary<ulong, Vector3>();
         private readonly Dictionary<ulong, float> _supportUntil = new Dictionary<ulong, float>();
         private readonly Dictionary<ulong, Vector3> _patrolPoints = new Dictionary<ulong, Vector3>();
-        // #1219 E1: each outside ship guard's duty state machine (BlacksitePatrolPolicy.Step) - the
-        // waypoint it is on or walking to, its phase and its paused dwell. Replaces the old waypoint
-        // index and dwell-end dictionaries.
+        // Each outside ship guard's duty state machine (BlacksitePatrolPolicy.Step) - the
+        // waypoint it is on or walking to, its phase and its paused dwell.
         private readonly Dictionary<ulong, BlacksiteGuardDuty> _guardDuty = new Dictionary<ulong, BlacksiteGuardDuty>();
-        // #874 S8.8: which rule produced the held post, for the [UAT][Job] issue line's source= key.
-        // #874 Q6: patrol:<waypoint>/<count>, rendezvousProjected, unprojected or notDeployed.
+        // Which rule produced the held post, for the [UAT][Job] issue line's source= key:
+        // patrol:<waypoint>/<count>, rendezvousProjected, unprojected or notDeployed.
         private readonly Dictionary<ulong, string> _patrolSource = new Dictionary<ulong, string>();
         internal string GuardPostSource(ulong member) => _patrolSource.TryGetValue(member, out var source) ? source : "none";
-        // #1018 S4 (fix batch 2, S10): ONE copy of each rule, on the planner. Block 6 moved the
-        // point sources onto BlacksiteSquadPlanner and the board's copies went; this forwarder is
-        // the order planner's (and the native fixtures') way to the Guard duty's goal.
-        // #874 Q6: the goal is the member's current patrol waypoint; the old ring's
-        // TryGuardPatrolPoint forwarder had no caller left and is gone with the ring.
+        // ONE copy of each rule, on the planner: this forwarder is the order planner's (and the
+        // native fixtures') way to the Guard duty's goal, the member's current patrol waypoint.
 
         private Vector3 GuardPatrolPoint(BlacksiteSoldierAI soldier) => Planner.GuardPatrolPoint(soldier);
 
         /// <summary>
-        /// #874 Q4 (contract C1) / S3, #1219 C2: the Board order's destination - the passage link
+        /// The Board order's destination - the passage link
         /// start (<c>Ship.BoardingLinkStart</c>): the ladder mount, or the rope foot (at the landing
         /// pose while a hover hull is away). Boarding IS the board crossing from there, so a member
         /// standing on the deck unboarded walks off through the drop link and boards by the ladder
-        /// or rope. #1233 S3 (rule 2): the same goal in every world; from inside the route crosses
-        /// on the way (#1305 G2), never a second, interior goal.
+        /// or rope. The same goal in every world; from inside the route crosses
+        /// on the way, never a second, interior goal.
         /// </summary>
         private Vector3 BoardingApproach() => Ship.BoardingLinkStart;
-        private bool CarriesPayload(ulong id)
-        {
-            foreach (var r in Records) if (r.CarrierId == id && r.Kind == BlacksiteObjectiveKind.Payload && r.Phase == BlacksiteObjectivePhase.Carried) return true;
-            return false;
-        }
         private readonly Dictionary<ulong, float> _jobObserveAt = new Dictionary<ulong, float>();
-        // #1305 G4: the cart lease judge's N is BlacksiteMotionMonitor.WindowSeconds / ObserveSeconds and derived from nothing else.
+        // The lease judges' N (a cart's, an arrived prop holder's) is BlacksiteMotionMonitor.WindowSeconds / ObserveSeconds and derived from nothing else.
         private const float ObserveSeconds = .5f;
         private bool ObserveNow(ulong objectId)
         {
@@ -61,6 +53,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly Dictionary<ulong, BlacksiteObjectiveAttempts> _attempts = new Dictionary<ulong, BlacksiteObjectiveAttempts>();
         private BlacksiteObjectiveAttempts Attempts(ulong objectId)
         { if (!_attempts.TryGetValue(objectId, out var history)) _attempts[objectId] = history = new BlacksiteObjectiveAttempts(); return history; }
+        // The interaction resolves the board's own lock ring for the same operator (ObjectiveAttemptIndex), so it
+        // refuses the same failed standing points; null while the objective has no history yet.
+        internal BlacksiteObjectiveAttempts ObjectiveAttemptHistory(ulong objectId)
+            => _attempts.TryGetValue(objectId, out var history) ? history : null;
         // Observation accessor only: it never binds an owner, so a released attempt can never hand
         // its expired clock to the next owner. Reservation points call BeginAttempt explicitly.
         private BlacksiteRaidJob Job(BlacksiteObjectiveSnapshot record)
@@ -81,7 +77,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (!_jobs.TryGetValue(record.ObjectId, out var job)) _jobs.Add(record.ObjectId, job = new BlacksiteRaidJob());
             job.BeginAttempt(owner, Time.time);
-            // #874 S6.4a: a new attempt starts with an empty motion track, so no holder is judged
+            // A new attempt starts with an empty motion track, so no holder is judged
             // against the previous holder's samples.
             _holderTrack.Remove(record.ObjectId); _holderRoutes.Remove(record.ObjectId);
         }
@@ -98,11 +94,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             ClearAttemptState(objectId);
             return history;
         }
-        // #874 S6.1a: EVERY attempt close emits [UAT][Objective] event=closed with a named cause,
-        // not only the ReleaseJob path. Six direct CloseAttempt sites closed attempts silently on
-        // 2026-09-09, which is why an [UAT][Objective] grep showed six reservations into a void.
-        // ReleaseJob and Drop still call the state form and log afterwards, because their line has
-        // to report the record phase and retry they are about to write.
+        // EVERY attempt close emits [UAT][Objective] event=closed with a named cause,
+        // not only the release path.
+        // Release closes on its own decision (BlacksiteObjectivePolicy.DecideRelease) and logs afterwards,
+        // because its line has to report the record phase and retry it is about to write.
         private BlacksiteObjectiveAttempts CloseAttempt(BlacksiteObjectiveSnapshot record,
             BlacksiteAttemptOutcome outcome, BlacksiteObjectiveCloseCause cause)
         {
@@ -117,7 +112,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         private void ClearAttemptState(ulong objectId)
         {
-            // #950 S11H U2: event=closed is written AFTER the close, so the standing point the
+            // event=closed is written AFTER the close, so the standing point the
             // attempt actually had has to survive the clear. Absent means the approach resolver
             // never published a point for this attempt, which is the fact standingPoint= prints; the
             // holder's reach verdict then routes to the navmesh on the object's support floor. A value here
@@ -128,17 +123,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _lastApproachRefusal.TryGetValue(objectId, out string refusal) && !string.IsNullOrWhiteSpace(refusal)
                     ? refusal : BlacksiteDiagnosticFormat.None;
             _pickupAt.Remove(objectId); _pickupApproaches.Remove(objectId); _approachTargets.Remove(objectId);
-            // #874 F06: _approachBarrier dies with the attempt too. It was the one member of this
-            // group that survived a close, so the next attempt's first resolution was measured
-            // against the barrier the PREVIOUS attempt had last seen.
+            // _approachBarrier dies with the attempt too, so the next attempt's first resolution
+            // is not measured against the barrier the PREVIOUS attempt had last seen.
             _approachOwners.Remove(objectId); _approachRetry.Remove(objectId); _approachBarrier.Remove(objectId);
-            _lastApproachRefusal.Remove(objectId); _handleAnswers.Remove(objectId);
+            _lastApproachRefusal.Remove(objectId); _lastPickupRejection.Remove(objectId); _handleAnswers.Remove(objectId);
             _pickupProbeFailures.Remove(objectId);
-            // #1016 S2: the claim's leases die with the attempt, in the same statement as the three
-            // parallel dictionaries that were the old bookkeeping. Before S2 nothing released the
-            // objective claim at all - it was the record, and the record was freed by whichever of
-            // eight paths happened to run - so a carrier that died still read as the holder to
-            // everything that asked the manifest rather than the roster.
+            // The claim's leases die with the attempt, so a carrier that died never still reads as
+            // the holder to anything that asks the manifest rather than the roster.
             BlacksiteResourceBroker closing = Broker;
             if (closing != null)
             {
@@ -147,9 +138,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // is over, so nothing may still be standing in it - while the shared board is
                 // released only for THIS carrier, because another record may legitimately hold it.
                 //
-                // #1016 S2 review batch 2, F5: the board release does NOT depend on the claim lane
+                // The board release does NOT depend on the claim lane
                 // still having a holder. A close can arrive with the Objective lease already gone -
-                // #1293 R2: the ledger's stall answer releases every lease the stalled member holds
+                // the ledger's stall answer releases every lease the stalled member holds
                 // before the manifest closes the attempt - so keying the board release on
                 // TryGetHolder could leave the board held by a carrier whose attempt was over. The
                 // record's own CarrierId is the second source, and both are released because
@@ -168,7 +159,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
                 closing.Forget(claim);
             }
-            // #874 S6.1/S6.4a: the per-attempt observation state dies with the attempt.
+            // The per-attempt observation state dies with the attempt.
             _jobGoals.Remove(objectId); _jobGoalCrossings.Remove(objectId);
             _retargetLogAt.Remove(objectId); _jobGoalTargets.Remove(objectId); _jobBarriers.Remove(objectId);
             _witnessPointLogAt.Remove(objectId);
@@ -177,9 +168,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // the next attempt opens instead, so no holder is ever measured against its
             // predecessor's samples.
         }
-        // #874 S6.4a: the same measurement, with the completeness the caller has to know about.
+        // The same measurement, with the completeness the caller has to know about.
         // An incomplete route's length is its straight line - the operator score, not this
-        // function, decides what an incomplete route costs. #1262 P1: the route is the route service's.
+        // function, decides what an incomplete route costs. The route is the route service's.
         private static float RouteDistance(Vector3 from, Vector3 goal, out bool complete)
         {
             BlacksiteRouteVerdict route = BlacksiteReachability.Route(BlacksiteTraveller.Soldier(false), from, goal);
@@ -198,7 +189,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private BlacksiteSoldierAI SelectOperator(BlacksiteObjectiveSnapshot record, IEnumerable<BlacksiteSoldierAI> candidates)
             => BestOperator(record, candidates, out _);
         /// <summary>
-        /// #874 F06: the same election, with the winning SCORE handed back.
+        /// The same election, with the winning SCORE handed back.
         ///
         /// <see cref="ShouldTransfer"/> has to compare the challenger it is about to hand the
         /// record to against the member already holding it, and the only honest comparison is the
@@ -209,38 +200,30 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             IEnumerable<BlacksiteSoldierAI> candidates, out float bestScore)
         {
             BlacksiteSoldierAI best = null; bestScore = float.PositiveInfinity; bool owedHome = Returning && CargoOwed(record);
-            // #874/#1054: the cart's own admission, resolved ONCE for the record rather than per
-            // candidate. The cart refuses the handle while it is still standing in a pose whose
-            // step it has measured as impossible, and until this the board could not see that: it
-            // picked a fresh operator, walked him the length of the interior and had the attach
-            // refused on arrival, then picked the next one. The refusal and every way out of it
-            // stay the CART's (PayloadCartController.CanReserveNpc) - there is no second clock
-            // here, and no operator is burned against geometry nothing has changed about.
-            var cart = record.Kind == BlacksiteObjectiveKind.Payload
-                ? Resolve(record.ObjectId)?.GetComponent<PayloadCartController>() : null;
+            // A record whose stuck memory latched (BlacksiteObjectiveAttempts.Stuck) is never offered to a
+            // soldier again: a fresh operator walking onto the same handle repeats the same refused step exactly.
+            if (_attempts.TryGetValue(record.ObjectId, out var attempts) && attempts.Stuck) return null;
             foreach (var soldier in candidates)
             {
                 // A guard called in to a damage or casualty report is controlled by that response,
                 // so it is not an eligible operator until the response ends. IsShipGuard is false
                 // for exactly the duration of the call, which is why this is a separate test.
                 if (soldier == null || soldier.isEnemyDead || soldier.IsShipGuard || GuardCalledIn(soldier.NetworkObjectId)
-                    || (soldier.IsRaidWithdrawing && !owedHome) // #1305 G4: after the recall he may haul owed cargo home
+                    || (soldier.IsRaidWithdrawing && !owedHome) // after the recall he may haul owed cargo home
                     || soldier.HasLostTransport || soldier.ReplicatedStunned || soldier.HasBoardedShip || soldier.IsObjectiveCombatActive) continue;
                 if (HasPlayerResponse(soldier)) continue;
-                if (_operatorRetry.TryGetValue((record.ObjectId, soldier.NetworkObjectId), out float retry) && Time.time < retry) continue;
-                if (cart != null && !cart.CanReserveNpc(soldier)) continue;
                 float score = OperatorScoreOf(record, soldier);
                 if (score < bestScore) { best = soldier; bestScore = score; }
             }
             return best;
         }
         /// <summary>
-        /// #874 S6.4a item 7, factored out: how far this member is from being able to work this
+        /// How far this member is from being able to work this
         /// record, in the board's own units.
         /// </summary>
         /// <remarks>
-        /// Eligibility is deliberately NOT part of it. The four exclusions in the loop above stay
-        /// exclusions, so a member the cart, a player response, a bench or its own survival refuses
+        /// Eligibility is deliberately NOT part of it. The exclusions in the loop above stay
+        /// exclusions, so a member a player response or its own survival refuses
         /// is never scored at all rather than being scored badly - a candidate the board must not
         /// take has no place in an ordering, whatever number it would receive.
         /// </remarks>
@@ -248,36 +231,25 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             bool sameWorld = soldier.isOutside == ObjectiveWorld(record);
             Vector3 goal = sameWorld ? record.Position : soldier.isOutside ? _mission.SquadDirector.OutsideMainEntrance : _mission.SquadDirector.InsideMainEntrance;
-            // #874 S6.4a: a candidate that can actually get there always beats one that cannot.
+            // A candidate that can actually get there always beats one that cannot.
             float length = RouteDistance(soldier.transform.position, goal, out bool complete);
             return BlacksiteObjectivePolicy.OperatorScore(complete, length, sameWorld);
         }
         /// <summary>
-        /// #874 F06: a handover, not a re-election of the man who is already doing the job.
+        /// A handover, not a re-election of the member who is already doing the job.
         /// </summary>
         /// <remarks>
-        /// On 2026-09-21 this closed the Shadow Drive attempt ten times in ninety-six seconds and
-        /// handed it straight back to the same member every time. Member 2 held an INSIDE
-        /// reservation while parked in the ship passage queue outside (stallOwner=hold:passage,
-        /// movedMetresLast15s=0.00 from t=804.07 to t=900.23); eight seconds after each reservation
-        /// this found some other member who was already inside, closed the attempt
-        /// Interrupted/Reassigned - which by design does not bench the holder and re-arms the record
-        /// one second later - and <c>AssignReservations</c> then re-elected member 2, because the
-        /// board's own ranking still put him first. Every one of those ten event=closed lines reads
-        /// nextOwner=2, and each close wiped the attempt's clock, its wait milestones, its
-        /// best-remaining watermark and its holder motion track, so the 45 s wait cap, the 15 s
-        /// immobility rule and the unreachable rule could none of them ever reach their window.
-        ///
-        /// The two questions were asked of different candidate sets and never compared. This one
-        /// now asks the board's question: the challenger must be one the board could actually
-        /// assign - not already holding a record and not fighting for its own footing, which are
-        /// exactly the two terms <c>AssignReservations</c> adds to its free set and this test never
-        /// had - and it must BEAT the incumbent under the same <see cref="OperatorScoreOf"/> the
+        /// A handover that hands the record straight back to the same member wipes the attempt's
+        /// clock, its wait milestones, its best-remaining watermark and its holder motion track, so
+        /// the wait cap, the immobility rule and the unreachable rule could never reach their window.
+        /// The challenger therefore has to be one the board could actually
+        /// assign - not already holding a record, not fighting for its own footing and not
+        /// stranded, exactly the terms <c>AssignReservations</c> adds to its free set - and it must
+        /// BEAT the incumbent under the same <see cref="OperatorScoreOf"/> the
         /// board ranks with, by the job's own progress epsilon so two members a few centimetres
-        /// apart cannot trade the record back and forth. #1293 R2: and not stranded, the free set's
-        /// third term.
+        /// apart cannot trade the record back and forth.
         ///
-        /// When nothing better exists the holder keeps the attempt. #874 S4: what bounds it then is
+        /// When nothing better exists the holder keeps the attempt; what bounds it then is
         /// the ledger's stalled answer, not a clock here.
         /// </remarks>
         private bool ShouldTransfer(BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI owner)
@@ -299,12 +271,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return better;
         }
         /// <summary>
-        /// #874 F06: why the record stayed with its holder, on the channel the live run already
+        /// Why the record stayed with its holder, on the channel the live run already
         /// reads.
         /// </summary>
         /// <remarks>
-        /// The 2026-09-21 log can say that member 2 was reassigned ten times and cannot say why any
-        /// of the waits happened; the reason lived only on the [UAT][Motion] line's stallOwner=
+        /// The reason otherwise lives only on the [UAT][Motion] line's stallOwner=
         /// field, which nothing correlates with the objective. This is a host-side observation of
         /// host-side state written to the existing [UAT][Job] channel - no new record field,
         /// nothing replicated, and nothing a client can
@@ -325,28 +296,25 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + $", margin={BlacksiteObjectivePolicy.HolderClosingEpsilonMetres:0.00}"
                 + $", phase={job.Phase}, sinceProgress={Time.time - job.LastProgressAt:0.00}.");
         }
-        // #874 S4.0a: the goal kind a member was actually walking to, and whether the thing that
-        // has to be open is open. Both are read-only lookups of live state, and both are what the
-        // 2026-09-09 log could not answer for the six Shadow Drive releases: RC5's sealed-container
+        // The goal kind a member was actually walking to, and whether the thing that
+        // has to be open is open. Both are read-only lookups of live state; a sealed-container
         // goal is invisible unless the line says the goal was a container lock.
         private string ObjectiveGoalKind(BlacksiteObjectiveSnapshot record, out string containerOpen)
         {
             containerOpen = "none";
             if (record.Kind == BlacksiteObjectiveKind.Payload) return "Handle";
-            // #964 S14 U2: a new closed-vocabulary value on the existing goalKind= key, so
+            // A closed-vocabulary value on the existing goalKind= key, so
             // "the squad was walking to the witness" is greppable in event=closed and event=arrived
-            // exactly the way "Handle" and "ContainerLock" already are. No new line shape.
+            // exactly the way "Handle" and "ContainerLock" are. No new line shape.
             if (record.Kind == BlacksiteObjectiveKind.Witness) return "Witness";
             if (record.Kind != BlacksiteObjectiveKind.ShadowDrive) return "Item";
             var container = BreachContainerController.FindByNetworkId(_mission.ExpectedTargetNetworkId);
             var cache = Resolve(_mission.SecondaryTargetNetworkId)?.GetComponent<ShadowRaidCargoCrate>();
-            // #874 F06: containerOpen reports the barrier that is actually in the way, not always
-            // the shipping container. The drive sits behind TWO barriers in series, and on
-            // 2026-09-21 attempt 12 closed at t=1030.21 printing goalKind=ContainerLock beside
-            // containerOpen=True - self-contradictory, and unreadable as evidence - because the
-            // container had opened 0.69 s earlier while the internal cache was still shut and this
-            // reported the container's state regardless. goalKind is unchanged, and so is the
-            // closed True/False/none vocabulary every score script parses; the two keys simply now
+            // containerOpen reports the barrier that is actually in the way, not always
+            // the shipping container. The drive sits behind TWO barriers in series, so the
+            // container's state alone could print goalKind=ContainerLock beside
+            // containerOpen=True while the internal cache was still shut. goalKind and the closed
+            // True/False/none vocabulary every score script parses are unchanged; the two keys
             // describe the same object.
             if (container != null && !container.IsOpen) containerOpen = "False";
             else if (cache != null && !cache.Opened) containerOpen = "False";
@@ -355,9 +323,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return (container != null && !container.IsOpen) || (cache != null && !cache.Opened)
                 ? "ContainerLock" : "Item";
         }
-        // #1018 S4 (fix batch 2, S10, design note G10 b): an index loop. This was
-        // `_members.Count(lambda)` - a closure and a boxed predicate - read inside the objective
-        // half's per-record work. Same predicate, same order, nothing on the heap.
+        // An index loop rather than `_members.Count(lambda)`, which would put a closure and a
+        // boxed predicate in the objective half's per-record work.
         private int AliveRaiders
         {
             get
@@ -373,12 +340,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         private float MissionSeconds => _startedAt < 0 ? -1f : Time.time - _startedAt;
 
-        // #950 S11H U2 / #874 S2: the unreachable rule's own state, per object.
-        //
-        // The 2026-09-10 March squad chased a Shadow Drive that really was at a point in rock 42 m
-        // outside its own dungeon. Every attempt closed on the travel budget, the record re-armed
-        // by S6.5a design, and the mission spent 295 s on six reservations with a closest approach
-        // of 42.1 m.
+        // The unreachable rule's own state, per object.
         //
         // _closedStandingPoint is the standing point an attempt had, captured in ClearAttemptState
         // before the attempt state dies; event=closed prints it as standingPoint=.
@@ -393,7 +355,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 ? refusal : BlacksiteDiagnosticFormat.None;
 
         /// <summary>
-        /// #874 S2 / #1305 G1 (R15): the point a reachability query starts from - where the route
+        /// The point a reachability query starts from - where the route
         /// service's route from the main entrance of the point's world arrives on the point's own
         /// island (the start of its last walk leg: the car's landing on the point's storey, a door's
         /// far side), else that entrance, sampled onto the navmesh when it can be.
@@ -407,15 +369,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1305 C4 (R11) / G1 (R19): the unreachable rule's one route question, asked of the traveller -
+        /// The unreachable rule's one route question, asked of the traveller -
         /// the releasing holder's own route from where he stands to the record's standing point (the
         /// open attempt's published one, else the navmesh on the object's support floor, the pickup ring's
         /// centre), on the route service in the objective's world (an outdoor leg under the water is
-        /// refused like a member's). Only ReleaseJob asks it, for a holder in the objective's world,
-        /// and the verdict with the objective's failures decides (WithdrawalCause). It used to be
-        /// asked from the tile's entrance after two counted closes: on 2026-10-03 Burrow (LogOutput.log
-        /// 21625-21631) two closes by a holder stalled OUTSIDE wrote the drive off on that probe while
-        /// two raiders inside had complete paths to it.
+        /// refused like a member's). Only Release asks it, for a Reserved holder in the objective's world,
+        /// and the verdict with the objective's failures decides (WithdrawalCause).
         /// </summary>
         private BlacksiteRouteVerdict HolderReach(BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI holder, out Vector3? standing)
         {
@@ -423,10 +382,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (!standing.HasValue && NavMesh.SamplePosition(SupportFloor(record), out NavMeshHit sampled,
                     BlacksiteObjectiveApproach.SampleRadius, NavMesh.AllAreas))
                 standing = sampled.position;
-            // #1305 E2 (R11): no standing point on the support floor is no route there, so it is the
-            // holder's verdict. On 2026-10-03 Divide the apparatus stood 2.41 m above its floor
-            // (LogOutput.log 14137 centre y -197.47, 14002 point y -195.06), the ring published none
-            // and the old "no destination, no verdict" (16546) re-armed it for six minutes.
+            // No standing point on the support floor is no route there, so it is the
+            // holder's verdict.
             return standing.HasValue
                 ? BlacksiteReachability.Route(BlacksiteTraveller.Soldier(holder), holder.transform.position, standing.Value,
                     goalOutside: ObjectiveWorld(record))
@@ -434,7 +391,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #950 S11H U2: the escalation itself. An objective its holder has no complete route to is
+        /// The escalation itself. An objective its holder has no complete route to is
         /// first re-resolved against the discovery scan, which is the only thing in the manifest that
         /// knows what is live: if it produces another record of the same kind that is still
         /// attainable, the mission has somewhere else to go and the squad is pointed at it. If it
@@ -442,15 +399,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// (loot or the apparatus, and then the withdrawal rule), which is what Discover's own
         /// default arm does for a contract with no adapter. Either way the escalation is logged
         /// with the holder's verdict. It is a transition, not a repeating line, so it carries no gate.
-        /// #1305 G1 (R19): a record the verdict did not withdraw re-arms, so it is its own re-resolution.
+        /// A record the verdict did not withdraw re-arms, so it is its own re-resolution.
         /// </summary>
         private void EscalateUnreachable(BlacksiteObjectiveSnapshot record, BlacksiteRaidJob job, BlacksiteSoldierAI holder,
             in BlacksiteRouteVerdict route, Vector3? standing)
         {
             ulong id = record.ObjectId;
-            // #1305 E2: the board holds the withdrawal before the fallback reads it - ReleaseJob's caller
-            // writes it back only after this returns, and a still-Reserved apparatus settles the fallback.
-            int at = RecordIndex(id); if (at >= 0) Records[at] = record;
             Discover();
             ulong next = id; bool reresolved = record.Phase != BlacksiteObjectivePhase.Unavailable;
             foreach (var other in Records)
@@ -473,7 +427,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + $", phase={(job != null ? job.Phase.ToString() : BlacksiteDiagnosticFormat.None)}"
                 + $", aliveRaiders={AliveRaiders}, missionSeconds={MissionSeconds:0.00}");
         }
-        // The attempt-close line. The [UAT][Job] line stays as it is: it is the S1.1 attempt-ledger
+        // The attempt-close line. The [UAT][Job] line stays as it is: it is the attempt-ledger
         // record and existing tooling reads it. This is the objective's own channel, with the cause
         // the job already computed and never printed.
         private void LogObjectiveClosed(
@@ -499,12 +453,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     + $", missionSeconds={MissionSeconds:0.00}.");
             }
             if (!BlacksiteDiagnostics.Enabled) return;
-            // #950 S11H U2: the attempt's own standing point, or none. This used to read the live
-            // _pickupApproaches map, which ClearAttemptState has already emptied by the time this
-            // line is written, so every close printed goal=<the object's own position>. For a
-            // SEALED container that position is the point inside it that produced 133 PathInvalid
-            // rejections on 2026-09-10, and printing it as the goal said the squad had somewhere to
-            // stand when it had nowhere. A sealed barrier with no standing point now has no goal,
+            // The attempt's own standing point, or none. _pickupApproaches is already emptied by
+            // the time this line is written, and printing the object's own position as the goal
+            // would say the squad had somewhere to stand when, for a SEALED container, it had
+            // nowhere. A sealed barrier with no standing point has no goal,
             // and everything measured against a goal reads none with it.
             Vector3? standingPoint = ClosedStandingPoint(record.ObjectId);
             bool barrierClosed = BlacksiteObjectiveApproach.TryResolveBarrier(_mission, record.Kind, out _, out _);
@@ -513,7 +465,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             string goalKind = ObjectiveGoalKind(record, out string containerOpen);
             var next = SelectOperator(record, _members);
             float retryIn = _retryAt.TryGetValue(record.ObjectId, out float at) ? at - Time.time : -1f;
-            // #874 S6.1a: member=none when the carrier is already gone (object destroyed, cleanup,
+            // member=none when the carrier is already gone (object destroyed, cleanup,
             // departure). Everything measured from the owner reads none with it.
             float holderRoute = owner != null && hasGoal ? RouteDistance(owner.transform.position, goal) : float.NaN;
             string causeText = cause.ToString();
@@ -525,7 +477,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + $", phase={(job != null ? job.Phase.ToString() : "none")}"
                 + $", sinceProgress={(job != null ? (Time.time - job.LastProgressAt).ToString("0.00") : "none")}"
                 + $", remaining={RouteText(holderRoute)}"
-                // #874 S4.2: the job's own best-remaining watermark. Infinity means the attempt
+                // The job's own best-remaining watermark. Infinity means the attempt
                 // never observed a travel sample, which is itself the answer to "why did the
                 // progress budget expire".
                 + $", best={(job == null || float.IsInfinity(job.BestRemaining) || float.IsNaN(job.BestRemaining) ? "none" : job.BestRemaining.ToString("0.00"))}"
@@ -535,19 +487,18 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + $", failures={history.Failures}/{BlacksiteObjectiveAttempts.MaxFailures}"
                 + $", retryIn={retryIn:0.00}"
                 + $", nextOwner={(next != null ? next.MemberIndex.ToString() : "none")}"
-                // #874 S6.4a. The motion pair answers "was the holder moving at all"; the route pair
+                // The motion pair answers "was the holder moving at all"; the route pair
                 // answers "is the member being handed to actually better placed".
                 + $", movedLast15s={(moved >= 0f ? moved.ToString("0.00") : BlacksiteDiagnosticFormat.None)}"
                 + $", closingLast10s={HolderClosingLast10s(record.ObjectId)}"
                 + $", holderRoute={RouteText(holderRoute)}"
                 + $", nextRoute={(next != null && hasGoal ? RouteText(RouteDistance(next.transform.position, goal)) : BlacksiteDiagnosticFormat.None)}"
-                // #950 S11H U2: appended at the END of the line, per the Stage 11H diagnostic
-                // contract: did the operator ever have anywhere to stand?
+                // Appended at the END of the line:
+                // did the operator ever have anywhere to stand?
                 + $", standingPoint={(standingPoint.HasValue ? BlacksiteDiagnosticFormat.V(standingPoint.Value) : BlacksiteDiagnosticFormat.None)}");
             if (record.Kind == BlacksiteObjectiveKind.Loot) return;
-            // #1219 A4: an exhausted mission objective is withdrawn (MissionAttemptsExhausted), so
-            // the S6.5a event=exhausted re-arm line is gone with the re-arm; event=withdrawn names
-            // every withdrawal and its withdrawal= token.
+            // An exhausted mission objective is withdrawn (MissionAttemptsExhausted);
+            // event=withdrawn names every withdrawal and its withdrawal= token.
             if (record.Phase != BlacksiteObjectivePhase.Unavailable) return;
             bool outstanding = false;
             foreach (var other in Records)
@@ -555,8 +506,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     && (other.Phase == BlacksiteObjectivePhase.Available
                         || other.Phase == BlacksiteObjectivePhase.Reserved
                         || other.Phase == BlacksiteObjectivePhase.Carried)) { outstanding = true; break; }
-            // #950 S11H U2 / #874 S2: the withdrawal names the rule that fired and the route service's
-            // answer - #1305 G1 (R19): the holder's own Unsupported route. "local pickup attempts exhausted" is the
+            // The withdrawal names the rule that fired and the route service's
+            // answer - the holder's own Unsupported route. "local pickup attempts exhausted" is the
             // three-probe budget at the object.
             string withdrawalReason = withdrawal == BlacksiteObjectiveWithdrawal.NoStandingPoint
                 ? $"no complete navmesh path from the holder ({holderVerdict.PathReason})"
@@ -571,7 +522,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + $", aliveRaiders={AliveRaiders}, missionSeconds={MissionSeconds:0.00}"
                 + $", withdrawal={BlacksiteObjectivePolicy.WithdrawalToken(withdrawal)}");
         }
-        // #1219 A4: a record that completed its haul (staged, loaded, delivered, witness completed)
+        // A record that completed its haul (staged, loaded, delivered, witness completed)
         // clears the objective's failure history and closes its attempt Completed. Acquisition closes
         // Completed too but credits nothing: only the haul is progress.
         private void CompleteHaul(BlacksiteObjectiveSnapshot record)
@@ -579,12 +530,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             Attempts(record.ObjectId).CreditHaulProgress();
             CloseAttempt(record, BlacksiteAttemptOutcome.Completed, BlacksiteObjectiveCloseCause.Completed);
         }
-        // #1219 A4: a mission objective withdrawn by its spent budget or as an immovable cart is
-        // written off as lost (#1066 U2, event=lost), and #1305 C4 (R12): so is one its holder's own route
-        // to is Unsupported (NoStandingPoint, #1305 G1 R19). #1305 E2: the return rule reads cargo aboard, not this:
-        // lost is never done. #1219 D3: CartImmovable is raised only for a stuck cart no ship device can
+        // A mission objective withdrawn by its spent budget or as an immovable cart is
+        // written off as lost (event=lost), and so is one its holder's own route
+        // to is Unsupported (NoStandingPoint). The return rule reads cargo aboard, not this:
+        // lost is never done. CartImmovable is raised only for a stuck cart no ship device can
         // lift, so there is no pickup to request here: a cart the ship CAN lift is never written
-        // off by its verdict - it stays owed, Refresh stages it within the lift reach (#1293 R2) and
+        // off by its verdict - it stays owed, Refresh stages it within the lift reach and
         // the lift's own success Loads it. Loot and salvage are never mission objectives (ReArms),
         // so an unreachable scrap item is withdrawn without writing the mission off.
         private void WriteOffWithdrawn(BlacksiteObjectiveSnapshot record, BlacksiteObjectiveWithdrawal withdrawal)
@@ -593,19 +544,23 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             NoteObjectiveLost(record, BlacksiteObjectiveCloseCause.Abandoned);
         }
         /// <summary>
-        /// #1219 D3: the mission's one answer to a cart whose stuck verdict has latched
-        /// (<see cref="BlacksiteObjectivePolicy.CartStuckAnswer"/>), on the facts it stands in now:
-        /// its world (B's world truth) and whether a ship device reaches its pose
-        /// (<see cref="BlacksiteShipController.WithinPayloadLiftReach"/>). None for any other object.
+        /// The mission's one answer to a cart whose record's stuck memory has latched
+        /// (<see cref="BlacksiteObjectivePolicy.CartStuckAnswer"/>), on the facts it stands in now. None for any other object.
         /// </summary>
-        private BlacksiteCartStuckAnswer StuckCartAnswer(PayloadCartController cart)
+        private BlacksiteCartStuckAnswer StuckCartAnswer(BlacksiteObjectiveSnapshot r, PayloadCartController cart)
         {
-            if (cart == null || !cart.HasNpcStuckVerdict) return BlacksiteCartStuckAnswer.None;
-            bool outside = BlacksiteWorld.Outside(cart);
-            return BlacksiteObjectivePolicy.CartStuckAnswer(true, outside,
-                outside && Ship != null && Ship.WithinPayloadLiftReach(cart.transform.position));
+            if (cart == null || !_attempts.TryGetValue(r.ObjectId, out var history) || !history.Stuck) return BlacksiteCartStuckAnswer.None;
+            bool lift = ShipCanLift(cart, out bool outside);
+            return BlacksiteObjectivePolicy.CartStuckAnswer(true, outside, lift);
         }
-        /// <summary>#1219 D3: the answer, once per answer, naming the pose.</summary>
+        /// <summary>The cart's world and whether a ship device reaches its pose
+        /// (<see cref="BlacksiteShipController.WithinPayloadLiftReach"/>); false and inside for no cart.</summary>
+        private bool ShipCanLift(PayloadCartController cart, out bool outside)
+        {
+            outside = cart != null && BlacksiteWorld.Outside(cart);
+            return outside && Ship != null && Ship.WithinPayloadLiftReach(cart.transform.position);
+        }
+        /// <summary>The answer, once per answer, naming the pose.</summary>
         private void LogStuckCartAnswer(BlacksiteObjectiveSnapshot r, PayloadCartController cart, BlacksiteCartStuckAnswer answer)
         {
             if (answer == BlacksiteCartStuckAnswer.None) return;
@@ -620,128 +575,38 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + $", device={device}, liftDistance={(Ship != null ? Vector3.Distance(pose, CargoDeliveryPoint(r)).ToString("0.00") : BlacksiteDiagnosticFormat.None)}"
                 + $", answer={BlacksiteObjectivePolicy.CartStuckAnswerToken(answer)}, result={r.Phase}, reason={reason}");
         }
-        // #1219 D3: Refresh's arm for an Available record whose cart already has a verdict - a player moved the
-        // cart and let go, or (#1305 G4) its lease ended at the pose that latched it. #1293 R2: the write-off half
-        // alone: a cart within the lift reach is Staged first; one out of it (or inside) is written off where it
-        // stands, #1305 G4 through AbandonCargo (NoCartRoute). r is Refresh's current copy of the record.
+        // Refresh's arm for an Available record whose stuck memory already latched - a player moved the
+        // cart and let go. The write-off half alone: a cart within the lift reach is Staged first; one out of
+        // it (or inside) is written off where it stands, through AbandonCargo (NoCartRoute). r is Refresh's
+        // current copy of the record.
         private bool AnswerStuckCartAgain(int index, BlacksiteObjectiveSnapshot r, PayloadCartController cart)
         {
-            var stuck = StuckCartAnswer(cart);
+            var stuck = StuckCartAnswer(r, cart);
             if (stuck != BlacksiteCartStuckAnswer.WriteOff) return false;
             Records[index] = r; AbandonCargo(index, BlacksiteObjectiveCloseCause.NoCartRoute, "stuck cart answer=writeOff");
             LogStuckCartAnswer(Records[index], cart, stuck);
             return true;
         }
-        // #1078 rework: per-objective probe-close history. It is a BlacksiteObjectiveAttempts rather
-        // than a counter so the schedule is literally the shipped one - the same 1/3/6/12/24/24
-        // backoff and the same six-step bound - and cannot drift from it. It lives beside
+        // Per-objective probe-close history. It is a BlacksiteObjectiveAttempts rather
+        // than a counter so the schedule is the same 1/3/6/12/24/24
+        // backoff and the same six-step bound as the attempt history and cannot drift from it. It lives beside
         // _pickupFailures in lifetime: written only on a probe close, read only to defer the retry,
         // and gone with the manifest when the mission ends.
         private readonly Dictionary<ulong, BlacksiteObjectiveAttempts> _probeBackoff
             = new Dictionary<ulong, BlacksiteObjectiveAttempts>();
-        // #1153: which records the board RE-ARMS for - the one classification both release paths
-        // (ReleaseJob and Drop) hand WithdrawalCause as its missionObjective argument. #1078's
-        // argument here was "not Loot", which made a fallback salvage target a mission objective in
-        // every arm: on 2026-09-20 scrap 537 came back Available after each close and four members in
-        // turn walked to the same wall (55517, 57742, 62152, 64714). Salvage is the work a raid with
-        // nothing else to do invents for itself and nothing re-arms for it - which the withdrawal
-        // rule has claimed for loot and salvage since S6.5a - so it answers the same as Loot in both
+        private BlacksiteObjectiveAttempts ProbeBackoff(ulong objectId)
+        { if (!_probeBackoff.TryGetValue(objectId, out var history)) _probeBackoff[objectId] = history = new BlacksiteObjectiveAttempts(); return history; }
+        // Which records the board RE-ARMS for - the one classification Release
+        // hands WithdrawalCause as its missionObjective argument. Loot and salvage answer false:
+        // salvage is the work a raid with nothing else to do invents for itself and nothing
+        // re-arms for it, so it answers the same as Loot in both
         // budget arms and in the probe deferral, which exists only to pace a re-arm, and a spent
-        // salvage record is never written off as a lost mission objective. #1305 E2 (D11): and only a
-        // mission objective holds the one ObjectiveBoard; salvage is one item per raider, in parallel.
+        // salvage record is never written off as a lost mission objective. Only a mission
+        // objective holds the one ObjectiveBoard; salvage is one item per raider, in parallel.
         private static bool ReArms(BlacksiteObjectiveKind kind)
             => kind != BlacksiteObjectiveKind.Loot && kind != BlacksiteObjectiveKind.Salvage;
-        // #1219 B3: releases a RESERVED record. A Carried record's custody ends only by an event
-        // (Drop, TryStageOrLoad, the witness boarding) because a release neither drops the object
-        // nor republishes its point: the replica then placed the drive back at its reservation-time
-        // point (round 3, t=1951). Every caller is Reserved-only; a Carried record is refused here
-        // with one line and left unchanged.
-        private void ReleaseJob(ref BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI owner, bool localFailure, string reason,
-            BlacksiteObjectiveCloseCause cause,
-            BlacksiteAttemptOutcome outcome = BlacksiteAttemptOutcome.Failed)
-        {
-            if (record.Phase == BlacksiteObjectivePhase.Carried)
-            {
-                BlacksiteDiagnostics.Log("Job", $"object={record.ObjectId}, owner={owner.MemberIndex}, reason={reason}, refused=carried");
-                return;
-            }
-            // #1305 C4 (R11): whether the holder stands in the objective's world, read while the
-            // record is still Reserved to him. A holder in the other world never reached the
-            // objective, so his close says nothing about it (Burrow 2026-10-03, LogOutput.log
-            // 21625-21629: member 2 stalled outside, path=Complete to the main entrance, and the drive
-            // inside was written off while members 0 and 1 had complete paths to it).
-            bool holderInWorld = !owner.isEnemyDead && owner.isOutside == ObjectiveWorld(record);
-            int attempts = _pickupFailures.TryGetValue(record.ObjectId, out int previous) ? previous : 0;
-            if (localFailure) attempts++;
-            if (_pickupProbeFailures.TryGetValue(record.ObjectId, out int probes) && probes >= 3) attempts = 3;
-            _pickupFailures[record.ObjectId] = attempts;
-            // #874 S6.4a: the 30 s bench is what stops the same wedged member re-taking the job it
-            // just failed, so a squad FAILURE still benches. A deliberate handoff (Reassigned) or
-            // an interruption is not that member's fault and must not cost it thirty seconds of
-            // eligibility - under the old rule the ShouldTransfer handoff benched the member it
-            // handed off from exactly like the six failures of the 2026-09-09 rotation.
-            if (outcome == BlacksiteAttemptOutcome.Failed)
-                _operatorRetry[(record.ObjectId, owner.NetworkObjectId)] = Time.time + (localFailure ? 5f : 30f);
-            // #1305 C4: the member's miss still benches him, but a close by a holder outside the
-            // objective's world is not the objective's: Interrupted charges it no failure.
-            if (!holderInWorld && outcome == BlacksiteAttemptOutcome.Failed) outcome = BlacksiteAttemptOutcome.Interrupted;
-            int generation = _jobs.TryGetValue(record.ObjectId, out var job) ? job.Generation : 0;
-            // #950 S11H U2 / #874 S2 / #1305 C4 (R11): the unreachable rule, asked before the close so its
-            // verdict can charge it. Only the traveller judges: a holder in the objective's world whose own
-            // miss closed the attempt (ProgressBudget, the spent ring's ApproachUnreachable) is asked for his
-            // own route; any but a Reachable one names the close Unreachable (the stall is the symptom), and
-            // #1305 G1 (R19) only an Unsupported one at the second failure or later writes it off. A handoff
-            // (Reassigned), a stranded body (Interrupted) or #1305 G4's NoDeliverablePose (a fact about the
-            // cart's pose) is no report about the objective. Loot and container cargo are excluded: nothing
-            // re-arms for loot, and a container record's closes are the loading attempt's.
-            BlacksiteRouteVerdict holderRoute = default; Vector3? standing = null;
-            bool unreachable = holderInWorld
-                && (cause == BlacksiteObjectiveCloseCause.ProgressBudget || cause == BlacksiteObjectiveCloseCause.ApproachUnreachable)
-                && record.Kind != BlacksiteObjectiveKind.Loot && !record.ContainerCargo
-                && !(holderRoute = HolderReach(record, owner, out standing)).Reachable;
-            // #1305 G1 (R19): an Unsupported route is the objective's failure whoever closed it, so the
-            // three-probe close's Interrupted charges it too; a PartialFrontier close keeps its outcome.
-            if (holderRoute.Reach == BlacksiteRouteReach.Unsupported) outcome = BlacksiteAttemptOutcome.Failed;
-            // The attempt is closed before the record becomes assignable again. Only a squad
-            // failure escalates the objective's backoff; a deliberate handoff does not.
-            var history = CloseAttempt(record.ObjectId, outcome);
-            // #1078 rework: the probe close's own backoff. Only a close that the local probe budget
-            // produced advances it; every other close leaves it.
-            bool reArms = ReArms(record.Kind);
-            bool probeDeferred = BlacksiteObjectivePolicy.DefersLocalProbeClose(reArms, attempts)
-                && cause == BlacksiteObjectiveCloseCause.ApproachUnreachable;
-            if (probeDeferred)
-            {
-                if (!_probeBackoff.TryGetValue(record.ObjectId, out var probeHistory))
-                    _probeBackoff[record.ObjectId] = probeHistory = new BlacksiteObjectiveAttempts();
-                probeHistory.Fail();
-            }
-            if (unreachable) cause = BlacksiteObjectiveCloseCause.Unreachable;
-            var withdrawal = BlacksiteObjectivePolicy.WithdrawalCause(reArms, history.Exhausted, attempts, holderRoute.Reach, history.Failures);
-            record.Phase = BlacksiteObjectivePolicy.AvailabilityAfter(withdrawal) == BlacksiteObjectiveAvailability.Unavailable
-                ? BlacksiteObjectivePhase.Unavailable : BlacksiteObjectivePhase.Available;
-            record.CarrierId = NoCarrier;
-            float retryAt = outcome == BlacksiteAttemptOutcome.Failed ? history.RetryAt(Time.time) : Time.time + 1f;
-            // #1078 rework: a probe close is deferred on the capped attempt schedule, not on the flat
-            // second. Taken as a maximum so a close that ALSO spent a squad failure keeps whichever
-            // deadline is longer - no backoff a record has earned is ever shortened.
-            if (probeDeferred && _probeBackoff.TryGetValue(record.ObjectId, out var deferred))
-                retryAt = Mathf.Max(retryAt, deferred.RetryAt(Time.time));
-            _retryAt[record.ObjectId] = retryAt;
-            BlacksiteDiagnostics.Log("Job", $"object={record.ObjectId}, owner={owner.MemberIndex}, reason={reason}, attempt={generation}, outcome={outcome}, terminal={(job != null ? job.Result : BlacksiteJobResult.Invalidated)}, localAttempts={attempts}, objectiveFailures={history.Failures}/{BlacksiteObjectiveAttempts.MaxFailures}, result={record.Phase}"
-                + $", withdrawal={BlacksiteObjectivePolicy.WithdrawalToken(withdrawal)}"
-                + (history.Exhausted
-                    ? $"; attempt budget exhausted after {history.Failures} failed attempts, record now {record.Phase}."
-                    : "."));
-            LogObjectiveClosed(record, owner, job, generation, outcome, cause, history, holderRoute, withdrawal);
-            WriteOffWithdrawn(record, withdrawal);
-            // The escalation runs after the line that explains it, so the log reads close then
-            // escalation rather than the other way round.
-            if (unreachable) EscalateUnreachable(record, job, owner, holderRoute, standing);
-        }
-
         /// <summary>
-        /// #1016 S2 (design note C.5): keep every live claim's lease asserted, so the broker's view of
+        /// Keep every live claim's lease asserted, so the broker's view of
         /// who carries what is the records'.
         ///
         /// Run from the one sweep, once per server tick, before any duty is planned. A record that is
@@ -749,9 +614,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// asserting is a claim whose holder has gone - that is what the 2 s stale window means and it
         /// is the same rule every other lane uses - and a lease found gone (the ledger's stall answer
         /// releases every lease the stalled member holds) is simply taken again: the RECORD is the
-        /// claim. #1293 R2: there is no ceiling. An operator who stops progressing is the ledger's
+        /// claim. There is no ceiling. An operator who stops progressing is the ledger's
         /// miss, and <see cref="AnswerStalledRecord"/> releases the job there; custody of a carried
-        /// record ends only by an event (Drop, TryStageOrLoad, boarding, the ledger's answer).
+        /// record ends only by an event (Release - a drop, staging, loading, the ledger's answer).
         /// </summary>
         private void ReconcileObjectiveClaims(float now)
         {
@@ -765,12 +630,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     && record.Phase != BlacksiteObjectivePhase.Carried) continue;
 
                 broker.Request(BlacksiteResourceKey.Objective(record.ObjectId), record.CarrierId, now, "carrier");
-                if (!ReArms(record.Kind)) continue; // #1305 E2: loot and salvage hold no board
+                if (!ReArms(record.Kind)) continue; // loot and salvage hold no board
 
-                // #1016 S2 review batch 2, F5: the board and the claim are taken together at the
+                // The board and the claim are taken together at the
                 // reservation, and the carrier re-takes the board it owns beside its claim.
                 BlacksiteResourceKey board = BlacksiteResourceKey.ObjectiveBoard();
-                // #1153: the one place the board is KEPT is the one place it can be withheld.
+                // The one place the board is KEPT is the one place it can be withheld.
                 // A reserved operator who is not in the target's world has not started the job
                 // - no approach ring is resolved for him either, see TryPickupApproach - so he
                 // stands in no lane: it is released for him here and re-taken by this same
@@ -786,8 +651,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     broker.Release(board, record.CarrierId);
                     continue;
                 }
-                // #1016 S2 final review F-A/F-B: a carrier that is not the board's holder - a
-                // handover, or (#1293 R2) a board the ledger's stall answer released - may stand in
+                // A carrier that is not the board's holder - a
+                // handover, or a board the ledger's stall answer released - may stand in
                 // a stale queue place; it is served to the front first, so its request lands as a
                 // grant. A holder's request is a plain renewal.
                 if (broker.TryGetLane(board, out BlacksiteResourceLane boardLane)) boardLane.Serve(record.CarrierId, now);
@@ -795,18 +660,18 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
         }
 
-        // #874 S6.1/S6.4a per-attempt observation state. Every one of these is cleared with the
+        // Per-attempt observation state. Every one of these is cleared with the
         // attempt in ClearAttemptState, so nothing survives a rotation.
         private readonly Dictionary<ulong, Vector3> _jobGoals = new Dictionary<ulong, Vector3>();
-        // #1219 B1: the holder's world-crossing count at the last observation (the planner's
+        // The holder's world-crossing count at the last observation (the planner's
         // count, bumped only by the one crossing callback). "The holder changed world between two
         // observations" is that count moving - the crossing EVENT - rather than a remembered
         // isOutside compared with the current one.
         private readonly Dictionary<ulong, int> _jobGoalCrossings = new Dictionary<ulong, int>();
-        // #989 C1: the record position the last published goal was resolved against, so a goal that
+        // The record position the last published goal was resolved against, so a goal that
         // moved because the TARGET moved can be told from one whose identity was replaced.
         private readonly Dictionary<ulong, Vector3> _jobGoalTargets = new Dictionary<ulong, Vector3>();
-        // #874 F06: the barrier the job clock last observed for this record, so a stage the squad
+        // The barrier the job clock last observed for this record, so a stage the squad
         // actually opened can be told from a goal that merely drifted. It is the job's own memory
         // and not the approach cache's - the resolver's copy is about the point it published, this
         // one is about the observation that measured progress - and like every line above it dies
@@ -814,7 +679,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly Dictionary<ulong, (bool Closed, Vector3 Anchor)> _jobBarriers
             = new Dictionary<ulong, (bool, Vector3)>();
         private readonly Dictionary<ulong, float> _retargetLogAt = new Dictionary<ulong, float>();
-        // #989 C2: the witnessPoint publish window, one line per second. #1271 S2: it gates the line
+        // The witnessPoint publish window, one line per second. It gates the line
         // only; the route its navStatus prints is measured on every call, because it is the veto.
         private readonly Dictionary<ulong, float> _witnessPointLogAt = new Dictionary<ulong, float>();
         private readonly Dictionary<ulong, List<(float At, Vector3 Position)>> _holderTrack = new Dictionary<ulong, List<(float, Vector3)>>();
@@ -860,11 +725,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private bool HolderClosingLast10s(ulong objectId)
             => _holderRoutes.TryGetValue(objectId, out var routes) && routes.Count > 1
                 && routes[0].Route - routes[routes.Count - 1].Route > BlacksiteObjectivePolicy.HolderClosingEpsilonMetres;
-        // #874 S6.1: the job observation, shared by both legs. The reserved leg and the carry leg
+        // The job observation, shared by both legs. The reserved leg and the carry leg
         // have different goals, different phases and different failure handling, but the
         // goal-identity restart is one piece of code called from both. Everything here runs BEFORE
-        // the job's own Tick. #874 S4: the wait milestones and the wait edge went with the wait
-        // clock; a crossing is the monitor's to judge.
+        // the job's own Tick; a crossing is the monitor's to judge.
         private void ObserveJobClock(BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI soldier,
             BlacksiteRaidJob job, BlacksiteJobPhase phase, Vector3 goal, float remaining)
         {
@@ -880,7 +744,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             bool goalMoved = hadGoal
                 && (Vector3.Distance(previousGoal, goal) > BlacksiteArrivalPolicy.MinDestinationChange
                     || crossed);
-            // #874 F06: the objective's BARRIER advanced a stage, which is a goal replacement
+            // The objective's BARRIER advanced a stage, which is a goal replacement
             // however far the two ring points happen to end up apart, and which the geometry test
             // above cannot see at all while the published point is stale. Opening a barrier is the
             // objective's own work (the case BlacksiteRaidJob.Retarget's contract names: "container
@@ -892,11 +756,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _jobBarriers[record.ObjectId] = barrier;
             if (barrierAdvanced || goalMoved)
             {
-                // #989 C1: the same objective whose POINT moved is tracked, not retargeted. A
+                // The same objective whose POINT moved is tracked, not retargeted. A
                 // witness walks, so his published point clears MinDestinationChange between two
-                // observations at any pace over 0.73 m/s; declaring that as a goal replacement reset
-                // LastProgressAt every tick and made the chase attempt immortal (2026-09-12: 266.7 s
-                // held, released only by the squad dying, three raiders pinned in Escort behind it).
+                // observations at any pace over 0.73 m/s; declaring that as a goal replacement would
+                // reset LastProgressAt every tick and make the chase attempt immortal.
                 //
                 // The three terms are what "only its point moved" means. The world did not change,
                 // so this is not the entrance swap the carry leg makes at the boundary; the RECORD's
@@ -929,10 +792,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _jobGoalTargets[record.ObjectId] = record.Position;
             TrackHolder(record.ObjectId, soldier.transform.position, remaining);
         }
-        // #874 S6.1: the carry leg's observation. Same watermark, same goal-identity restart as the
-        // reserved leg. #874 S4: it observes and closes nothing - a stalled carrier is the
-        // monitor's, answered through AnswerStalledRecord.
-        // #1219 A4: this is where haul progress is measured. The carrier's navmesh route to the carry
+        // The carry leg's observation. Same watermark, same goal-identity restart as the
+        // reserved leg. It observes and closes nothing - a stalled carrier is the
+        // monitor's, answered through AnswerStalledRecord; a pair arrived at its
+        // crossing leg's approach reports progress to the monitor, so Refresh reads this job's
+        // count for it (EndStalledApproach).
+        // This is where haul progress is measured. The carrier's navmesh route to the carry
         // goal - the inside main entrance while inside, then the delivery point (CargoDeliveryPoint,
         // or the boarding point for a witness) - feeds the objective's haul ground
         // (BlacksiteObjectiveAttempts.ObserveCarry), which owns the goal identity (the carrier's
@@ -965,7 +830,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (!ObserveNow(record.ObjectId)) return false;
             bool sameWorld = soldier.isOutside == ObjectiveWorld(record);
             float distance = Vector3.Distance(soldier.transform.position, record.Position);
-            // #1293 R2 / #1305 G4: every state the ledger keeps a holder for (a doorway queue, combat, a committed
+            // Every state the ledger keeps a holder for (a doorway queue, combat, a committed
             // crossing) is declared progress, so he is Waiting; in a queue the holder ahead is the ledger's to judge.
             var phase = BlacksiteObjectivePolicy.ShouldReleaseHolder(soldier.IsWaitingForTraversal, soldier.IsObjectiveCombatActive,
                     soldier.HasCommittedJobTraversal) == BlacksiteHolderRelease.Keep ? BlacksiteJobPhase.Waiting
@@ -979,10 +844,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             job.Tick(Time.time, phase, remaining);
             if (old != phase)
                 BlacksiteDiagnostics.Log("Job", $"object={record.ObjectId}, member={soldier.MemberIndex}, attempt={job.Generation}, phase={phase}, remaining={remaining:0.0}, objectiveFailures={Attempts(record.ObjectId).Failures}.");
-            // #874 S4.0a: the arrival companion. AC2's arrival-to-acquisition time is one
-            // subtraction once the moment a member reaches the object is in the objective channel;
-            // the 2026-09-09 log had no arrival line at all, so "the drive was never approached"
-            // could only be inferred from the absence of an Approach phase.
+            // The arrival companion: the moment a member reaches the object is in the objective
+            // channel, so arrival-to-acquisition time is one subtraction and "the drive was never
+            // approached" is not inferred from the absence of an Approach phase.
             if (old != phase && (phase == BlacksiteJobPhase.Approach || phase == BlacksiteJobPhase.Interact)
                 && BlacksiteDiagnostics.Enabled)
             {
@@ -990,7 +854,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 BlacksiteDiagnostics.Log("Objective",
                     $"event=arrived, object={record.ObjectId}, member={soldier.MemberIndex}, remaining={remaining:0.00}"
                     + $", goalKind={goalKind}, containerOpen={containerOpen}"
-                    // #874 S6.2: remaining is a route length, which cannot answer "did he actually get
+                    // remaining is a route length, which cannot answer "did he actually get
                     // to the published point". approachError is the horizontal distance to the point
                     // the planner published, and settled is the dwell gate the access test itself uses.
                     + $", approachError={Vector3.ProjectOnPlane(soldier.transform.position - approach, Vector3.up).magnitude:0.00}"
@@ -998,33 +862,70 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
             return true;
         }
-        // #1305 G4 (R17): a Reserved cart lease ends on its own progress fact (BlacksiteRaidJob.ObservesWithoutProgress,
-        // the holder's watermark to the published approach). One monitor window with no new best feeds the cart's stuck
-        // verdict from where the cart stands toward its haul's goal (R11, R13) and releases the holder Failed: NoDeliverablePose,
-        // else ProgressBudget (his own route is asked). The six-failure cap bounds the rest; it replaces the cart's probe charge.
-        private void EndStalledCartLease(ref BlacksiteObjectiveSnapshot r, BlacksiteSoldierAI holder, PayloadCartController cart, HandleApproach handle)
+        // A Reserved cart lease ends on its own progress fact (BlacksiteRaidJob.ObservesWithoutProgress,
+        // the holder's watermark to the published approach). One monitor window with no new best releases the holder:
+        // ApproachRefused (no deliverable pose), else NoProgress; his own route is asked. No cart proof - a
+        // holder who never reached the handle says nothing about the cart, whose stuck memory only its motor feeds.
+        // A prop lease has the same fact, judged only once its holder has arrived (EndRefusedPickupLease).
+        private void EndStalledCartLease(int index, ref BlacksiteObjectiveSnapshot r, HandleApproach handle)
         {
             int observes = Job(r).ObservesWithoutProgress;
             if (observes < BlacksiteMotionMonitor.WindowSeconds / ObserveSeconds) return;
             string refusal = _lastApproachRefusal.TryGetValue(r.ObjectId, out string last) ? last : BlacksiteDiagnosticFormat.None;
-            string cartRoute = cart.NoteBlockedReleaseServer(BlacksiteWorld.Outside(cart) ? CargoDeliveryPoint(r) : _mission.SquadDirector.InsideMainEntrance);
-            ReleaseJob(ref r, holder, true, $"no lease progress in {observes} observes, handle={handle}, last refusal={refusal}, cartRoute={cartRoute}",
-                handle == HandleApproach.NoDeliverablePose ? BlacksiteObjectiveCloseCause.NoDeliverablePose : BlacksiteObjectiveCloseCause.ProgressBudget);
+            Records[index] = r;
+            Release(index, handle == HandleApproach.NoDeliverablePose ? BlacksiteReleaseCause.ApproachRefused : BlacksiteReleaseCause.NoProgress,
+                $"no lease progress in {observes} observes, handle={handle}, last refusal={refusal}", localFailure: true);
+            r = Records[index];
+        }
+        // A prop holder ARRIVED at the published point (settled, approachError 0) whose pickup
+        // gate still refuses him would renew his lease forever: the ledger does not judge an
+        // arrived holder, and the lease end above is the cart's alone. The prop lease ends on the same fact over the same
+        // window, one monitor window of non-Waiting observes with no new best, and only for a holder who has arrived (in the
+        // objective's world, inside the pickup reach of the point; short of it the ledger owns him) behind an open barrier (a
+        // holder at a shut lock waits on the breach). The release is NoProgress at Approach, so Release notes the point a
+        // failed stand that the rings avoid while any other admissible candidate exists; it charges the local attempt, so
+        // the next ring turns, and a fallback re-publish that is refused again closes Failed against the six-failure history.
+        private void EndRefusedPickupLease(int index, ref BlacksiteObjectiveSnapshot r, BlacksiteSoldierAI carrier,
+            Vector3 approach, bool approachValid, bool atAccess)
+        {
+            if (r.Kind == BlacksiteObjectiveKind.Witness || r.Kind == BlacksiteObjectiveKind.Payload || !approachValid || atAccess) return;
+            if (!_approachBarrier.TryGetValue(r.ObjectId, out var barrier) || barrier.Closed) return;
+            if (carrier.isOutside != ObjectiveWorld(r) || Vector3.Distance(carrier.transform.position, approach) >= PickupReachDistance) return;
+            int observes = Job(r).ObservesWithoutProgress;
+            if (observes < BlacksiteMotionMonitor.WindowSeconds / ObserveSeconds) return;
+            string rejection = _lastPickupRejection.TryGetValue(r.ObjectId, out string last) ? last : BlacksiteDiagnosticFormat.None;
+            Records[index] = r;
+            Release(index, BlacksiteReleaseCause.NoProgress,
+                $"no pickup access at the published point in {observes} observes, last rejection={rejection}", localFailure: true);
+            r = Records[index];
+        }
+        // A coupled pair stands at its crossing leg's approach (the motor's arrival band, NpcAtLegGoal) and no
+        // crossing starts. The motor reports an arrived pair as progress, so the ledger never answers it; the carry job's own fact
+        // does: one monitor window of non-Waiting observes with no new best (an entrance task is a Waiting phase, so a crossing in
+        // hand never counts; a pair stopped short of the approach is the ledger's, AnswerStalledRecord). A doorway a lockdown
+        // seals (the director hides entrance interactions only inside one) is a Door wait; any other absence is the holder's
+        // NoProgress. Neither is a cart proof: the release runs none at the approach (cartRoute=atApproach).
+        private bool EndStalledApproach(int index, BlacksiteObjectiveSnapshot r, BlacksiteSoldierAI carrier, PayloadCartController cart, PayloadCartLeg leg)
+        {
+            int observes = Job(r).ObservesWithoutProgress;
+            if (observes < BlacksiteMotionMonitor.WindowSeconds / ObserveSeconds || !cart.NpcAtLegGoal(carrier)) return false;
+            bool sealedDoor = BlacksiteEntranceInteraction.SealedByLockdown;
+            string detail = $"no crossing at the approach in {observes} observes, entrance={leg.EntranceId}, sealed={sealedDoor}";
+            if (sealedDoor) Release(index, BlacksiteReleaseCause.PortalRefused, detail, blocker: new PayloadCartBlocker(PayloadCartBlockerKind.Door, null, leg.Goal));
+            else Release(index, BlacksiteReleaseCause.NoProgress, detail);
+            return true;
         }
 
         /// <summary>
-        /// #874 S4: the monitor's <c>stalled</c> for a member that holds a record, answered with a
-        /// different goal. A carrier drops what it carries (Failed, one objective failure, the 30 s
-        /// operator bench) unless a committed traversal holds him; #1293 R2: a cart's coupled pusher
-        /// is let go by the cart instead (see below). A holder
-        /// of a reservation is released through <see cref="ReleaseJob"/> as a
-        /// <see cref="BlacksiteObjectiveCloseCause.ProgressBudget"/> close - the traveller's own
+        /// The monitor's <c>stalled</c> for a member that holds a record, answered with a
+        /// different goal. A carrier - a cart's coupled pusher included, whose release proves the cart's route
+        /// for the stuck memory - is released NoProgress (Failed, one objective failure, no bench) unless a committed
+        /// traversal holds him. A holder of a reservation is released NoProgress too - the traveller's own
         /// report, so a holder in the objective's world is asked for his route from where he stands
-        /// and an objective he has no complete route to escalates (#1305 C4) - unless <see cref="BlacksiteObjectivePolicy.ShouldReleaseHolder"/>
+        /// and an objective he has no complete route to escalates - unless <see cref="BlacksiteObjectivePolicy.ShouldReleaseHolder"/>
         /// vetoes it on a fact that ends on its own event (a traversal wait, combat, a committed
-        /// crossing), after which the ledger's next window answers again. #1293 R2 (rule 3): a
-        /// <paramref name="stranded"/> holder is released without the veto, as an
-        /// <see cref="BlacksiteObjectiveCloseCause.Interrupted"/> close - the ledger never answers
+        /// crossing), after which the ledger's next window answers again. A
+        /// <paramref name="stranded"/> holder is released without the veto, as HolderLost - the ledger never answers
         /// him again, and the objective is no less reachable for his body. False when the member
         /// holds no record, so the planner answers its duty instead.
         /// </summary>
@@ -1035,14 +936,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             int carried = FindCarrier(id);
             if (carried >= 0)
             {
-                if (member.HasCommittedJobTraversal) return true;
-                // #1293 R2: a coupled pusher whose plan saw no cart progress within the window is the
-                // ledger's miss (a cart with no plan already let him go, #1305 R23). The cart lets him go
-                // as `blocked`, which feeds its stuck verdict, and Refresh's Carried arm drops the record.
-                var cart = Resolve(Records[carried].ObjectId)?.GetComponent<PayloadCartController>();
-                if (cart != null && cart.TryFollowNpcServer(member)) { cart.ReleaseNpcPusherServer("blocked"); return true; }
-                _operatorRetry[(Records[carried].ObjectId, id)] = Time.time + 30f;
-                Drop(carried, member.transform.position, "carrier " + reason);
+                if (!member.HasCommittedJobTraversal) Release(carried, BlacksiteReleaseCause.NoProgress, "carrier " + reason);
                 return true;
             }
             for (int i = 0; i < Records.Count; i++)
@@ -1053,32 +947,25 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         member.IsObjectiveCombatActive, member.HasCommittedJobTraversal)
                     == BlacksiteHolderRelease.Keep)
                     return true;
-                ReleaseJob(ref record, member, false, reason,
-                    stranded ? BlacksiteObjectiveCloseCause.Interrupted : BlacksiteObjectiveCloseCause.ProgressBudget);
-                Records[i] = record;
+                Release(i, stranded ? BlacksiteReleaseCause.HolderLost : BlacksiteReleaseCause.NoProgress, reason);
                 return true;
             }
             return false;
         }
         private readonly Dictionary<ulong, int> _pickupProbeFailures = new Dictionary<ulong, int>();
-        // #874 S6.2: the cached approach point is only valid while the state that produced it holds.
-        // _approachTargets keys the cache on the object position alone, so a lock-anchor point
-        // survived the container opening and the squad would have kept walking to the door of an
-        // open container. The barrier's own state is part of the key.
+        // The cached approach point is only valid while the state that produced it holds.
+        // _approachTargets keys the cache on the object position alone, so the barrier's own
+        // state is part of the key: otherwise a lock-anchor point would survive the container
+        // opening and the squad would keep walking to the door of an open container.
         //
-        // #874 F06: its IDENTITY is, not merely whether something is shut. A Shadow Drive sits
+        // Its IDENTITY is part of the key, not merely whether something is shut. A Shadow Drive sits
         // behind two barriers in series - the shipping container, then the internal cache inside it
-        // - and both of them shut read as the same `true`. On 2026-09-21 the container opened at
-        // t=1029.52 with the cache still closed, this key still matched, and the resolver kept
-        // publishing the ring point it had resolved around the CONTAINER lock: attempt 12 closed at
-        // t=1030.21 on goal=(40.37, -237.58, 92.98), 2.26 m from the point the same resolver
-        // produced once both barriers were open (attempt 13, goal=(42.54, -237.53, 92.36)). Storing
-        // the lock anchor beside the flag makes the handover between the two barriers a cache miss,
-        // which is what it has always been in fact.
+        // - and both of them shut read as the same `true`. Storing the lock anchor beside the flag
+        // makes the handover between the two barriers a cache miss.
         private readonly Dictionary<ulong, (bool Closed, Vector3 Anchor)> _approachBarrier
             = new Dictionary<ulong, (bool, Vector3)>();
         /// <summary>
-        /// #874 F06: how far apart two barrier anchors have to be to be different barriers. It is
+        /// How far apart two barrier anchors have to be to be different barriers. It is
         /// the staleness epsilon the approach cache already measures a moved target with (0.35 m),
         /// so "the target moved" and "the barrier changed" are one tolerance rather than two that
         /// can disagree. A container lock and the interaction point of a crate standing inside that
@@ -1086,7 +973,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// </summary>
         private const float BarrierIdentityMetres = .35f;
         /// <summary>
-        /// #874 F06: WHICH barrier currently hides this record, as one value. Resolved through
+        /// WHICH barrier currently hides this record, as one value. Resolved through
         /// <see cref="BlacksiteObjectiveApproach.TryResolveBarrier"/> and nowhere else, so the
         /// approach cache and the job clock cannot form two opinions about it.
         /// </summary>
@@ -1094,40 +981,35 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => BlacksiteObjectiveApproach.TryResolveBarrier(_mission, kind, out Vector3 anchor, out _)
                 ? (true, anchor) : (false, Vector3.zero);
         /// <summary>
-        /// #874 F06: whether the barrier moved on from the one a remembered answer was about.
+        /// Whether the barrier moved on from the one a remembered answer was about.
         /// Absent is "changed", because nothing remembered cannot describe what is there now.
         /// </summary>
         private static bool BarrierChanged(bool had, (bool Closed, Vector3 Anchor) was, (bool Closed, Vector3 Anchor) now)
             => !had || was.Closed != now.Closed
                 || (now.Closed && Vector3.Distance(was.Anchor, now.Anchor) > BarrierIdentityMetres);
-        // #874 S6.2: one resolver, one goal, at every distance.
-        //
-        // The far branch (any range over six metres, or the other world) used to sample the floor
-        // under the object and return it unprobed. On 2026-09-09 that published
-        // (-35.18, -205.80, 113.90) - two metres behind the closed door of shipping container 111 -
-        // as the reserved travel goal for the whole run. There is no near/far split any more: the
-        // only thing distance still decides is whether a refusal spends a probe, because only an
+        // One resolver, one goal, at every distance. There is no near/far split: the
+        // only thing distance decides is whether a refusal spends a probe, because only an
         // operator that is actually standing there can have learned anything from the refusal.
         //
-        // #950 S11H U2: what the out parameter means on a FALSE return. It is the record's own
+        // What the out parameter means on a FALSE return: it is the record's own
         // position, and it is a MEASUREMENT baseline, never a destination: ObserveJob measures the
         // attempt's remaining route against it, and that route has to stay identified with the
         // object so the travel budget can expire instead of being re-baselined by a goal that moves
         // with the member. The only authority on whether a standing point exists is
         // _pickupApproaches, which is written on success and on nothing else, and which
         // ClearAttemptState hands to _closedStandingPoint for the close line. Every caller that
-        // PUBLISHES this value as a goal must refuse on a false return; see the report for
-        // PickupApproach (BlacksiteObjectiveManifestController.Raid.cs), which this unit does not own.
+        // PUBLISHES this value as a goal must refuse on a false return (PickupApproach,
+        // BlacksiteObjectiveManifestController.Raid.cs).
         private bool TryPickupApproach(BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI soldier, out Vector3 point)
         {
             point = record.Position;
-            // #1305 G4: a cart's walk is its handle answer (TryHandleApproach), never its own row; this
+            // A cart's walk is its handle answer (TryHandleApproach), never its own row; this
             // answers only whether it is still in play (a Live row), with record.Position as the baseline.
             if (record.Kind == BlacksiteObjectiveKind.Payload) return TryLiveRow(record.ObjectId, out _);
-            // #1153: no standing point for an operator who is not in the target's world yet. This is
+            // No standing point for an operator who is not in the target's world yet. This is
             // the one site every pickup point chains through - Refresh's reserved leg calls it
             // directly, the planner's order and the cargo loader reach it through PickupApproach, and
-            // the witness's stand and #1148's barrier resolution begin below - so the rule is asked
+            // the witness's stand and the barrier resolution begin below - so the rule is asked
             // here and in no consumer. The false return publishes record.Position, which is the
             // measurement baseline ObserveJob needs and never a destination: the goal a cross-world
             // operator actually walks is the entrance, which ObserveJob already chooses, and no probe
@@ -1138,16 +1020,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             int mask = StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : ~0;
             if (record.Kind == BlacksiteObjectiveKind.Witness)
             {
-                // #964 S14 U2 / #989 C2 / #1271 S2 (rules 3 and 4): a witness is a body on the navmesh,
+                // A witness is a body on the navmesh,
                 // so his standing point is where he is standing - the record's one position, his Live
-                // row (#1293 R1: his transform, published by the director's pass), seen or not (a
+                // row (his transform, published by the director's pass), seen or not (a
                 // sighting decides what the squad says, never where it walks). No ring: the escort's
                 // gate is body to body (CustodyTakeDistance 1.2). The ring's cache holds while the same
                 // operator asks and the body has moved under 0.35 m, so a still man costs no Route.
                 // TryStand samples the body onto the navmesh and refuses a point the operator has no
-                // complete route to: on 2026-09-29 round 2 every witnessPoint line from 21784
-                // (t=411.82) to 41084 (t=670.22) was PathPartial, and the operator walked to the end
-                // of that partial route and stood there. #1293 R2: a route is all it asks of a
+                // complete route to, so a partial route is never walked to its end and stood on.
+                // A route is all it asks of a
                 // moving target; there is no body-fit veto, so no refusal is a stand veto.
                 ulong witnessId = record.ObjectId;
                 // No Live row: he is gone, dead or held aboard (PublishWitnessRowsServer), and there is
@@ -1180,27 +1061,22 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             bool hadBarrier = _approachBarrier.TryGetValue(record.ObjectId, out var cachedBarrier);
             bool barrierChanged = BarrierChanged(hadBarrier, cachedBarrier, barrier);
             if (!barrierChanged && SavedApproach(record.ObjectId, soldier, record.Position, ref point)) return true;
-            // #874 F06: the retry gate paces the RING; it is not a verdict on the room.
+            // The retry gate paces the RING; it is not a verdict on the room.
             //
-            // It used to answer false, and a false return here is what the reserved leg reads as
-            // "this operator has no standing point": TryAcquireOnDwellServer drops atAccess for it,
-            // which removes the 1.1 s pickup dwell and starts it again from zero. On
-            // 2026-09-21 attempt 15 that is the whole 19 s failure - member 1 stood settled 0.37 m
-            // from a published point with containerOpen=True and no pickupRejected line anywhere in
-            // the window, while phase flipped Interact/Approach eleven times on roughly this
-            // gate's own period until the local budget closed the attempt at t=1116.30. A point
+            // Answering false here would read on the reserved leg as "this operator has no
+            // standing point": TryAcquireOnDwellServer drops atAccess for it, which removes the
+            // 1.1 s pickup dwell and starts it again from zero. A point
             // this resolver published for this operator, about the barrier that is still there, is
             // the honest answer while the gate is shut. A barrier that has CHANGED bypasses
             // the gate outright, because the previous answer is not a second old, it is about a
-            // different barrier - which is what made attempt 12 close 0.69 s after the container
-            // opened. Nothing is written to _pickupApproaches here, so the standing point the
+            // different barrier. Nothing is written to _pickupApproaches here, so the standing point the
             // unreachable rule and event=closed read is still only ever a resolved one.
             if (!barrierChanged && _approachRetry.TryGetValue(record.ObjectId, out float next) && Time.time < next)
             {
                 if (!_pickupApproaches.TryGetValue(record.ObjectId, out var lastResolved)) return false;
                 point = lastResolved; return true;
             }
-            // #874 F06: the barrier this resolution is ABOUT, recorded whether or not it finds a
+            // The barrier this resolution is ABOUT, recorded whether or not it finds a
             // point. It has to be written here and not in the success arm below: a refused ring
             // that recorded nothing would read as "the barrier changed" on the next call and
             // bypass the gate it just set, so a room with no standing point would spend its
@@ -1209,23 +1085,39 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _approachBarrier[record.ObjectId] = barrier;
             Vector3 floor = SupportFloor(record);
             int attempt = _pickupFailures.TryGetValue(record.ObjectId, out int tries) ? tries : 0;
+            // The open ring measures the live pickup's own line from each candidate (the object, the
+            // carrier, an opened cache resolved as HasPhysicalAccess resolves it); the lock ring measures none.
+            Transform pickupTarget = null, openedCache = null;
+            if (!barrierClosed)
+            {
+                pickupTarget = Resolve(record.ObjectId)?.transform;
+                var cache = record.Kind == BlacksiteObjectiveKind.ShadowDrive
+                    ? Resolve(_mission.SecondaryTargetNetworkId)?.GetComponent<ShadowRaidCargoCrate>() : null;
+                if (cache != null && cache.Opened) openedCache = cache.transform;
+            }
+            bool objectiveOutside = ObjectiveWorld(record);
             bool resolvedOk = BlacksiteObjectiveApproach.TryResolve(record.Position, floor, barrierClosed, lockAnchor, barrierBounds,
-                soldier.transform.position, soldier.transform, ReachabilityOrigin(record.Position, ObjectiveWorld(record)),
-                mask, attempt, out var resolved, out string refusal);
+                soldier.transform.position, soldier.transform, ReachabilityOrigin(record.Position, objectiveOutside),
+                mask, attempt, record.ObjectId, pickupTarget, openedCache, Attempts(record.ObjectId), out var resolved, out string refusal,
+                outside: objectiveOutside);
             return resolvedOk
                 ? PublishApproach(record, soldier, resolved, record.Position, out point)
                 : RefuseApproach(record, soldier, refusal);
         }
-        // #1106 / #1305 E2: the floor the object stands on - the pickup ring's centre and the holder's
+        // The floor the object stands on - the pickup ring's centre and the holder's
         // reach verdict's fallback destination (HolderReach), one answer for both.
+        //
+        // The support the object rests on is not always the floor a member stands on (a salvage
+        // item on a shelf 1.9 m up). The centre is the nearest
+        // surface under the object that carries navmesh on its own storey, among those within pickup reach below it
+        // (PickupEyeHeight + PickupLineReach - PickupTargetLift); none carrying navmesh answers the nearest.
         private Vector3 SupportFloor(BlacksiteObjectiveSnapshot record)
         {
             int mask = StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : ~0;
-            var obj = Resolve(record.ObjectId); Vector3 floor = record.Position;
-            float closest = float.PositiveInfinity;
-            // #1106: 2026-09-19 round 2 the downward floor ray from the drive inside an opened
-            // crate hit the crate body top at -225.04 while the container floor was at -225.85,
-            // so every ring candidate was 0.81 m above the navmesh and refused. Ignore the
+            var obj = Resolve(record.ObjectId);
+            // The downward floor ray from the drive inside an opened crate would hit the crate
+            // body top rather than the container floor, leaving every ring candidate above the
+            // navmesh and refused. Ignore the
             // container and cache crate hierarchies, open or closed, resolved once per call.
             Transform containerXf = null, cacheXf = null;
             if (record.Kind == BlacksiteObjectiveKind.ShadowDrive)
@@ -1233,20 +1125,44 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 containerXf = BreachContainerController.FindByNetworkId(_mission.ExpectedTargetNetworkId)?.transform;
                 cacheXf = Resolve(_mission.SecondaryTargetNetworkId)?.GetComponent<ShadowRaidCargoCrate>()?.transform;
             }
-            foreach (var hit in Physics.RaycastAll(record.Position + Vector3.up * .6f, Vector3.down, 6f, mask, QueryTriggerInteraction.Ignore))
+            Vector3 origin = record.Position + Vector3.up * .6f;
+            RaycastHit[] hits = SupportHits;
+            int count = Physics.RaycastNonAlloc(origin, Vector3.down, hits, 6f, mask, QueryTriggerInteraction.Ignore);
+            // A full buffer is not guaranteed to hold the nearest hits: ask again, allocating only then.
+            if (count == hits.Length) { hits = Physics.RaycastAll(origin, Vector3.down, 6f, mask, QueryTriggerInteraction.Ignore); count = hits.Length; }
+            int kept = 0;
+            for (int i = 0; i < count; i++)
             {
+                RaycastHit hit = hits[i];
                 if (hit.normal.y < .65f
                     || (obj != null && hit.transform.IsChildOf(obj.transform))
                     || (containerXf != null && hit.transform.IsChildOf(containerXf))
-                    || (cacheXf != null && hit.transform.IsChildOf(cacheXf))
-                    || hit.distance >= closest) continue;
-                closest = hit.distance; floor = hit.point;
+                    || (cacheXf != null && hit.transform.IsChildOf(cacheXf))) continue;
+                // Nearest first, stable: of two hits at one distance the earlier keeps the lead.
+                int at = kept++;
+                for (; at > 0 && hits[at - 1].distance > hit.distance; at--) hits[at] = hits[at - 1];
+                hits[at] = hit;
             }
-            return floor;
+            if (kept == 0) return record.Position;
+            const float sampleRadius = BlacksiteObjectiveApproach.ObjectRingMin
+                + (BlacksiteObjectiveApproach.Rings - 1) * BlacksiteObjectiveApproach.ObjectRingStep + BlacksiteObjectiveApproach.SampleRadius;
+            const float reachDepth = BlacksiteObjectiveApproach.PickupEyeHeight + BlacksiteObjectiveApproach.PickupLineReach
+                - BlacksiteObjectiveApproach.PickupTargetLift;
+            for (int i = 0; i < kept; i++)
+            {
+                Vector3 point = hits[i].point;
+                if (record.Position.y - point.y > reachDepth) break; // nearest first: every later hit is deeper still
+                if (NavMesh.SamplePosition(point, out NavMeshHit nav, sampleRadius, NavMesh.AllAreas)
+                    && Mathf.Abs(nav.position.y - point.y) <= BlacksiteObjectiveApproach.FloorTolerance)
+                    return point;
+            }
+            return hits[0].point;
         }
+        // Scratch for the support ray, compacted in place to the qualifying hits. Main thread only, like the resolver's.
+        private static readonly RaycastHit[] SupportHits = new RaycastHit[16];
         // The standing point this operator was last published for a target that has since moved under
         // 0.35 m; the ring's and the witness's one cache. A miss leaves point (the baseline) as it was.
-        // #1283 S6: a hit is the resolver's answer, so it clears an earlier refusal as a publish does.
+        // A hit is the resolver's answer, so it clears an earlier refusal as a publish does.
         private bool SavedApproach(ulong objectId, BlacksiteSoldierAI soldier, Vector3 target, ref Vector3 point)
         {
             if (!_pickupApproaches.TryGetValue(objectId, out var saved)
@@ -1255,12 +1171,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return false;
             point = saved; _lastApproachRefusal[objectId] = BlacksiteDiagnosticFormat.None; return true;
         }
-        // #1271 S2: the one publish every standing point takes, the ring's and the witness's. It is
+        // The one publish every standing point takes, the ring's and the witness's. It is
         // the only writer of _pickupApproaches, which ClearAttemptState hands to _closedStandingPoint.
         private bool PublishApproach(BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI soldier, Vector3 resolved,
             Vector3 target, out Vector3 point)
         {
-            // #1106: the last resolution's refusal (or none on success: this publish or a SavedApproach
+            // The last resolution's refusal (or none on success: this publish or a SavedApproach
             // hit) is what the ungated close line prints, so a success must overwrite an earlier refusal.
             _lastApproachRefusal[record.ObjectId] = BlacksiteDiagnosticFormat.None;
             _pickupApproaches[record.ObjectId] = resolved; _approachTargets[record.ObjectId] = target;
@@ -1279,27 +1195,32 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _pickupProbeFailures[record.ObjectId] = failed;
             return PickupRejected(record, refusal + "; probe " + failed + "/3", soldier);
         }
-        // #1283 S6: the approach resolver's last verdict on this record is a refusal, measured from afar.
+        // The approach resolver's last verdict on this record is a refusal, measured from afar.
         private bool StandRefusedFromAfar(BlacksiteObjectiveSnapshot record, BlacksiteSoldierAI member)
             => record.Kind != BlacksiteObjectiveKind.Payload
                && _lastApproachRefusal.TryGetValue(record.ObjectId, out string refusal) && refusal != BlacksiteDiagnosticFormat.None
                && !BlacksiteObjectivePolicy.RefusalIsLocal(member.isOutside == ObjectiveWorld(record),
                    Vector3.Distance(member.transform.position, record.Position));
-        // #874 S1.2 reach validation. The handle sits FollowDistance behind the cart, so the cart
+        // Reach validation. The handle sits FollowDistance behind the cart, so the cart
         // body, a wall or a peer can occupy it. Validate it against navigation and real colliders
         // (ignoring the cart itself, which the pusher stands against) and otherwise take the
         // nearest clear point that still leaves the attach gate satisfiable from a settled stop.
         internal const float HandleStopDistance = .35f;
         internal const float PickupStopDistance = .3f;
+        // How near a failed standing point a candidate is that same point: a body sent within it settles where
+        // the failed one settled (the pickup stop plus the arrival's settle slack, 0.5 m). The rings avoid such a candidate
+        // while any other admissible one exists and re-publish it only as the last admissible point, bounded by the
+        // six-failure history.
+        internal const float FailedStandMetres = PickupStopDistance + BlacksiteArrivalPolicy.SettleSlack;
         internal const float PickupReachDistance = .8f;
         internal const float CargoLoadStopDistance = .8f;
         internal const float CargoLoadReachDistance = 1.5f;
-        // #874 S6.2: the container/cache lock's own reach contract. Opening the barrier is the FIRST
+        // The container/cache lock's own reach contract. Opening the barrier is the FIRST
         // step of the drive job, so the duty order that carries the operator to it needs the
         // interaction's own gate, not the item pickup's 0.30/0.80.
         //
-        // The gate is BlacksiteObjectiveInteraction's align range, measured to the lock anchor, and
-        // it is unchanged at 1.7 m. The stop is NOT reach - slack - margin here: unlike a loose item,
+        // The gate is BlacksiteObjectiveInteraction's align range (1.7 m), measured to the lock anchor.
+        // The stop is NOT reach - slack - margin here: unlike a loose item,
         // the anchor itself can never be stood on (it is 0.13 m off the container's front face, and
         // the navmesh is baked at a 0.45 m agent radius), so the published point is always a ring
         // radius away from it and that offset has to be paid out of the same gate. The duty order
@@ -1309,8 +1230,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // left: 1.70 - 0.30 - 0.20 (settle) - 0.10 (sampled destination) = 1.10 m.
         internal const float ContainerLockReachDistance = 1.7f;
         internal const float ContainerLockStopDistance = BlacksiteObjectiveInteraction.OverrideStoppingDistance;
-        // #874 S4.2: the player-response order's own gate, which used to be an arrival tolerance
-        // with no movement contract behind it. The gate is unchanged at 0.8 m; the stop distance
+        // The player-response order's own gate (0.8 m). The stop distance
         // is derived from it - 0.8 less the settle slack (0.2) less the sampled-destination
         // margin (0.1) - so a settled member is actually inside the gate it is measured against.
         internal const float PlayerResponseReachDistance = .8f;
@@ -1318,7 +1238,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             PlayerResponseReachDistance - BlacksiteArrivalPolicy.SettleSlack - BlacksiteArrivalPolicy.ProfileReachMargin;
         internal static BlacksiteApproachProfile HandleProfile(Vector3 facing) => HandleProfile(facing, false);
         /// <summary>
-        /// #1078 rework: the handle order's profile, in one of two forms.
+        /// The handle order's profile, in one of two forms.
         ///
         /// The invariant a relocation budget exists for is
         ///   point-to-anchor + the profile's ARRIVAL FLOOR &lt;= the action's gate,
@@ -1326,11 +1246,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <c>min(stop + SettleSlack, reach - ProfileReachMargin)</c>. For the shipped handle profile
         /// that is <c>min(.35 + .20, .85 - .10) = .55</c>, so a published point may sit at most
         /// <c>.85 - .55 = .30</c> m from the handle - which is exactly RelocationBudget, and exactly
-        /// why the first pass at #1078 was wrong to publish points out to .75 m against it: a member
-        /// settling short of one stood .88-1.30 m from the handle and IsWithinNpcAttachDistance refused.
+        /// why a point published out to .75 m would fail against it: a member
+        /// settling short of one would stand .88-1.30 m from the handle and IsWithinNpcAttachDistance would refuse.
         ///
-        /// The repair is to issue an outer-ring point with a profile that can support it, rather than
-        /// to widen a gate. Neither NpcAttachDistance nor HandleStopDistance moves. The relocated
+        /// An outer-ring point is issued with a profile that can support it, rather than
+        /// by widening a gate. Neither NpcAttachDistance nor HandleStopDistance moves. The relocated
         /// stop is BlacksiteApproachProfile's OWN floor, .15 m - the tightest stop the type accepts
         /// (it clamps with <c>Mathf.Max(.15f, stop)</c>) and the value the combat profile already
         /// ships at - so the relocated floor is <c>min(.15 + .20, .85 - .10) = .35</c> m.
@@ -1345,18 +1265,18 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             HandleRelocationStopDistance + BlacksiteArrivalPolicy.SettleSlack;
         /// <summary>
         /// The settled ring: HandleProfile's own RelocationBudget as a compile-time constant,
-        /// .85 - .35 - .20 = .30 m, unchanged. A point inside it is one a member who stops short of
-        /// it is still inside the attach gate from, under the profile the order has always carried.
+        /// .85 - .35 - .20 = .30 m. A point inside it is one a member who stops short of
+        /// it is still inside the attach gate from, under the profile the order carries.
         /// </summary>
         internal const float HandleSettledBudget = PayloadCartController.NpcAttachDistance
             - HandleStopDistance - BlacksiteArrivalPolicy.SettleSlack;
         /// <summary>
-        /// #1078 rework: the outer ring, solved from the inequality above for the relocated profile:
+        /// The outer ring, solved from the inequality above for the relocated profile:
         ///   NpcAttachDistance .85 - ProfileReachMargin .10 - HandleRelocationArrivalFloor .35 = .40 m.
         /// The ProfileReachMargin term is paid because the published point is itself a sampled
         /// navigation point, exactly as every other profile in this file pays it. The handle sits
         /// FollowDistance 1.4 m ahead of the cart, so a cart parked against the ship or a crate puts
-        /// it inside a navmesh carve (2026-09-15: every candidate refused with "no navmesh").
+        /// it inside a navmesh carve (every candidate refused with "no navmesh").
         /// .40 m plus the wider SAMPLE radius below is what reaches the mesh; it is not a widened
         /// gate, it is the largest offset the arrival contract can actually deliver a body to.
         /// </summary>
@@ -1370,17 +1290,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static bool IsHandleApproachRelocated(PayloadCartController cart, Vector3 point)
             => cart != null && Vector3.Distance(point, cart.NpcHandlePosition) > HandleSettledBudget;
         /// <summary>
-        /// #1078: ring 0 is the handle, ring 1 the settled budget on the spokes it has always used,
+        /// Ring 0 is the handle, ring 1 the settled budget on its own spokes,
         /// ring 2 the relocation budget rotated half a heading so it re-tests none of them.
         /// </summary>
         private const int HandleRings = 3;
         private const int HandleHeadings = 8;
         private static float HandleRingRadius(int ring)
             => ring <= 1 ? HandleSettledBudget : HandleRelocationBudget;
-        // #964 S14 U2: the escort's reach contract, on both legs of the witness job - closing on
+        // The escort's reach contract, on both legs of the witness job - closing on
         // him to take custody, and walking him to the ship's boarding point.
         //
-        // The reach IS U1's fixed BlacksiteCustodySettings.CustodyTakeDistance 1.20 m, not a number
+        // The reach IS the fixed BlacksiteCustodySettings.CustodyTakeDistance 1.20 m, not a number
         // of this file's own. BlacksiteCustodyPolicy.CanBegin measures body to body against it and
         // refuses outside it, so if the duty board carried a second "close enough" the escort could
         // be declared arrived at a distance custody refuses and the record would sit in Reserved
@@ -1393,9 +1313,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // 1.20 - 0.20 - 0.10 = 0.90 m, which is exactly the shape of
         // BlacksitePlayerResponseStopDistance above; a settled escort therefore stands 1.10 m from
         // the goal, inside the 1.20 m gate rather than on its boundary. Nothing is widened: 1.20 is
-        // U1's shipped constant and 0.20/0.10 are the arrival policy's.
+        // the custody constant and 0.20/0.10 are the arrival policy's.
         //
-        // requiresFacing is false. #1293 R2: the witness is held at the escort's side
+        // requiresFacing is false: the witness is held at the escort's side
         // (WhistleblowerEnemyAI.CustodySeat), so an escort held to facing him would turn his back
         // on the ship; and a man is taken from any side.
         internal const float CustodyReachDistance = BlacksiteCustodySettings.CustodyTakeDistance;
@@ -1403,7 +1323,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             CustodyReachDistance - BlacksiteArrivalPolicy.SettleSlack - BlacksiteArrivalPolicy.ProfileReachMargin;
         internal static BlacksiteApproachProfile CustodyProfile(Vector3 facing) =>
             new BlacksiteApproachProfile(CustodyStopDistance, CustodyReachDistance, facing, requiresFacing: false);
-        // #1305 G4: the handle's answer. Pose, a validated stand; Pending, none now but a candidate passed every pose
+        // The handle's answer. Pose, a validated stand; Pending, none now but a candidate passed every pose
         // gate and failed only an operator-side one (a squadmate on it, no complete path from where he stands) - its
         // nav position is the point, so the walk there is measurable; NoDeliverablePose, every candidate failed a pose
         // gate (the point is the raw handle). The cart has ONE soldier push pose (NpcHandlePosition).
@@ -1427,24 +1347,23 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             int mask = StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : ~0;
             System.Predicate<Collider> ignoreCart = c => c != null && c.transform.IsChildOf(cart.transform);
             string refusal = "no navmesh"; Vector3? waitAt = null;
-            // #1078: the outer rings' best candidate, published only if no settled one resolved.
+            // The outer rings' best candidate, published only if no settled one resolved.
             bool haveOuter = false; Vector3 outer = handle;
             for (int ring = 0; ring < HandleRings; ring++)
                 for (int i = 0; i < (ring == 0 ? 1 : HandleHeadings); i++)
                 {
-                    // Ring 0 is the handle itself; ring 1 is the settled budget on the same spokes it
-                    // has always used; ring 2 is the relocation budget, rotated half a heading so it
+                    // Ring 0 is the handle itself; ring 1 is the settled budget on its own spokes;
+                    // ring 2 is the relocation budget, rotated half a heading so it
                     // re-tests none of the spokes the ring inside it already refused.
                     Vector3 candidate = ring == 0 ? handle
                         : handle + Quaternion.Euler(0, i * (360f / HandleHeadings) + (ring - 1) * (180f / HandleHeadings), 0)
                             * Vector3.forward * HandleRingRadius(ring);
                     if (!NavMesh.SamplePosition(candidate, out var nav, BlacksiteObjectiveApproach.SampleRadius, NavMesh.AllAreas)
                         || Mathf.Abs(nav.position.y - handle.y) > .8f) { refusal = "no navmesh"; continue; }
-                    // #1078: the first veto is the cart's own production attach test, not a ring literal: the
-                    // old .35 m rule spoke about the duty profile's relocation budget, not about whether a body
-                    // standing there can take the handle (2026-09-15: "no navmesh" for mesh beyond the ring).
+                    // The first veto is the cart's own production attach test, not a ring literal: it
+                    // asks whether a body standing there can take the handle.
                     if (!cart.IsWithinNpcAttachDistance(nav.position)) { refusal = "outside attach gate"; continue; }
-                    // #1078 rework: and the second is the arrival contract. A body standing ON the
+                    // And the second is the arrival contract. A body standing ON the
                     // point can take the handle, but the order has to be able to DELIVER him to it:
                     // the sample radius reaches further than the ring does, and a point past the
                     // relocation budget is one no profile this order may carry can settle inside the
@@ -1463,7 +1382,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     _pickupApproaches[id] = nav.position; _approachTargets[id] = handle; _approachOwners[id] = soldier.NetworkObjectId;
                     return HandleApproach.Pose;
                 }
-            // #1078: nothing settled resolved, so publish the outer point rather than nothing. It is inside
+            // Nothing settled resolved, so publish the outer point rather than nothing. It is inside
             // the cart's own attach gate AND the relocation budget, so the order that carries it
             // (HandleProfile(facing, relocated: true), chosen by IsHandleApproachRelocated) settles the
             // member inside the gate rather than 0.88-1.30 m outside it.
@@ -1477,7 +1396,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _lastApproachRefusal[id] = refusal;
             _operatorLane.Remove(soldier.NetworkObjectId);
             _pickupApproaches.Remove(id); _approachOwners.Remove(id);
-            // #1305 G4: no probe is charged (R4: EndStalledCartLease ends the lease); the answer and last refusal are logged, throttled.
+            // No probe is charged (EndStalledCartLease ends the lease); the answer and last refusal are logged, throttled.
             var answer = waitAt.HasValue ? HandleApproach.Pending : HandleApproach.NoDeliverablePose;
             point = waitAt ?? handle; _handleAnswers[id] = (answer, point);
             PickupRejected(record, $"cart handle answer={answer}, last refusal={refusal}", soldier);
@@ -1500,10 +1419,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // member's frame budget, so a pass that runs out is normally deferred; once a whole circle
         // of candidates has been refused it is the geometry, not the budget, that is saying no.
         private readonly Dictionary<ulong, int> _supportMisses = new Dictionary<ulong, int>();
-        // #1018 S4 (fix batch 2, S10, design note G10 b): an index loop. SupportPoint asks this
-        // once per candidate over twelve bearings per member per plan, and the LINQ form allocated
-        // a closure and boxed a predicate every time. Same predicate, same 1.2 m separation
-        // against both a body and another member's reserved point.
+        // An index loop: SupportPoint asks this once per candidate over twelve bearings per member
+        // per plan, and a LINQ form would allocate a closure and box a predicate every time.
+        // 1.2 m separation against both a body and another member's reserved point.
         private bool Occupied(BlacksiteSoldierAI soldier, Vector3 point)
         {
             for (int i = 0; i < _members.Count; i++)
@@ -1516,10 +1434,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
             return false;
         }
-        // #872 D8 / #1018 S4 (design note C.5): what the LAST completed pass answered with, per
-        // member, so a cached answer replays as the kind of answer it was. Before this the cached
-        // branch below could replay a HoldWhereItStands terminal - the member's own feet - as though
-        // it were a support slot, for up to three seconds, and nothing downstream could tell.
+        // What the LAST completed pass answered with, per member, so a cached answer replays as
+        // the kind of answer it was. Without it the cached branch below could replay a
+        // HoldWhereItStands terminal - the member's own feet - as though it were a support
+        // slot, for up to three seconds.
         private readonly Dictionary<ulong, BlacksiteSupportFallback> _supportFallback
             = new Dictionary<ulong, BlacksiteSupportFallback>();
 
@@ -1531,19 +1449,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => SupportPoint(soldier, center, forward, floorY, out _);
 
         /// <summary>
-        /// #1018 S4 / #872 D8 (design note C.5): the same pass, saying WHICH of its two answers it
+        /// The same pass, saying WHICH of its two answers it
         /// gave - <c>Ring</c>, one of the twelve bearings, or <c>HoldWhereItStands</c>, the member's
         /// own position when no bearing stood or the frame budget deferred the pass. The twelve
-        /// bearings and the 3 s cache are unchanged. #1283 S6: the tethered terminal (the anchor
-        /// slot, then a hold at the anchor) is deleted; the escort caller (Orders.cs) walks only a
+        /// bearings and the 3 s cache apply to both. The escort caller (Orders.cs) walks only a
         /// <c>Ring</c> answer and otherwise takes the squad route, never a Partial walk to the anchor.
         ///
         /// Why the caller needs it: <c>HoldWhereItStands</c> returns the member's own position, and
         /// a destination that happens to equal the member's feet is indistinguishable from a
-        /// support slot the member is already standing on. The duty board measured the first as
+        /// support slot the member is already standing on. The duty board would measure the first as
         /// <c>remaining=Infinity</c> through <c>NoReachableCandidate</c>, which the progress
-        /// budget's closure epsilon can never satisfy - the 2026-09-12 run's 25 s Reassign cycle,
-        /// fifteen to twenty-five metres behind the operator, for four minutes. With the fallback in
+        /// budget's closure epsilon can never satisfy. With the fallback in
         /// hand the planner says the hold out loud instead
         /// (<see cref="BlacksiteAssignmentGoalKind.Hold"/>) and the budget observes a hold.
         /// </summary>
@@ -1555,7 +1471,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 && _supportCenters.TryGetValue(id, out var oldCenter) && Vector3.Distance(oldCenter, center) < 2f)
             {
                 if (_blockedSupport.TryGetValue(id, out var held)) _planningBlocked[id] = held;
-                // #1018 S4 (design note C.5, point 2): the cached FALLBACK is replayed with the
+                // The cached FALLBACK is replayed with the
                 // cached point, so a cached refusal reads as a refusal for the whole 3 s rather
                 // than as a ring answer at the member's feet.
                 fallback = _supportFallback.TryGetValue(id, out var cachedFallback)
@@ -1578,7 +1494,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 if (!NavMesh.SamplePosition(candidate, out var nav, .65f, NavMesh.AllAreas)
                     || !BlacksiteResponsePolicy.OnFloor(nav.position.y, floorY)
                     || Occupied(soldier, nav.position)) { misses++; continue; }
-                if (InOperatorLane(id, nav.position)) { misses++; continue; } // #874 S1.2: keep the operator's approach lane clear.
+                if (InOperatorLane(id, nav.position)) { misses++; continue; } // keep the operator's approach lane clear.
                 int mask = StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : ~0;
                 if (!BlacksitePhysicalStep.CanOccupy(soldier.transform, nav.position, mask)) { misses++; continue; }
                 if (!SpendCandidatePath(id)) { _supportCursor[id] = i; deferred = true; break; }

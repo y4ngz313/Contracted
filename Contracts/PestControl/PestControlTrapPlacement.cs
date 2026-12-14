@@ -78,8 +78,8 @@ namespace Y4NGZCompany.Contracts.PestControl
     }
 
     /// <summary>
-    /// Scored shape of one candidate tile. The probe scans every tile in a ring and then picks
-    /// the winner, because first-fit kept plugging the nearest hallway-like transition tile
+    /// Scored shape of one candidate tile. The probe scores every qualifying room tile and picks
+    /// the best total, because first-fit kept plugging the nearest hallway-like transition tile
     /// wall-to-wall instead of finding an open room.
     /// </summary>
     internal struct PestControlTileScore
@@ -114,7 +114,7 @@ namespace Y4NGZCompany.Contracts.PestControl
 
     /// <summary>
     /// Result of the Pest Control open-area probe: a floor-level square of clear,
-    /// navigable space near the facility entrance, plus enough diagnostics to explain
+    /// navigable space in the best-fitting room, plus enough diagnostics to explain
     /// the decision without re-running the probe.
     /// </summary>
     internal sealed class PestControlTrapPlacement
@@ -139,8 +139,11 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>Path distance from the nearest interior entrance to the chosen tile.</summary>
         internal float EntrancePathDistance;
 
-        /// <summary>The entrance-distance ring that produced this result.</summary>
-        internal float RingMeters;
+        /// <summary>Interior entrance positions (main door and fire exits) the probe measured from.</summary>
+        internal int EntranceCount;
+
+        /// <summary>XZ distance from the chosen centre to the nearest existing fixture claim, read before the rig's own claim. +Infinity when there was none.</summary>
+        internal float NearestClaimMeters = float.PositiveInfinity;
 
         /// <summary>Minimum measured floor-to-ceiling height over the chosen square. Drives the adaptive cage size.</summary>
         internal float CeilingClearanceMeters;
@@ -159,7 +162,7 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>True when <see cref="FootprintMeters"/> reached the minimum footprint.</summary>
         internal bool MeetsMinimumFootprint;
 
-        /// <summary>True when no tile in any ring met the minimum and this is the best sub-minimum square.</summary>
+        /// <summary>True when no scanned tile met the minimum and this is the best sub-minimum square.</summary>
         internal bool IsBestEffort;
 
         internal int TilesConsidered;
@@ -270,7 +273,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                    .Append($"  production = {BuildProductionValiditySummary()}\n")
                    .Append($"  readiness  = {ReadinessStatus} degraded={UsedDegradedReadiness}\n")
                    .Append($"  source    = {PlacementSource}\n")
-                   .Append($"  tile      = {TileName} (entrance path {EntrancePathDistance:0.0}m, ring {RingMeters:0}m, score {Score:0.0})\n")
+                   .Append($"  tile      = {TileName} (entrance path {EntrancePathDistance:0.0}m, score {Score:0.0})\n")
                    .Append($"  center    = ({Center.x:0.00}, {Center.y:0.00}, {Center.z:0.00})\n")
                    .Append($"  footprint = {FootprintMeters:0.00}m square, yaw {Yaw:0.0}deg\n")
                    .Append($"  ceiling   = min {CeilingClearanceMeters:0.00}m, median {MedianCeilingMeters:0.00}m\n")

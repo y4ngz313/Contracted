@@ -4,6 +4,7 @@ using GameNetcodeStuff;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts.ObjectiveHints;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
@@ -46,7 +47,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static readonly Plane[] FrustumPlanes = new Plane[6];
         private static readonly SideObjectiveSightDwell Dwell = new SideObjectiveSightDwell();
-        private static bool _glintFailureLogged;
+        private static bool _firstSightOutlineFailureLogged;
 
         private static SideObjectiveSightPick _pick;
         private static Bounds _firstBounds;
@@ -138,7 +139,7 @@ namespace Y4NGZCompany.Contracts._Shared
             if (hoveredRoot != null)
             {
                 Dwell.Reset();
-                TryShowGlint(hoveredRoot, player.gameplayCamera);
+                TryShowFirstSightOutline(hoveredRoot, player.gameplayCamera);
                 return true;
             }
 
@@ -149,23 +150,26 @@ namespace Y4NGZCompany.Contracts._Shared
                 return false;
 
             Dwell.Reset();
-            TryShowGlint(sightedRoot, camera);
+            TryShowFirstSightOutline(sightedRoot, camera);
             return true;
         }
 
-        /// <summary>A presentation failure cannot prevent the successful sighting reaching the host.</summary>
-        private static void TryShowGlint(Transform root, Camera camera)
+        /// <summary>
+        /// #1684 S11: the spotter's own first-sight outline. A presentation failure cannot prevent the
+        /// successful sighting reaching the host.
+        /// </summary>
+        private static void TryShowFirstSightOutline(Transform root, Camera camera)
         {
             try
             {
-                ObjectiveGlintRuntime.TryShow(root, camera, ObjectiveHintRuntime.IsPityBlinkActiveForTarget(root));
+                FirstSightOutlineRuntime.TryShow(root, camera, ObjectiveHintRuntime.IsPityBlinkActiveForTarget(root));
             }
             catch (Exception e)
             {
-                if (_glintFailureLogged)
+                if (_firstSightOutlineFailureLogged)
                     return;
-                _glintFailureLogged = true;
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts] First-sight glint failed: {e}");
+                _firstSightOutlineFailureLogged = true;
+                ContractsBootstrap.Log?.LogWarning($"[MoonContracts] First-sight outline failed: {e}");
             }
         }
 
@@ -212,6 +216,7 @@ namespace Y4NGZCompany.Contracts._Shared
             GeometryUtility.CalculateFrustumPlanes(camera, FrustumPlanes);
             _pick.Reset();
 
+            long targetsStart = MoonContractTimingScope.Timestamp();
             for (int i = 0; i < Renderers.Count; i++)
             {
                 Renderer renderer = Renderers[i];
@@ -223,16 +228,20 @@ namespace Y4NGZCompany.Contracts._Shared
                     continue;
                 Consider(bounds, RendererRoots[i], RendererGroups[i], eye, forward);
             }
+            MoonContractTimingScope.Record("SideObjective.Sight.Renderers", targetsStart);
 
+            targetsStart = MoonContractTimingScope.Timestamp();
             for (int i = 0; i < PointTargets.Count; i++)
             {
                 Transform point = PointTargets[i];
                 if (point != null && point.gameObject.activeInHierarchy)
                     Consider(new Bounds(point.position, PointTargetSize), point, point.GetInstanceID(), eye, forward);
             }
+            MoonContractTimingScope.Record("SideObjective.Sight.Points", targetsStart);
 
             if (EnemyTypes.Count > 0)
             {
+                using var timing = new MoonContractTimingScope("SideObjective.Sight.Enemies");
                 RoundManager round = RoundManager.Instance;
                 List<EnemyAI> enemies = round != null ? round.SpawnedEnemies : null;
                 if (enemies != null)
@@ -255,6 +264,7 @@ namespace Y4NGZCompany.Contracts._Shared
             if (count == 0)
                 return false;
 
+            using var lineTiming = new MoonContractTimingScope("SideObjective.Sight.Linecasts");
             int mask = start != null ? start.collidersAndRoomMask : Physics.DefaultRaycastLayers;
             // SideObjectivePolicy.MaxLinecastsPerCheck: one ray each for the two best targets, or
             // both for a lone one - its centre, then a point just inside the face nearest the eye.

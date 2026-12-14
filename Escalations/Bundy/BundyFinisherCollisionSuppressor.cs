@@ -178,6 +178,35 @@ namespace Y4NGZCompany.Escalations.Bundy
             ScratchKeys.Clear();
         }
 
+        /// <summary>
+        /// #1863 S2: <see cref="BundyFinisherCodeWarm"/>'s call here. The registry's Dictionary and
+        /// List close over <see cref="PairKey"/>, a struct, so the Mono JIT compiles their code (and
+        /// builds PairKey's equality comparer) on first use, which a method-by-method warm never
+        /// reaches. A throwaway registry and key list run the operations Suppress and
+        /// RestoreAllForBundyId make; the live registry is not touched.
+        /// </summary>
+        internal static void WarmRegistryGenerics()
+        {
+            var registry = new Dictionary<PairKey, SuppressedPair>();
+            var keys = new List<PairKey>();
+            var key = new PairKey(0, 0);
+            registry[key] = null;
+            if (registry.ContainsKey(key))
+            {
+                foreach (KeyValuePair<PairKey, SuppressedPair> entry in registry)
+                    keys.Add(entry.Key);
+            }
+
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (registry.TryGetValue(keys[i], out _))
+                    registry.Remove(keys[i]);
+            }
+
+            registry.Clear();
+            keys.Clear();
+        }
+
         private static void RestorePair(SuppressedPair pair, string reason)
         {
             int restored = 0;
@@ -319,6 +348,9 @@ namespace Y4NGZCompany.Escalations.Bundy
     /// are gameplay state and have to be cleared in a profile that never installs blood. Same four
     /// vanilla hooks BloodFX uses, for the same reason - a Bundy destroyed by the scene unload never
     /// runs a teardown of its own.
+    ///
+    /// #1746 SP7 (Q1a): also starts a finisher victim's corpse in its kill pose
+    /// (<see cref="BundyFinisherDeathPose"/>), whose capture clears at ReviveDeadPlayers and Disconnect.
     /// </summary>
     [HarmonyPatch]
     internal static class BundyFinisherRoundLifecyclePatches
@@ -342,6 +374,7 @@ namespace Y4NGZCompany.Escalations.Bundy
         private static void OnReviveDeadPlayers()
         {
             BundyFinisherCollisionSuppressor.StopAll("round boundary: revive dead players");
+            BundyFinisherDeathPose.ClearAll();
         }
 
         [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
@@ -349,6 +382,28 @@ namespace Y4NGZCompany.Escalations.Bundy
         private static void OnDisconnect()
         {
             BundyFinisherCollisionSuppressor.StopAll("round boundary: disconnect");
+            BundyFinisherDeathPose.ClearAll();
+        }
+
+        // #1746 SP7 (Q1a): the corpse exists from here (deadBody is set at PCB:7031) and copies the
+        // live pose on its first Start. Every vanilla caller passes the dying player as the instance
+        // (PCB:6806 owner, PCB:6965 everyone else), as BloodFXPatches.SpawnDeadBodyPostfix requires.
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.SpawnDeadBody))]
+        [HarmonyPostfix]
+        private static void OnSpawnDeadBody(PlayerControllerB __instance, int playerId)
+        {
+            try
+            {
+                if (__instance == null || (int)__instance.playerClientId != playerId)
+                    return;
+
+                BundyFinisherDeathPose.TryApply(__instance, playerId);
+                BundyVictimInteractionsBridge.CompleteDeferredDeathStop(__instance);
+            }
+            catch (Exception e)
+            {
+                BundyPlugin.Log?.LogWarning($"[Bundy] Finisher corpse pose failed for playerId={playerId}: {e}");
+            }
         }
     }
 }

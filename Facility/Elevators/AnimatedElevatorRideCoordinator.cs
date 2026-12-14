@@ -36,6 +36,7 @@ internal sealed class AnimatedElevatorRideCoordinator
     private const float RideMaximumSeconds = 60f;
     private const float ToggleCooldownSeconds = 1.0f;
     private const float ProgressLogIntervalSeconds = 1.5f;
+    private const float PositionSyncIntervalSeconds = 0.15f;
     private const float WaitPauseSeconds = 0.18f;
     private const float CommandPauseSeconds = 0.35f;
 
@@ -57,6 +58,7 @@ internal sealed class AnimatedElevatorRideCoordinator
     private float _lastApproachDistance = float.PositiveInfinity;
     private float _lastApproachProgressAt;
     private float _nextProgressLogAt;
+    private float _nextPositionSyncAt;
     private float _nextToggleAllowedAt;
     private float _travelStartedAt;
     private Transform _originalParent;
@@ -449,6 +451,8 @@ internal sealed class AnimatedElevatorRideCoordinator
             actor.transform.position = boardPoint;
             actor.transform.SetParent(elevator.AnimContainer, true);
             actor.serverPosition = actor.transform.position;
+            actor.SyncPositionToClients();
+            _nextPositionSyncAt = Time.time + PositionSyncIntervalSeconds;
             _actorParented = true;
             log?.Invoke($"Animated elevator board: elevator='{elevator.Root.name}', body='{elevator.Body.name}', board={FormatVector(boardPoint)}.");
             return true;
@@ -484,6 +488,12 @@ internal sealed class AnimatedElevatorRideCoordinator
         }
 
         actor.serverPosition = actor.transform.position;
+        // A11-F4: replicate carried elevator motion while DoAIInterval is paused so remote clients do not freeze/slide.
+        if (Time.time >= _nextPositionSyncAt)
+        {
+            _nextPositionSyncAt = Time.time + PositionSyncIntervalSeconds;
+            actor.SyncPositionToClients();
+        }
     }
 
     private void CompleteRide(
@@ -502,8 +512,24 @@ internal sealed class AnimatedElevatorRideCoordinator
         Reset();
     }
 
-    private void AbortRide(EnemyAI actor, NavMeshAgent agent, Action<string> log, string reason)
+    internal void AbortRide(EnemyAI actor, NavMeshAgent agent, Action<string> log, string reason)
     {
+        // A9-F4: if the actor never boarded the elevator car (e.g. WaitingForCar timed out at 14s),
+        // never warp them to the elevator car's current floor — leave them in place and resume walking.
+        if (!_actorParented)
+        {
+            if (agent != null && agent.enabled && _savedAgentState)
+            {
+                agent.updatePosition = _agentUpdatePosition;
+                agent.updateRotation = _agentUpdateRotation;
+                agent.isStopped = _agentWasStopped;
+                _savedAgentState = false;
+            }
+            log?.Invoke($"Animated elevator ride aborted (unboarded, no warp): reason={reason}.");
+            Reset();
+            return;
+        }
+
         Vector3 safePosition = _sourceApproach != Vector3.zero ? _sourceApproach : actor != null ? actor.transform.position : Vector3.zero;
         if (_activeElevator.IsValid)
         {
@@ -554,6 +580,7 @@ internal sealed class AnimatedElevatorRideCoordinator
             {
                 actor.transform.position = resolved;
                 actor.serverPosition = resolved;
+                actor.SyncPositionToClients();
             }
 
             if (!warped && agent != null && agent.enabled && NavMesh.SamplePosition(resolved, out NavMeshHit retry, DoorApproachSampleDistance, NavMesh.AllAreas))

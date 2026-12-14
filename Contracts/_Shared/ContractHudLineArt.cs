@@ -8,15 +8,30 @@ namespace Y4NGZCompany.Contracts._Shared
     internal sealed class ContractHudLineArt : MaskableGraphic
     {
         internal enum Shape { Beacon, Case, Bolt, Target, Warning, Document, Shield }
+        // #1684: how the invisible [ ]/[X]/[!] markers draw; Checkbox is the original square box.
+        internal enum MarkerShape { Checkbox, Diamond, Warning }
         internal Shape Icon;
         internal TMP_Text ObjectiveText;
         internal float CheckProgress = 1f;
+        private MarkerShape _marker = MarkerShape.Checkbox;
         private string _lastText;
         private Vector2 _lastSize;
         private int _lastVisible = -1;
         private float _lastProgress = -1f;
         private float _lastAlpha = -1f;
         private TMP_FontAsset _lastFont;
+
+        /// <summary>#1684. The marker drawn for each invisible marker; a change redraws.</summary>
+        internal MarkerShape Marker
+        {
+            get => _marker;
+            set
+            {
+                if (_marker == value) return;
+                _marker = value;
+                SetVerticesDirty();
+            }
+        }
 
         private void LateUpdate()
         {
@@ -53,6 +68,16 @@ namespace Y4NGZCompany.Contracts._Shared
                     const float side = 18f;
                     Color tint = color;
                     tint.a *= ObjectiveText.alpha;
+                    if (_marker == MarkerShape.Diamond)
+                    {
+                        DiamondMarker(vh, new Vector2(left + side * .5f, top - side * .5f), marker, tint);
+                        continue;
+                    }
+                    if (_marker == MarkerShape.Warning)
+                    {
+                        WarningGlyph(vh, new Rect(left, top - side, side, side), tint);
+                        continue;
+                    }
                     Box(vh, new Rect(left, top - side, side, side), tint);
                     if (marker == 'X')
                     {
@@ -84,8 +109,7 @@ namespace Y4NGZCompany.Contracts._Shared
             }
             else if (Icon == Shape.Warning)
             {
-                Segment(vh,r,20,4,3,35); Segment(vh,r,3,35,37,35); Segment(vh,r,37,35,20,4);
-                Segment(vh,r,20,14,20,25); Segment(vh,r,20,29,20,31);
+                WarningGlyph(vh, r, color);
             }
             else if (Icon == Shape.Target)
             {
@@ -109,8 +133,43 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
+        // #1684: a hollow diamond 14 units across; [X] fills it from the centre with CheckProgress, [!] crosses it.
+        private void DiamondMarker(VertexHelper vh, Vector2 centre, char marker, Color tint)
+        {
+            const float half = 7f;
+            Vector2 top = centre + new Vector2(0f, half), right = centre + new Vector2(half, 0f);
+            Vector2 bottom = centre - new Vector2(0f, half), left = centre - new Vector2(half, 0f);
+            Line(vh, top, right, tint); Line(vh, right, bottom, tint); Line(vh, bottom, left, tint); Line(vh, left, top, tint);
+            if (marker == 'X')
+            {
+                float fill = half * Mathf.Clamp01(CheckProgress);
+                if (fill <= 0f) return;
+                int i = vh.currentVertCount;
+                vh.AddVert(centre + new Vector2(0f, fill), tint, Vector2.zero);
+                vh.AddVert(centre + new Vector2(fill, 0f), tint, Vector2.zero);
+                vh.AddVert(centre - new Vector2(0f, fill), tint, Vector2.zero);
+                vh.AddVert(centre - new Vector2(fill, 0f), tint, Vector2.zero);
+                vh.AddTriangle(i, i + 1, i + 2); vh.AddTriangle(i, i + 2, i + 3);
+            }
+            else if (marker == '!')
+            {
+                const float arm = 2.5f;
+                Line(vh, centre + new Vector2(-arm, -arm), centre + new Vector2(arm, arm), tint);
+                Line(vh, centre + new Vector2(-arm, arm), centre + new Vector2(arm, -arm), tint);
+            }
+        }
+
+        // The warning triangle, authored on the 40-unit square like the icons.
+        private static void WarningGlyph(VertexHelper vh, Rect r, Color c)
+        {
+            Segment(vh,r,20,4,3,35,c); Segment(vh,r,3,35,37,35,c); Segment(vh,r,37,35,20,4,c);
+            Segment(vh,r,20,14,20,25,c); Segment(vh,r,20,29,20,31,c);
+        }
+
         private void Segment(VertexHelper vh, Rect r, float x1, float y1, float x2, float y2)
-            => Line(vh, new Vector2(r.xMin+x1*r.width/40,r.yMax-y1*r.height/40),new Vector2(r.xMin+x2*r.width/40,r.yMax-y2*r.height/40),color);
+            => Segment(vh, r, x1, y1, x2, y2, color);
+        private static void Segment(VertexHelper vh, Rect r, float x1, float y1, float x2, float y2, Color c)
+            => Line(vh, new Vector2(r.xMin+x1*r.width/40,r.yMax-y1*r.height/40),new Vector2(r.xMin+x2*r.width/40,r.yMax-y2*r.height/40),c);
         private void Arc(VertexHelper vh, Rect r, float cx,float cy,float radius,float start,float end)
         {
             const int steps=20;

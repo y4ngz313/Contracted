@@ -15,7 +15,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float AlertedAcquisitionRampMultiplier = 0.7f;
         internal const float AcquisitionRampLineOfSightGraceSeconds = 0.5f;
 
-        // #316: how the hosted MX16A4 world model sits in the soldier's BlacksiteWeaponRoot socket.
+        // How the hosted MX16A4 world model sits in the soldier's BlacksiteWeaponRoot socket.
         // These are eyeballed against the soldier rig - the humanoid clips already pose the hands
         // around the authored weapon volume, so identity is the correct starting point and any
         // adjustment here is a fit correction against a live capture, not a computed value.
@@ -27,7 +27,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // from across a room rather than from behind the sights.
         internal const float HostedWeaponMuzzleFlashScale = 0.8f;
 
-        // #314: a soldier commits to burst or single fire for a couple of seconds at a time
+        // A soldier commits to burst or single fire for a couple of seconds at a time
         // instead of re-rolling per trigger pull, so his cadence reads as a decision.
         internal static float GetBurstCadenceWindowSeconds(int animationSeed)
         {
@@ -35,12 +35,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 MinBurstCadenceWindowSeconds,
                 MaxBurstCadenceWindowSeconds,
                 GetUnit(animationSeed, 127));
-        }
-
-        // How many bursts he will take from one spot before he shuffles off it.
-        internal static int GetBurstsBeforeReposition(int animationSeed)
-        {
-            return 2 + Mathf.RoundToInt(GetUnit(animationSeed, 131));
         }
 
         internal static int CreateAnimationSeed(ulong squadId, int memberIndex)
@@ -86,7 +80,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #957 S12A U4. The idle facing sweep's per-target hold. The value, the 3 to 6 s band and
+        /// The idle facing sweep's per-target hold. The value, the 3 to 6 s band and
         /// their derivations live in BlacksiteMotionPolicy.FacingSweepHold, which is pinned
         /// headlessly by tests/BlacksiteMotionStallRegression; this file cannot be compiled there
         /// because GetDeploymentDelay needs BlacksiteSoldierTacticalRole.
@@ -98,19 +92,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => BlacksiteMotionPolicy.FacingSweepHold(animationSeed, targetIndex);
 
         /// <summary>
-        /// #957 S12A U4. The step a member takes through its sweep list, seeded and coprime with the
+        /// The step a member takes through its sweep list, seeded and coprime with the
         /// target count so two members cannot shadow each other round the room. Derivation beside
         /// BlacksiteMotionPolicy.FacingSweepStride.
         /// </summary>
         internal static int GetFacingSweepStride(int animationSeed, int targetCount)
             => BlacksiteMotionPolicy.FacingSweepStride(animationSeed, targetCount);
 
-        private static float GetSignedUnit(int seed, int salt)
-        {
-            return GetUnit(seed, salt) * 2f - 1f;
-        }
-
-        // #956 S12A U3: one hash in the runtime. It lives in BlacksiteMotionPolicy so the seeded
+        // One hash in the runtime. It lives in BlacksiteMotionPolicy so the seeded
         // values drawn from it can be pinned headlessly.
         private static float GetUnit(int seed, int salt) => BlacksiteMotionPolicy.SeededUnit(seed, salt);
 

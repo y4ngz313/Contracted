@@ -37,10 +37,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 BlacksiteAudioPolicy.BatonCueNearFieldPlateau);
             Apply(false);
         }
+        // #1702 S8: Power() keeps the arcs, light and hum; the soldier's draw plays only the embedded draw clip (BlacksiteSoldierAI
+        // UpdateEquipmentPresentation), so powering ON is silent here and only the power-down cues (the stow's PowerOff).
         internal void Power(bool enabled, bool cue = true)
         {
             if (_powered == enabled) return; _powered = enabled; Apply(enabled);
-            if (cue) Cue(enabled ? "PowerOn" : "PowerOff");
+            if (cue && !enabled) Cue("PowerOff");
         }
         private void Apply(bool enabled)
         {

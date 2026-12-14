@@ -3,7 +3,7 @@ using UnityEngine;
 using UnityEngine.Animations;
 using UnityEngine.Playables;
 
-using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Bootstrap;
 
 namespace Y4NGZCompany.Contracts.Whistleblower
 {
@@ -31,141 +31,242 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         StepBack,
         Stumble,
         Death,
+        WindUp,
     }
 
+    // #1702 S14: plays the vanilla-rig clips from WhistleblowerVisualAssets. The state tables
+    // below are the runtime contract in docs/assets/40-whistleblower-vanilla-rig.md.
     internal sealed class WhistleblowerAnimationDriver : MonoBehaviour
     {
-        private const int LocomotionNervousIdle = 0;
-        private const int LocomotionCombatIdle = 1;
-        private const int LocomotionBreathingIdle = 2;
-        private const int LocomotionWalk = 3;
-        private const int LocomotionRun = 4;
-        private const int LocomotionBoxForward = 5;
-        private const int LocomotionBoxBackward = 6;
-        private const int LocomotionBoxLeft = 7;
-        private const int LocomotionBoxRight = 8;
-        private const int LocomotionCount = 9;
+        private const int LocomotionIdle = 0;
+        private const int LocomotionGuard = 1;
+        private const int LocomotionWalk = 2;
+        private const int LocomotionRun = 3;
+        internal const int LocomotionStateCount = 4;
 
         private const int ActionPunchLeft = 0;
         private const int ActionPunchRight = 1;
         private const int ActionEvade = 2;
-        private const int ActionHeadHit = 3;
-        private const int ActionBodyHit = 4;
-        private const int ActionRibHit = 5;
-        private const int ActionFallFront = 6;
-        private const int ActionFallBack = 7;
-        private const int ActionCrawl = 8;
-        private const int ActionGetUpFront = 9;
-        private const int ActionGetUpBack = 10;
-        private const int ActionStepBack = 11;
-        private const int ActionStumble = 12;
-        private const int ActionDeath = 13;
-        private const int ActionCount = 14;
+        private const int ActionHurt = 3;
+        private const int ActionFall = 4;
+        private const int ActionCrawl = 5;
+        private const int ActionGetUp = 6;
+        private const int ActionStumble = 7;
+        private const int ActionDeath = 8;
+        internal const int ActionStateCount = 9;
+
+        private static readonly string[] LocomotionStateNames = { "Idle", "Guard", "Walk", "Run" };
+
+        private static readonly WhistleblowerClip[] LocomotionStateClips =
+        {
+            WhistleblowerClip.Idle,       // LocomotionIdle
+            WhistleblowerClip.CombatIdle, // LocomotionGuard
+            WhistleblowerClip.Walk,       // LocomotionWalk
+            WhistleblowerClip.Sprint,     // LocomotionRun
+        };
+
+        private static readonly string[] ActionStateNames =
+        {
+            "PunchLeft", "PunchRight", "Evade", "Hurt", "Fall", "Crawl", "GetUp", "Stumble", "Death",
+        };
+
+        // Fall and GetUp are the same GetUp clip on two slots: the fall plays it backward from
+        // standing down to the seat, the get-up plays it forward from his back to standing.
+        private static readonly WhistleblowerClip[] ActionStateClips =
+        {
+            WhistleblowerClip.PunchLeft,     // ActionPunchLeft
+            WhistleblowerClip.PunchRight,    // ActionPunchRight
+            WhistleblowerClip.Evade,         // ActionEvade
+            WhistleblowerClip.Hurt,          // ActionHurt
+            WhistleblowerClip.GetUp,         // ActionFall
+            WhistleblowerClip.CrawlBackward, // ActionCrawl
+            WhistleblowerClip.GetUp,         // ActionGetUp
+            WhistleblowerClip.Stumble,       // ActionStumble
+            WhistleblowerClip.Die,           // ActionDeath
+        };
+
+        // The shipped length of each slot's clip (docs/assets/40 "Clips"). ActionLength reads it
+        // until the clips load, so every timing returns the same value with or without the bundle.
+        private static readonly float[] ActionClipLengths =
+        {
+            0.8f,    // ActionPunchLeft
+            0.8f,    // ActionPunchRight
+            0.9f,    // ActionEvade
+            0.55f,   // ActionHurt
+            2f,      // ActionFall
+            1f,      // ActionCrawl
+            2f,      // ActionGetUp
+            1.2f,    // ActionStumble
+            5f / 3f, // ActionDeath
+        };
+
+        // Either knockdown direction plays this chain; held here so a knockdown never allocates.
+        private static readonly int[] KnockdownSequence = { ActionFall, ActionCrawl, ActionGetUp };
+
+        // Footfalls as fractions of the cycle, from the PlayFootstepLocal events in vanilla's
+        // Walk.anim (0.0833 s and 0.5833 s of 1.000 s) and Sprint.anim (0.0333, 0.4, 0.7333 and
+        // 1.0667 s of 1.3167 s). The baked clips carry no AnimationEvents, so the driver raises
+        // the footstep itself.
+        private static readonly float[] WalkFootfallPhases = { 0.0833f, 0.5833f };
+        private static readonly float[] RunFootfallPhases = { 0.0253f, 0.3038f, 0.5570f, 0.8101f };
+
+        // #1702 S14: the deleted boxing shuffle states stepped at intensity 0.45 during a cornered
+        // in-range burst, and every footstep feeds the AI's audible-noise path. V6 has no shuffle
+        // clip, so a moving Guard keeps that noise on a timed cadence instead: the old marks 0.04
+        // and 0.54 of a 0.62 s cycle (the ~1.0 s boxing cycle at rate 1.45 and stride ~1.12).
+        // A stationary Guard and Idle emit none.
+        private const float GuardShuffleFootstepCycle = 0.62f;
+        private const float GuardShuffleFootstepIntensity = 0.45f;
+        private static readonly float[] GuardShuffleFootfallPhases = { 0.04f, 0.54f };
 
         private const float ActionFadeIn = 0.15f;
         private const float ActionFadeOut = 0.25f;
-        // #983: the evade and both get-ups end in a crouch. Cross-fading that into a
-        // standing idle in 250 ms read as a half-kneel hitch on the way up, so the
-        // crouch-exit actions get their own longer window through FadeOutFor.
+        // #983: the get-up rises out of a crouch. Cross-fading that into a standing idle in
+        // 250 ms read as a half-kneel hitch on the way up, so it gets its own longer window
+        // through FadeOutFor. #1702 S14: the V6 evade plays in 0.6 s and ends nearly standing.
+        // The root push stops once the remaining time is inside the fade-out window, so 0.45 s
+        // stopped it 0.15 s in and cancelled the side-step travel; it leaves in 0.25 s like the
+        // other one-shots.
         private const float CrouchExitFadeOut = 0.45f;
         private const float ActionCrossFade = 0.22f;
+        // The knockdown's poses lie furthest apart (guard to the reversed get-up, seat to crawl,
+        // crawl to get-up), so the fall fades in from locomotion and each knockdown step
+        // cross-fades in over these longer windows.
+        private const float KnockdownFadeIn = 0.3f;
+        private const float KnockdownStepCrossFade = 0.4f;
+        // A death blends the action layer from the weight and rate of change it had when he
+        // died to full weight over this window (DeathWeight), so a death in a fade (the
+        // get-up's fade-out, a standing death from locomotion) turns without a jolt.
+        private const float DeathBlendDuration = 0.45f;
 
         // Locomotion blend/selection tuning.
         private const float LocomotionBlendRate = 6f;
-        // Combat bursts are short, so the boxing slots have to reach full weight
-        // inside the burst instead of spending most of it mid-blend.
-        private const float BoxingBlendRate = 10f;
         private const float LocomotionMoveThreshold = 0.08f;
         private const float LocomotionMinDwell = 0.25f;
         private const float LocomotionIdleDemoteDelay = 0.15f;
-        // A new dominant axis must beat the held one by this factor before the
-        // boxing shuffle switches between the forward/back and left/right pairs.
-        private const float BoxingAxisMargin = 1.25f;
-        private const float BoxingSignFlipThreshold = 0.25f;
 
         // Authored ground speed of each moving clip when played at its entry in
         // LocomotionPlaybackRates, in metres per second. The active moving clip's
         // playable speed is scaled by actualSpeed / reference so the feet track the
-        // NavMeshAgent instead of floating. Zero means "never stride-scaled".
-        private const float WalkReferenceSpeed = 1.5f;
-        private const float RunReferenceSpeed = 4.4f;
-        private const float BoxingReferenceSpeed = 0.85f;
+        // NavMeshAgent instead of floating. Only Walk and Run are stride-scaled. Both are the
+        // stance-foot speed tests/WhistleblowerDriverChecks R7 measured at root scale 1.576:
+        // Walk 1.508 m/s, and Sprint 10.265 m/s, which is the vanilla player's sprint.
+        internal const float WalkReferenceSpeed = 1.5f;
+        internal const float RunReferenceSpeed = 10.27f;
         private const float StrideScaleMin = 0.6f;
         private const float StrideScaleMax = 1.6f;
         private const float StrideScaleRate = 3f;
-        // Transform scale of the prefab the reference speeds above were measured
-        // against. Root motion is off, so visual foot travel scales with the model
-        // transform while the NavMeshAgent's world speed does not: a variant at a
-        // different scale needs its references rescaled to match.
-        private const float StrideReferenceModelScale = 1.52f;
+        // Transform scale of the prefab the reference speeds above are expressed at
+        // (WhistleblowerEnemyRegistry.VanillaVisualScale). Root motion is off, so visual foot
+        // travel scales with the model transform while the NavMeshAgent's world speed does
+        // not: a different scale needs its references rescaled to match.
+        private const float StrideReferenceModelScale = 1.576f;
 
         // WhistleblowerEnemyAI scales its punch impact delay by this, so the punch
         // entries in ActionPlaybackRates must stay expressed through the const.
-        internal const float PunchPlaybackRate = 1.25f;
+        internal const float PunchPlaybackRate = 1f;
 
-        // #765: closing on a target in the cornered state is a walk, not a boxing
-        // shuffle stride-scaled past its authored pace. Ground speed at or above this
-        // (moving forward) selects the walk cycle.
+        // #765: closing on a target in the cornered state is a walk, not a burst held in the
+        // guard. Ground speed at or above this (moving forward) selects the walk cycle.
         internal const float AdvanceLocomotionSpeed = 1.7f;
         // Round 2: the advance jogs now; above this the run cycle carries it, since the
         // walk would hit StrideScaleMax and skate.
         internal const float AdvanceRunSpeed = 3f;
 
-        // #765: the sanitized clips lock root translation INTO the pose (see
-        // docs/assets/11-whistleblower-animation-inventory-and-selection.md), so a one-shot such as the
-        // evade or the fall carries the hips away from the root and the fade back to
-        // locomotion snaps them home again. The driver measures that hip travel in the
-        // root frame every frame, holds the hips at their pre-action offset, and hands
-        // the travel to the owner as RootDisplacement so the enemy actually moves where
-        // the clip says he moved. Once the action is over the hold eases off over this
-        // window so the locomotion pose takes over without a hop. #983: 0.2 s was
-        // shorter than the crouch-exit blend that produces the offset it has to unwind.
+        // #765: root motion is off, so the travel a one-shot carries (the evade's side-step,
+        // the fall) moves the hips away from the root, and the fade back to locomotion snaps
+        // them home again. The driver measures that hip travel in the root frame every frame,
+        // holds the hips at their pre-action offset, and hands the travel to the owner as
+        // RootDisplacement so the enemy actually moves where the clip says he moved. Once the
+        // action is over the hold eases off over this window so the locomotion pose takes over
+        // without a hop. #983: 0.2 s was shorter than the crouch-exit blend that produces the
+        // offset it has to unwind.
         private const float DisplacementReleaseDuration = 0.5f;
 
-        // #983: the crawl clip loops, so clamping it to an arbitrary wall-clock figure cut
-        // it mid-reach with one arm in the air. The chain plays whole cycles instead: one,
-        // or as many as it takes to cover this, so a short clip still reads as a crawl.
-        private const float CrawlMinDuration = 1.5f;
+        // The crawl loops, so the chain plays whole cycles and ends on the phase it started on:
+        // four 1.000 s CrawlBackward cycles at rate 2 (docs/assets/40).
+        private const int KnockdownCrawlCycles = 4;
 
-        // Playback multipliers applied to the clip playables. Every weight-timing
-        // duration derived from a clip length must be divided by the matching rate,
-        // otherwise the blend windows drift away from what the graph actually plays.
+        // GetUp clip time of the seated pose the fall stops on, the GetUp pose closest to the
+        // crawl at CrawlStartPhase.
+        private const float FallSeatTime = 0.20f;
+        // CrawlBackward clip time the crawl starts from, the crawl phase closest to FallSeatTime.
+        private const float CrawlStartPhase = 0.15f;
+        // Seconds the fall takes from standing down to FallSeatTime.
+        private const float FallDuration = 5f / 3f;
+        // GetUp clip span holding the clip's fastest move, the right knee dropping to the floor
+        // as he rolls from sitting onto it. A GetUp playing backward crosses it at KneeDropRate
+        // and the rest of the clip at the rate that keeps the fall on FallDuration
+        // (ReversedGetUpSpeed).
+        private const float KneeDropStart = 0.9f;
+        private const float KneeDropEnd = 1.3f;
+        private const float KneeDropRate = 0.8f;
+
+        // An ActionStartTimes or ActionStopTimes entry for the clip's edge in the direction of
+        // play: a forward action runs from 0 to the clip's end, a reversed one from the end to 0.
+        private const float ClipEdge = -1f;
+        // How far short of its clip's end a held clip stops: a looping clip sampled at its
+        // length shows its first frame.
+        private const float LastFrameMargin = 0.02f;
+
+        // Playback multipliers applied to the clip playables; a negative rate plays the clip
+        // backward. Every weight-timing duration goes through ActionDuration, so the blend
+        // windows match what the graph actually plays.
         private static readonly float[] LocomotionPlaybackRates =
         {
-            1f,     // LocomotionNervousIdle
-            1f,     // LocomotionCombatIdle
-            1f,     // LocomotionBreathingIdle
-            1f,     // LocomotionWalk
-            1.15f,  // LocomotionRun
-            1.45f,  // LocomotionBoxForward
-            1.45f,  // LocomotionBoxBackward
-            1.45f,  // LocomotionBoxLeft
-            1.45f,  // LocomotionBoxRight
+            1f, // LocomotionIdle
+            1f, // LocomotionGuard
+            1f, // LocomotionWalk
+            1f, // LocomotionRun
         };
 
         private static readonly float[] ActionPlaybackRates =
         {
             PunchPlaybackRate, // ActionPunchLeft
             PunchPlaybackRate, // ActionPunchRight
-            // #983: movement is now locked for the whole evade (EvadeDuration), so the
-            // rate is what decides how long discovery pins him. 1.2 meant 3.08 s of
-            // standing still; 1.5 keeps the clip whole at 2.47 s.
+            // Movement is locked for the whole evade (EvadeDuration), so the rate is what
+            // decides how long discovery pins him: the 0.900 s clip plays in 0.600 s.
             1.5f,              // ActionEvade
-            1.15f,             // ActionHeadHit
-            1.15f,             // ActionBodyHit
-            1.15f,             // ActionRibHit
-            1f,                // ActionFallFront
-            1f,                // ActionFallBack
-            // #983: one whole cycle of the ~3.97 s crawl at 1.35 is 2.94 s, close to the
-            // 2.4 s the clamped cut used to run for, and a man scrambling back from the
-            // boot that floored him is hurried.
-            1.35f,             // ActionCrawl
-            1.15f,             // ActionGetUpFront
-            1.15f,             // ActionGetUpBack
-            1.35f,             // ActionStepBack
+            1f,                // ActionHurt
+            // Backward; ReversedGetUpSpeed sets the speed from the clip time.
+            -1f,               // ActionFall
+            // The stance feet then travel at the AI's 0.72 m/s crawl speed.
+            2f,                // ActionCrawl
+            1f,                // ActionGetUp
             1.15f,             // ActionStumble
             1f,                // ActionDeath
         };
+
+        // Clip time each action starts from.
+        private static readonly float[] ActionStartTimes =
+        {
+            ClipEdge,        // ActionPunchLeft
+            ClipEdge,        // ActionPunchRight
+            ClipEdge,        // ActionEvade
+            ClipEdge,        // ActionHurt
+            ClipEdge,        // ActionFall
+            CrawlStartPhase, // ActionCrawl
+            ClipEdge,        // ActionGetUp
+            ClipEdge,        // ActionStumble
+            ClipEdge,        // ActionDeath
+        };
+
+        // Clip time each action stops on. The crawl loops and stops KnockdownCrawlCycles whole
+        // cycles after its start instead (ActionStopTime).
+        private static readonly float[] ActionStopTimes =
+        {
+            ClipEdge,     // ActionPunchLeft
+            ClipEdge,     // ActionPunchRight
+            ClipEdge,     // ActionEvade
+            ClipEdge,     // ActionHurt
+            FallSeatTime, // ActionFall
+            ClipEdge,     // ActionCrawl
+            ClipEdge,     // ActionGetUp
+            ClipEdge,     // ActionStumble
+            ClipEdge,     // ActionDeath
+        };
+
+        private static bool _graphBindLogged;
 
         private Animator _animator;
         private RuntimeAnimatorController _savedController;
@@ -175,7 +276,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private AnimationMixerPlayable _actionMixer;
         private AnimationClipPlayable[] _actionPlayables = Array.Empty<AnimationClipPlayable>();
         private AnimationClipPlayable[] _locomotionPlayables = Array.Empty<AnimationClipPlayable>();
-        private AnimationClip[] _actionClips = Array.Empty<AnimationClip>();
         private int _activeLocomotion = -1;
         private int _activeAction = -1;
         private int _previousAction = -1;
@@ -183,8 +283,17 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private int[] _actionSequence = Array.Empty<int>();
         private int _sequenceCursor;
         private float _actionStartedAt;
+        // The action layer's root-mixer weight when the playing action or the death started;
+        // the action's fade-in (ActionWeight) or the death's blend (DeathWeight) starts here.
+        private float _actionFadeFrom;
+        // How fast the action layer's weight was changing, per second, when he died; the
+        // death's blend carries it on (DeathWeight).
+        private float _deathFadeSlope;
         private float _actionDuration;
         private float _lastLocomotionPhase;
+        // Elapsed time in the guard shuffle cycle. It restarts when Guard is entered and holds
+        // across a footstep-gate dip, as the boxing clips' time did.
+        private float _guardShuffleTime;
         private float _movementSpeed;
         private float[] _locomotionWeights = Array.Empty<float>();
         private float _locomotionSelectedAt;
@@ -195,6 +304,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private float _strideScale = 1f;
         private float _strideModelScale = 1f;
         private bool _deathLocked;
+        // The slot and clip time the death parks on. Kept with the death lock across a graph
+        // rebuild so RestoreDeathPose shows the pose he died in.
+        private int _deathParkAction = -1;
+        private float _deathParkTime;
         private bool _ready;
 
         private Transform _hips;
@@ -223,13 +336,28 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             && _actionSequence.Length > 0
             && !_deathLocked;
         internal bool IsCrawling => IsKnockdownPlaying && _activeAction == ActionCrawl;
-        internal float StumbleDuration =>
-            DurationFor(ContractAssetLoader.WhistleblowerStumbleClip, 0.8f) / ActionPlaybackRate(ActionStumble);
-        /// <summary>#983: how long the evade one-shot actually plays. The owner locks
-        /// movement for exactly this, so the combat ladder cannot drive the agent and the
-        /// stride scaler underneath a crouched body.</summary>
-        internal float EvadeDuration =>
-            DurationFor(ContractAssetLoader.WhistleblowerEvadeClip, 1.6f) / ActionPlaybackRate(ActionEvade);
+        internal float StumbleDuration => ActionDuration(ActionStumble);
+        /// <summary>How long the evade one-shot actually plays. The owner locks movement for
+        /// exactly this, so the combat ladder cannot drive the agent and the stride scaler
+        /// underneath a crouched body.</summary>
+        internal float EvadeDuration => ActionDuration(ActionEvade);
+
+        // Diagnostics surface for the clip fixture: the state tables and what the graph bound.
+        internal static string LocomotionStateName(int slot) => LocomotionStateNames[slot];
+        internal static string ActionStateName(int slot) => ActionStateNames[slot];
+        internal static WhistleblowerClip LocomotionStateClip(int slot) => LocomotionStateClips[slot];
+        internal static WhistleblowerClip ActionStateClip(int slot) => ActionStateClips[slot];
+        internal AnimationClip BoundLocomotionClip(int slot) => BoundClip(_locomotionPlayables, slot);
+        internal AnimationClip BoundActionClip(int slot) => BoundClip(_actionPlayables, slot);
+        internal int ActiveLocomotionState => _activeLocomotion;
+        internal int ActiveActionState => _activeAction;
+
+        private AnimationClip BoundClip(AnimationClipPlayable[] playables, int slot)
+        {
+            return IsReady && slot >= 0 && slot < playables.Length && playables[slot].IsValid()
+                ? playables[slot].GetAnimationClip()
+                : null;
+        }
 
         internal void Configure(Animator animator)
         {
@@ -241,16 +369,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         internal float PunchDuration(bool left)
         {
-            return DurationFor(left ? ContractAssetLoader.WhistleblowerPunchLeftClip
-                : ContractAssetLoader.WhistleblowerPunchRightClip, 1f) / PunchPlaybackRate;
+            return ActionDuration(left ? ActionPunchLeft : ActionPunchRight);
         }
 
         internal float PunchContactDelay(bool left)
         {
-            // #1023: measured maximum forward hand reach on the scavenger avatar,
-            // at 55% of PunchLeft and 40% of PunchRight. Re-audit on clip replacement.
-            float length = DurationFor(left ? ContractAssetLoader.WhistleblowerPunchLeftClip
-                : ContractAssetLoader.WhistleblowerPunchRightClip, 1f);
+            // #1023, #1702 S14: contact is the sample with the punching hand furthest ahead of
+            // the hips, frame 13 of PunchLeft and frame 11 of PunchRight (docs/assets/40).
+            // Re-audit on clip replacement.
+            float length = ActionLength(left ? ActionPunchLeft : ActionPunchRight);
             return WhistleblowerFugitivePolicy.PunchContactTime(left, length, PunchPlaybackRate);
         }
 
@@ -275,12 +402,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 // the incoming clip's phase can cross a footfall mark that neither
                 // clip actually played, firing a footstep on the switch frame.
                 _lastLocomotionPhase = -1f;
+                _guardShuffleTime = 0f;
                 _activeLocomotion = locomotion;
             }
 
-            float blendRate = LocomotionBlendRateNow() * delta;
+            float blendRate = LocomotionBlendRate * delta;
             float sum = 0f;
-            for (int i = 0; i < LocomotionCount; i++)
+            for (int i = 0; i < LocomotionStateCount; i++)
             {
                 float target = i == _activeLocomotion ? 1f : 0f;
                 float weight = Mathf.MoveTowards(_locomotionMixer.GetInputWeight(i), target, blendRate);
@@ -289,27 +417,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
 
             // AnimationMixerPlayable does not normalize its inputs. Retargeting a
-            // blend mid-transition leaves the nine weights summing to less than one,
+            // blend mid-transition leaves the weights summing to less than one,
             // which bleeds the bind pose in and reads as a one-frame teleport.
             float scale = sum > 0.0001f && Mathf.Abs(sum - 1f) > 0.0001f ? 1f / sum : 1f;
-            for (int i = 0; i < LocomotionCount; i++)
+            for (int i = 0; i < LocomotionStateCount; i++)
                 _locomotionMixer.SetInputWeight(i, _locomotionWeights[i] * scale);
 
             UpdateStride(worldVelocity.magnitude, delta);
-        }
-
-        private float LocomotionBlendRateNow()
-        {
-            if (IsBoxingLocomotion(_activeLocomotion))
-                return BoxingBlendRate;
-
-            for (int i = LocomotionBoxForward; i <= LocomotionBoxRight; i++)
-            {
-                if (_locomotionMixer.GetInputWeight(i) > 0.001f)
-                    return BoxingBlendRate;
-            }
-
-            return LocomotionBlendRate;
         }
 
         // Only the active moving clip is stride-scaled; the outgoing one returns to
@@ -365,24 +479,14 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                     return WalkReferenceSpeed;
                 case LocomotionRun:
                     return RunReferenceSpeed;
-                case LocomotionBoxForward:
-                case LocomotionBoxBackward:
-                case LocomotionBoxLeft:
-                case LocomotionBoxRight:
-                    return BoxingReferenceSpeed;
                 default:
                     return 0f;
             }
         }
 
-        private static bool IsBoxingLocomotion(int locomotion)
-        {
-            return locomotion >= LocomotionBoxForward && locomotion <= LocomotionBoxRight;
-        }
-
         private static bool IsIdleLocomotion(int locomotion)
         {
-            return locomotion >= LocomotionNervousIdle && locomotion <= LocomotionBreathingIdle;
+            return locomotion == LocomotionIdle || locomotion == LocomotionGuard;
         }
 
         internal void ApplyAction(WhistleblowerAnimationAction action)
@@ -399,28 +503,23 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                     PlaySingle(ActionPunchRight);
                     break;
                 case WhistleblowerAnimationAction.Evade:
+                case WhistleblowerAnimationAction.StepBack:
+                // WindUp: the duck before he throws his own grenade.
+                case WhistleblowerAnimationAction.WindUp:
+                    // The Evade clip is a flinch, duck and side-step, so it carries the
+                    // step-back too.
                     PlaySingle(ActionEvade);
                     break;
                 case WhistleblowerAnimationAction.HeadHit:
-                    PlaySingle(ActionHeadHit);
-                    break;
                 case WhistleblowerAnimationAction.BodyHit:
-                    PlaySingle(ActionBodyHit);
-                    break;
                 case WhistleblowerAnimationAction.RibHit:
-                    PlaySingle(ActionRibHit);
+                    PlaySingle(ActionHurt);
                     break;
                 case WhistleblowerAnimationAction.KnockdownFront:
-                    PlaySequence(ActionFallFront, ActionCrawl, ActionGetUpFront);
-                    break;
                 case WhistleblowerAnimationAction.KnockdownBack:
-                    // The authored back fall/get-up poses do not join the mandatory crawl
-                    // without a severe snap. Keep the hit-direction event distinct, but use
-                    // the continuity-safe front chain for both directions.
-                    PlaySequence(ActionFallFront, ActionCrawl, ActionGetUpFront);
-                    break;
-                case WhistleblowerAnimationAction.StepBack:
-                    PlaySingle(ActionStepBack);
+                    // The hit direction stays a distinct event, but both directions play the
+                    // one fall, crawl and get-up chain.
+                    PlaySequence(KnockdownSequence);
                     break;
                 case WhistleblowerAnimationAction.Stumble:
                     PlaySingle(ActionStumble);
@@ -431,52 +530,48 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
         }
 
+        // The server-side knockdown timeline reads ActionDuration, the same durations the
+        // knockdown sequence plays, so the AI's crawl window and recovery follow the chain.
         internal static float KnockdownDuration(bool hitFromFront)
         {
-            _ = hitFromFront;
-            return FallDuration()
-                + CrawlDuration()
-                + GetUpDuration();
+            return CrawlEndTime(hitFromFront) + ActionDuration(ActionGetUp);
         }
 
         internal static float CrawlStartTime(bool hitFromFront)
         {
             _ = hitFromFront;
-            return FallDuration();
+            return ActionDuration(ActionFall);
         }
 
         internal static float CrawlEndTime(bool hitFromFront)
         {
-            return CrawlStartTime(hitFromFront) + CrawlDuration();
+            return CrawlStartTime(hitFromFront) + ActionDuration(ActionCrawl);
         }
 
-        // The server-side knockdown timeline is built from these three helpers and the
-        // knockdown sequence plays the exact same values, so both sides stay in sync.
-        private static float FallDuration()
+        // How long an action plays: the clip time between its start and stop over the
+        // magnitude of its rate. The fall's speed follows the clip time; it takes FallDuration.
+        private static float ActionDuration(int action)
         {
-            return DurationFor(ContractAssetLoader.WhistleblowerFallingDownClip, 1.1f)
-                / ActionPlaybackRate(ActionFallFront);
+            if (action == ActionFall)
+                return FallDuration;
+
+            return Mathf.Abs(ActionStopTime(action) - ActionStartTime(action))
+                / Mathf.Abs(ActionPlaybackRate(action));
         }
 
-        private static float GetUpDuration()
+        private static float ActionStartTime(int action)
         {
-            return DurationFor(ContractAssetLoader.WhistleblowerGetUpFrontClip, 1.2f)
-                / ActionPlaybackRate(ActionGetUpFront);
+            float start = ActionStartTimes[action];
+            return start != ClipEdge ? start : ActionPlaybackRate(action) < 0f ? ActionLength(action) : 0f;
         }
 
-        // #983: whole cycles only. The clip loops, so the previous 2.4 s clamp ended it
-        // wherever the cycle happened to be and the get-up cross-faded out of a
-        // half-finished reach. KnockdownDuration/CrawlStartTime/CrawlEndTime all read this
-        // helper, so the server's _knockdownEndsAt follows the client chain automatically.
-        private static float CrawlDuration()
+        private static float ActionStopTime(int action)
         {
-            float cycle = DurationFor(ContractAssetLoader.WhistleblowerCrawlBackwardsClip, 1.4f)
-                / ActionPlaybackRate(ActionCrawl);
-            if (cycle <= 0.05f)
-                return CrawlMinDuration;
+            if (action == ActionCrawl)
+                return ActionStartTime(action) + KnockdownCrawlCycles * ActionLength(action);
 
-            int cycles = Mathf.Max(1, Mathf.CeilToInt(CrawlMinDuration / cycle));
-            return cycle * cycles;
+            float stop = ActionStopTimes[action];
+            return stop != ClipEdge ? stop : ActionPlaybackRate(action) < 0f ? 0f : ActionLength(action);
         }
 
         // #983: the blend window back to locomotion is per action. Everything that ends on
@@ -487,12 +582,28 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         {
             switch (action)
             {
-                case ActionEvade:
-                case ActionGetUpFront:
-                case ActionGetUpBack:
+                case ActionGetUp:
                     return CrouchExitFadeOut;
                 default:
                     return ActionFadeOut;
+            }
+        }
+
+        private static float FadeInFor(int action)
+        {
+            return action == ActionFall ? KnockdownFadeIn : ActionFadeIn;
+        }
+
+        private static float CrossFadeFor(int action)
+        {
+            switch (action)
+            {
+                case ActionFall:
+                case ActionCrawl:
+                case ActionGetUp:
+                    return KnockdownStepCrossFade;
+                default:
+                    return ActionCrossFade;
             }
         }
 
@@ -501,6 +612,17 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return index >= 0 && index < ActionPlaybackRates.Length
                 ? ActionPlaybackRates[index]
                 : 1f;
+        }
+
+        // The speed of a GetUp clip playing backward at the clip time: KneeDropRate across the
+        // knee drop, and elsewhere the rate that brings the fall from the clip's end down to
+        // FallSeatTime in FallDuration.
+        private static float ReversedGetUpSpeed(double clipTime)
+        {
+            const float kneeDrop = KneeDropEnd - KneeDropStart;
+            if (clipTime > KneeDropStart && clipTime <= KneeDropEnd)
+                return -KneeDropRate;
+            return -(ActionLength(ActionFall) - FallSeatTime - kneeDrop) / (FallDuration - kneeDrop / KneeDropRate);
         }
 
         private static float LocomotionPlaybackRate(int index)
@@ -522,6 +644,33 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             EnsureGraph();
         }
 
+        // No action slot but the crawl ever wraps its looping clip (Hurt, whose last frame is not
+        // its first; the crawl's cycles are meant to loop). Before the graph advances this frame,
+        // such a slot that would pass its clip's end holds just short of it, whether it plays,
+        // cross-fades out under a knockdown step, another action or a death, or fades back to
+        // locomotion. A restart of the playing slot keeps the hold; StartAction after any other
+        // action, or none, plays it from its start.
+        private void Update()
+        {
+            if (!IsReady)
+                return;
+
+            for (int i = 0; i < _actionPlayables.Length; i++)
+            {
+                AnimationClipPlayable playable = _actionPlayables[i];
+                if (i == ActionCrawl || !playable.IsValid() || playable.GetSpeed() <= 0d)
+                    continue;
+
+                AnimationClip clip = playable.GetAnimationClip();
+                double hold = clip.length - LastFrameMargin;
+                if (!clip.isLooping || playable.GetTime() + playable.GetSpeed() * Time.deltaTime < hold)
+                    continue;
+
+                playable.SetTime(hold);
+                playable.SetSpeed(0);
+            }
+        }
+
         private void LateUpdate()
         {
             UpdateActionWeights();
@@ -534,18 +683,14 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             switch (action)
             {
                 case ActionEvade:
-                case ActionHeadHit:
-                case ActionBodyHit:
-                case ActionRibHit:
-                case ActionFallFront:
-                case ActionFallBack:
-                case ActionGetUpFront:
-                case ActionGetUpBack:
+                case ActionHurt:
+                case ActionFall:
+                case ActionGetUp:
                 case ActionStumble:
                     return true;
                 default:
-                    // Punches stay planted, the step-back and crawl are already moved by
-                    // the agent, and the death pose settles where he stood.
+                    // Punches stay planted, the crawl is already moved by the agent, and
+                    // the death pose settles where he stood.
                     return false;
             }
         }
@@ -676,33 +821,67 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             // the picked locomotion clip barely blended in. #984: they stay exactly as they
             // are, and WhistleblowerEnemyAI.OnDriverFootstep adds the one thing they cannot
             // see — the replicated knockdown state, which outlives the blend back down under
-            // 0.5 while he is still on the floor.
+            // 0.5 while he is still on the floor. A Guard only steps while it moves.
+            bool guardShuffle = _activeLocomotion == LocomotionGuard;
             float intensity = FootstepIntensity(_activeLocomotion);
             if (intensity <= 0f
                 || _movementSpeed < 0.06f
+                || (guardShuffle && _movementSpeed <= LocomotionMoveThreshold)
                 || _rootMixer.GetInputWeight(1) > 0.5f
                 || _locomotionMixer.GetInputWeight(_activeLocomotion) < 0.35f)
             {
+                // Only the phase clears: the guard cycle holds across a dip, as the boxing
+                // clips' time did, so a burst that pauses resumes its cadence.
                 _lastLocomotionPhase = -1f;
                 return;
             }
 
-            AnimationClipPlayable playable = _locomotionPlayables[_activeLocomotion];
-            AnimationClip clip = playable.IsValid() ? playable.GetAnimationClip() : null;
-            if (clip == null || clip.length <= 0.05f)
-                return;
+            float phase;
+            if (guardShuffle)
+            {
+                _guardShuffleTime = (_guardShuffleTime + Time.deltaTime) % GuardShuffleFootstepCycle;
+                phase = _guardShuffleTime / GuardShuffleFootstepCycle;
+            }
+            else
+            {
+                AnimationClipPlayable playable = _locomotionPlayables[_activeLocomotion];
+                AnimationClip clip = playable.IsValid() ? playable.GetAnimationClip() : null;
+                if (clip == null || clip.length <= 0.05f)
+                    return;
 
-            float phase = (float)(playable.GetTime() % clip.length) / clip.length;
-            if (_lastLocomotionPhase >= 0f && PhaseCrossedFootfall(_lastLocomotionPhase, phase))
+                phase = (float)(playable.GetTime() % clip.length) / clip.length;
+            }
+
+            if (_lastLocomotionPhase >= 0f
+                && PhaseCrossedFootfall(FootfallPhases(_activeLocomotion), _lastLocomotionPhase, phase))
                 Footstep(intensity);
             _lastLocomotionPhase = phase;
         }
 
-        // Mixamo walk/run cycles land one foot near the cycle start and the other
-        // near the midpoint.
-        private static bool PhaseCrossedFootfall(float previous, float current)
+        private static float[] FootfallPhases(int locomotion)
         {
-            return PhaseCrossed(previous, current, 0.04f) || PhaseCrossed(previous, current, 0.54f);
+            switch (locomotion)
+            {
+                case LocomotionWalk:
+                    return WalkFootfallPhases;
+                case LocomotionRun:
+                    return RunFootfallPhases;
+                case LocomotionGuard:
+                    return GuardShuffleFootfallPhases;
+                default:
+                    return Array.Empty<float>();
+            }
+        }
+
+        private static bool PhaseCrossedFootfall(float[] phases, float previous, float current)
+        {
+            for (int i = 0; i < phases.Length; i++)
+            {
+                if (PhaseCrossed(previous, current, phases[i]))
+                    return true;
+            }
+
+            return false;
         }
 
         private static bool PhaseCrossed(float previous, float current, float mark)
@@ -712,9 +891,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return previous < mark || current >= mark;
         }
 
-        // #984: these three values are the anchors WhistleblowerEnemyAI.FootstepVolume maps
-        // onto vanilla's 0.6 walk / 0.9 sprint pair (WalkFootstepIntensity /
-        // RunFootstepIntensity there). Changing them changes footstep loudness too.
+        // #984: walk and run are the anchors WhistleblowerEnemyAI.FootstepVolume maps onto
+        // vanilla's 0.6 walk / 0.9 sprint pair (WalkFootstepIntensity / RunFootstepIntensity
+        // there); the guard shuffle's 0.45 clamps to the walking volume. Changing them changes
+        // footstep loudness too.
         private static float FootstepIntensity(int locomotion)
         {
             switch (locomotion)
@@ -723,11 +903,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                     return 1f;
                 case LocomotionWalk:
                     return 0.62f;
-                case LocomotionBoxForward:
-                case LocomotionBoxBackward:
-                case LocomotionBoxLeft:
-                case LocomotionBoxRight:
-                    return 0.45f;
+                case LocomotionGuard:
+                    return GuardShuffleFootstepIntensity;
                 default:
                     return 0f;
             }
@@ -749,7 +926,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return true;
 
             ResolveAnimator();
-            if (_animator == null || !ContractAssetLoader.WhistleblowerAnimationClipsReady)
+            if (_animator == null || !WhistleblowerVisualAssets.Ready)
                 return false;
             if (!gameObject.scene.IsValid())
                 return false;
@@ -767,63 +944,36 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _graph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
 
             _rootMixer = AnimationMixerPlayable.Create(_graph, 2);
-            _locomotionMixer = AnimationMixerPlayable.Create(_graph, LocomotionCount);
-            _actionMixer = AnimationMixerPlayable.Create(_graph, ActionCount);
-
-            _locomotionWeights = new float[LocomotionCount];
-            _locomotionPlayables = new AnimationClipPlayable[LocomotionCount];
-            _locomotionPlayables[LocomotionNervousIdle] = ConnectClip(_locomotionMixer, LocomotionNervousIdle, ContractAssetLoader.WhistleblowerNervousIdleClip, loop: true);
-            _locomotionPlayables[LocomotionCombatIdle] = ConnectClip(_locomotionMixer, LocomotionCombatIdle, ContractAssetLoader.WhistleblowerCombatIdleClip, loop: true);
-            _locomotionPlayables[LocomotionBreathingIdle] = ConnectClip(_locomotionMixer, LocomotionBreathingIdle, ContractAssetLoader.WhistleblowerBreathingIdleClip, loop: true);
-            _locomotionPlayables[LocomotionWalk] = ConnectClip(_locomotionMixer, LocomotionWalk, ContractAssetLoader.WhistleblowerWalkingClip, loop: true);
-            _locomotionPlayables[LocomotionRun] = ConnectClip(_locomotionMixer, LocomotionRun, ContractAssetLoader.WhistleblowerRunningClip, loop: true);
-            _locomotionPlayables[LocomotionBoxForward] = ConnectClip(_locomotionMixer, LocomotionBoxForward, ContractAssetLoader.WhistleblowerBoxingForwardClip, loop: true);
-            _locomotionPlayables[LocomotionBoxBackward] = ConnectClip(_locomotionMixer, LocomotionBoxBackward, ContractAssetLoader.WhistleblowerBoxingBackwardClip, loop: true);
-            _locomotionPlayables[LocomotionBoxLeft] = ConnectClip(_locomotionMixer, LocomotionBoxLeft, ContractAssetLoader.WhistleblowerBoxingLeftClip, loop: true);
-            _locomotionPlayables[LocomotionBoxRight] = ConnectClip(_locomotionMixer, LocomotionBoxRight, ContractAssetLoader.WhistleblowerBoxingRightClip, loop: true);
+            _locomotionMixer = AnimationMixerPlayable.Create(_graph, LocomotionStateCount);
+            _actionMixer = AnimationMixerPlayable.Create(_graph, ActionStateCount);
 
             // Locomotion playables are never restarted, so their rate is applied once
             // here. Action playables get theirs on every StartAction instead.
-            for (int i = 0; i < LocomotionCount; i++)
+            _locomotionWeights = new float[LocomotionStateCount];
+            _locomotionPlayables = new AnimationClipPlayable[LocomotionStateCount];
+            for (int i = 0; i < LocomotionStateCount; i++)
             {
-                if (_locomotionPlayables[i].IsValid())
-                    _locomotionPlayables[i].SetSpeed(LocomotionPlaybackRate(i));
+                _locomotionPlayables[i] = ConnectClip(
+                    _locomotionMixer, i, WhistleblowerVisualAssets.Clip(LocomotionStateClips[i]));
+                _locomotionPlayables[i].SetSpeed(LocomotionPlaybackRate(i));
             }
 
-            _actionClips = new[]
-            {
-                ContractAssetLoader.WhistleblowerPunchLeftClip,
-                ContractAssetLoader.WhistleblowerPunchRightClip,
-                ContractAssetLoader.WhistleblowerEvadeClip,
-                ContractAssetLoader.WhistleblowerHeadHitClip,
-                ContractAssetLoader.WhistleblowerBodyHitClip,
-                ContractAssetLoader.WhistleblowerRibHitClip,
-                ContractAssetLoader.WhistleblowerFallingDownClip,
-                ContractAssetLoader.WhistleblowerFallFlatClip,
-                ContractAssetLoader.WhistleblowerCrawlBackwardsClip,
-                ContractAssetLoader.WhistleblowerGetUpFrontClip,
-                ContractAssetLoader.WhistleblowerGetUpBackClip,
-                ContractAssetLoader.WhistleblowerStepBackClip,
-                ContractAssetLoader.WhistleblowerStumbleClip,
-                ContractAssetLoader.WhistleblowerDeathClip,
-            };
-
-            _actionPlayables = new AnimationClipPlayable[ActionCount];
-            for (int i = 0; i < ActionCount; i++)
-                _actionPlayables[i] = ConnectClip(_actionMixer, i, _actionClips[i], loop: i == ActionCrawl);
+            _actionPlayables = new AnimationClipPlayable[ActionStateCount];
+            for (int i = 0; i < ActionStateCount; i++)
+                _actionPlayables[i] = ConnectClip(_actionMixer, i, ActionClip(i));
 
             _graph.Connect(_locomotionMixer, 0, _rootMixer, 0);
             _graph.Connect(_actionMixer, 0, _rootMixer, 1);
             _rootMixer.SetInputWeight(0, 1f);
             _rootMixer.SetInputWeight(1, 0f);
-            _activeLocomotion = LocomotionNervousIdle;
+            _activeLocomotion = LocomotionIdle;
             _locomotionSelectedAt = Time.time;
             _idleCandidateSince = -1f;
             _hasMode = false;
             _strideLocomotion = _activeLocomotion;
             _strideScale = 1f;
             RefreshStrideModelScale();
-            for (int i = 0; i < LocomotionCount; i++)
+            for (int i = 0; i < LocomotionStateCount; i++)
                 _locomotionMixer.SetInputWeight(i, i == _activeLocomotion ? 1f : 0f);
             ClearActionWeights();
 
@@ -832,6 +982,14 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _graph.Play();
             _ready = true;
 
+            if (!_graphBindLogged)
+            {
+                _graphBindLogged = true;
+                ContractsBootstrap.Log?.LogInfo(
+                    $"[MoonContracts] Whistleblower animation graph bound {LocomotionStateCount + ActionStateCount} states " +
+                    $"({LocomotionStateCount} locomotion, {ActionStateCount} action) from {WhistleblowerVisualAssets.FileName}.");
+            }
+
             _hips = _animator.isHuman ? _animator.GetBoneTransform(HumanBodyBones.Hips) : null;
             EndDisplacementTracking();
             _lastRawHipOffset = _hips != null ? MeasureHipOffset() : Vector3.zero;
@@ -839,31 +997,34 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return true;
         }
 
-        // #983: DestroyGraph keeps the death lock, so a rebuilt graph must come back holding
-        // the pose he died in instead of standing the corpse up in a breathing idle. The
-        // death clip is parked on its last frame at full weight; nothing replays.
+        // DestroyGraph keeps the death lock, so a rebuilt graph comes back holding the pose he
+        // died in instead of standing the corpse up in an idle: the slot and clip time the
+        // death parks on, at full weight; nothing replays.
         private void RestoreDeathPose()
         {
             if (!_deathLocked
-                || ActionDeath >= _actionPlayables.Length
-                || !_actionPlayables[ActionDeath].IsValid())
+                || _deathParkAction < 0
+                || _deathParkAction >= _actionPlayables.Length
+                || !_actionPlayables[_deathParkAction].IsValid())
                 return;
 
             _previousAction = -1;
-            _activeAction = ActionDeath;
+            _activeAction = _deathParkAction;
             _actionSwitchedAt = Time.time;
             _actionStartedAt = Time.time;
+            _actionFadeFrom = 1f;
+            _deathFadeSlope = 0f;
             _actionDuration = 999f;
 
-            AnimationClipPlayable playable = _actionPlayables[ActionDeath];
+            AnimationClipPlayable playable = _actionPlayables[_deathParkAction];
             playable.SetDone(false);
-            playable.SetTime(Mathf.Max(0f, DurationFor(ActionClip(ActionDeath), 1f) - 0.02f));
+            playable.SetTime(_deathParkTime);
             playable.SetSpeed(0f);
             playable.Play();
             UpdateActionWeights(force: true);
         }
 
-        private AnimationClipPlayable ConnectClip(AnimationMixerPlayable mixer, int input, AnimationClip clip, bool loop)
+        private AnimationClipPlayable ConnectClip(AnimationMixerPlayable mixer, int input, AnimationClip clip)
         {
             var playable = AnimationClipPlayable.Create(_graph, clip);
             playable.SetApplyFootIK(false);
@@ -875,7 +1036,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             playable.SetDuration(double.MaxValue);
             playable.SetTime(0);
             playable.SetSpeed(1);
-            _ = loop;
 
             _graph.Connect(playable, 0, mixer, input);
             mixer.SetInputWeight(input, 0f);
@@ -933,70 +1093,51 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             WhistleblowerAnimationMode mode,
             bool dead)
         {
+            // A dead body keeps the locomotion clip it had: the death's action layer covers it,
+            // and a switch under the death's blend would jolt the pose.
             if (dead)
-                return LocomotionBreathingIdle;
+                return _activeLocomotion >= 0 ? _activeLocomotion : LocomotionIdle;
 
             switch (mode)
             {
                 case WhistleblowerAnimationMode.Hiding:
                     // #765: he roams before discovery, so hiding has a walk.
-                    return normalizedSpeed > LocomotionMoveThreshold ? LocomotionWalk : LocomotionNervousIdle;
+                    return normalizedSpeed > LocomotionMoveThreshold ? LocomotionWalk : LocomotionIdle;
                 case WhistleblowerAnimationMode.Custody:
-                    // #963 S14 U1, decision 6: a man being marched out walks, and stands nervous
+                    // #963 S14 U1, decision 6: a man being marched out walks, and stands idle
                     // when his escort stops. Same branch as hiding on purpose; a bound-hands clip
-                    // is a later, purely additive change (one locomotion slot, one ConnectClip).
-                    return normalizedSpeed > LocomotionMoveThreshold ? LocomotionWalk : LocomotionNervousIdle;
+                    // is a later, purely additive change (one locomotion slot, one clip).
+                    return normalizedSpeed > LocomotionMoveThreshold ? LocomotionWalk : LocomotionIdle;
                 case WhistleblowerAnimationMode.Escape:
-                    return normalizedSpeed > LocomotionMoveThreshold ? LocomotionRun : LocomotionNervousIdle;
+                    return normalizedSpeed > LocomotionMoveThreshold ? LocomotionRun : LocomotionIdle;
                 case WhistleblowerAnimationMode.LastStand:
                     if (normalizedSpeed <= LocomotionMoveThreshold)
-                        return LocomotionBreathingIdle;
-                    // The final stand closes at 5 m/s; a capped walk cycle cannot
-                    // cover that distance without skating.
-                    return worldVelocity.magnitude >= AdvanceRunSpeed ? LocomotionRun : LocomotionWalk;
+                        return LocomotionGuard;
+                    // The final stand closes at 5 m/s; a capped walk cycle cannot cover that
+                    // distance without skating.
+                    if (worldVelocity.magnitude >= AdvanceRunSpeed)
+                        return LocomotionRun;
+                    // A sidestep or backstep holds the guard.
+                    return MovesForward(worldVelocity) ? LocomotionWalk : LocomotionGuard;
                 case WhistleblowerAnimationMode.Cornered:
                     if (normalizedSpeed <= LocomotionMoveThreshold || worldVelocity.sqrMagnitude <= 0.01f)
-                        // Existing nervous idle until a frightened guard is authored.
-                        return LocomotionNervousIdle;
+                        return LocomotionGuard;
 
-                    Vector3 local = transform.InverseTransformDirection(worldVelocity.normalized);
-                    // #765: an advance on the target is a walk; the shuffle only covers
-                    // the short in-range bursts it was measured for.
-                    if (worldVelocity.magnitude >= AdvanceLocomotionSpeed && local.z > 0.5f)
+                    // An advance on the target is a walk, or a run once it is fast.
+                    if (worldVelocity.magnitude >= AdvanceLocomotionSpeed && MovesForward(worldVelocity))
                         return worldVelocity.magnitude >= AdvanceRunSpeed ? LocomotionRun : LocomotionWalk;
-                    return PickBoxingLocomotion(local);
+                    // The vanilla rig has no shuffle clips, so every other in-range burst holds
+                    // the guard.
+                    return LocomotionGuard;
                 default:
-                    return LocomotionNervousIdle;
+                    return LocomotionIdle;
             }
         }
 
-        private int PickBoxingLocomotion(Vector3 local)
+        // Ground velocity within 60 degrees of his facing.
+        private bool MovesForward(Vector3 worldVelocity)
         {
-            float lateral = Mathf.Abs(local.x);
-            float forward = Mathf.Abs(local.z);
-
-            bool useLateral;
-            if (_activeLocomotion == LocomotionBoxLeft || _activeLocomotion == LocomotionBoxRight)
-                useLateral = forward <= lateral * BoxingAxisMargin;
-            else if (_activeLocomotion == LocomotionBoxForward || _activeLocomotion == LocomotionBoxBackward)
-                useLateral = lateral > forward * BoxingAxisMargin;
-            else
-                useLateral = lateral > forward;
-
-            // Near the axis the sign is noise, so a shuffle already on this axis holds
-            // its direction until the component is unambiguous.
-            if (useLateral)
-            {
-                if ((_activeLocomotion == LocomotionBoxLeft || _activeLocomotion == LocomotionBoxRight)
-                    && lateral < BoxingSignFlipThreshold)
-                    return _activeLocomotion;
-                return local.x < 0f ? LocomotionBoxLeft : LocomotionBoxRight;
-            }
-
-            if ((_activeLocomotion == LocomotionBoxForward || _activeLocomotion == LocomotionBoxBackward)
-                && forward < BoxingSignFlipThreshold)
-                return _activeLocomotion;
-            return local.z < 0f ? LocomotionBoxBackward : LocomotionBoxForward;
+            return transform.InverseTransformDirection(worldVelocity.normalized).z > 0.5f;
         }
 
         private void PlaySingle(int action)
@@ -1008,10 +1149,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
             _actionSequence = Array.Empty<int>();
             _sequenceCursor = 0;
-            StartAction(action, DurationFor(ActionClip(action), 0.7f) / ActionPlaybackRate(action), lockAction: false);
+            StartAction(action, ActionDuration(action), lockAction: false);
         }
 
-        private void PlaySequence(params int[] actions)
+        private void PlaySequence(int[] actions)
         {
             if (_deathLocked || actions == null || actions.Length == 0)
                 return;
@@ -1025,6 +1166,44 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             StartSequenceAction();
         }
 
+        // A late graph or a new observer joins the existing timeline. Both hit
+        // directions use the same seated fall with the clips currently available.
+        internal void ResumeKnockdown(float elapsed)
+        {
+            if (!IsReady || _deathLocked || IsKnockdownPlaying || elapsed >= KnockdownDuration(true))
+                return;
+            elapsed = Mathf.Max(0f, elapsed);
+            _actionSequence = KnockdownSequence;
+            _sequenceCursor = 0;
+            while (elapsed >= ActionDuration(_actionSequence[_sequenceCursor]))
+            {
+                elapsed -= ActionDuration(_actionSequence[_sequenceCursor]);
+                if (++_sequenceCursor == _actionSequence.Length)
+                {
+                    _actionSequence = Array.Empty<int>();
+                    _sequenceCursor = 0;
+                    return;
+                }
+            }
+            StartSequenceAction();
+            _actionStartedAt -= elapsed;
+            var playable = _actionPlayables[_activeAction];
+            if (_activeAction == ActionFall)
+            {
+                // The fall uses a different rate while his knees drop.
+                float start = ActionStartTime(ActionFall);
+                float rate = -ReversedGetUpSpeed(start);
+                float before = (start - KneeDropEnd) / rate;
+                float knee = (KneeDropEnd - KneeDropStart) / KneeDropRate;
+                playable.SetTime(elapsed <= before ? start - elapsed * rate
+                    : elapsed <= before + knee ? KneeDropEnd - (elapsed - before) * KneeDropRate
+                    : KneeDropStart - (elapsed - before - knee) * rate);
+            }
+            else
+                playable.SetTime(ActionStartTime(_activeAction) + elapsed * ActionPlaybackRate(_activeAction));
+            UpdateActionWeights(force: true);
+        }
+
         private void StartSequenceAction()
         {
             if (_sequenceCursor < 0 || _sequenceCursor >= _actionSequence.Length)
@@ -1036,35 +1215,60 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
 
             int action = _actionSequence[_sequenceCursor];
-            float duration = action == ActionCrawl
-                ? CrawlDuration()
-                : DurationFor(ActionClip(action), 1f) / ActionPlaybackRate(action);
-            StartAction(action, duration, lockAction: false);
+            StartAction(action, ActionDuration(action), lockAction: false);
         }
 
         private void PlayDeath()
         {
-            // Dying mid-knockdown must not snap him upright into the standing death
-            // clip: freeze the fall/crawl pose he is already in instead.
-            bool downed = IsKnockdownPlaying
-                && (_activeAction == ActionFallFront
-                    || _activeAction == ActionFallBack
-                    || _activeAction == ActionCrawl);
+            // He dies once: a second report (the dead flag and KillEnemy both send one) keeps
+            // the pose he died in.
+            if (_deathLocked)
+                return;
+
+            // The rate the action layer's weight is changing at now, for the death's blend.
+            const float slopeProbe = 0.01f;
+            _deathFadeSlope = 0f;
+            if (_activeAction >= 0)
+            {
+                float elapsed = Time.time - _actionStartedAt;
+                _deathFadeSlope = (ActionWeight(elapsed) - ActionWeight(elapsed - slopeProbe)) / slopeProbe;
+            }
+
+            bool knockdown = IsKnockdownPlaying && _activeAction >= 0;
             _actionSequence = Array.Empty<int>();
             _sequenceCursor = 0;
 
-            if (downed && _activeAction >= 0 && _activeAction < _actionPlayables.Length)
+            // A death in the knockdown starts from the pose he is in instead of standing him up
+            // into the Die clip. The crawl freezes; the fall and the get-up run their GetUp clip
+            // backward under the fall's speed rule (ReversedGetUpSpeed) down onto his back, and
+            // park on its first frame. The action layer blends to full weight from the weight it
+            // shows now, so a death in the get-up's fade-out turns back from the blended pose.
+            if (knockdown && _actionPlayables[_activeAction].IsValid())
             {
+                AnimationClipPlayable playable = _actionPlayables[_activeAction];
                 _deathLocked = true;
                 _displacementPushing = false;
-                AnimationClipPlayable playable = _actionPlayables[_activeAction];
-                if (playable.IsValid())
+                _actionFadeFrom = _rootMixer.GetInputWeight(1);
+                _actionStartedAt = Time.time;
+                _deathParkAction = _activeAction;
+                if (_activeAction == ActionCrawl)
+                {
                     playable.SetSpeed(0);
+                    _deathParkTime = (float)playable.GetTime();
+                }
+                else
+                {
+                    playable.SetSpeed(ReversedGetUpSpeed(playable.GetTime()));
+                    _deathParkTime = 0f;
+                }
+
                 UpdateActionWeights(force: true);
                 return;
             }
 
             StartAction(ActionDeath, 999f, lockAction: true);
+            _deathParkAction = ActionDeath;
+            _deathParkTime = Mathf.Max(0f, ActionLength(ActionDeath) - LastFrameMargin);
         }
 
         private void StartAction(int index, float duration, bool lockAction)
@@ -1072,8 +1276,20 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (!EnsureGraph() || index < 0 || index >= _actionPlayables.Length)
                 return;
 
-            _previousAction = _activeAction;
-            _actionSwitchedAt = Time.time;
+            // A restart of the playing slot (the three hits all play Hurt) never cross-fades into
+            // itself: the slot keeps its mixer weight, a cross-fade from another slot runs on, and
+            // a looping clip keeps its time and rate (Hurt plays on, or holds its end; Update), so
+            // only the action window starts again.
+            bool restart = index == _activeAction;
+            // A step that follows a full-weight action stays at full weight; anything else fades
+            // in from the weight the action layer shows now.
+            _actionFadeFrom = _rootMixer.GetInputWeight(1);
+            if (!restart)
+            {
+                _previousAction = _activeAction;
+                _actionSwitchedAt = Time.time;
+            }
+
             _activeAction = index;
             _deathLocked = lockAction;
             _actionStartedAt = Time.time;
@@ -1084,10 +1300,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (playable.IsValid())
             {
                 playable.SetDone(false);
-                playable.SetTime(0);
-                // Re-setting the rate here also un-freezes a playable that PlayDeath
-                // previously parked at speed 0.
-                playable.SetSpeed(ActionPlaybackRate(index));
+                if (!restart || !playable.GetAnimationClip().isLooping)
+                {
+                    playable.SetTime(ActionStartTime(index));
+                    // Re-setting the rate here also un-freezes a playable that was parked at speed 0.
+                    playable.SetSpeed(ActionPlaybackRate(index));
+                }
+
                 playable.Play();
             }
 
@@ -1112,6 +1331,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             {
                 if (_actionSequence.Length > 0 && _sequenceCursor + 1 < _actionSequence.Length)
                 {
+                    // The finished step holds the pose it stopped on while the next one
+                    // cross-fades in, instead of playing on past it.
+                    AnimationClipPlayable finished = _actionPlayables[_activeAction];
+                    if (finished.IsValid())
+                    {
+                        finished.SetTime(ActionStopTime(_activeAction));
+                        finished.SetSpeed(0);
+                    }
+
                     _sequenceCursor++;
                     StartSequenceAction();
                     return;
@@ -1124,21 +1352,23 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             }
 
-            float weight;
-            if (_deathLocked)
+            // A GetUp clip playing backward follows the fall's speed rule; a death that runs it
+            // parks on its first frame.
+            AnimationClipPlayable playing = _actionPlayables[_activeAction];
+            if (playing.IsValid() && playing.GetSpeed() < 0d)
             {
-                weight = 1f;
+                if (_deathLocked && playing.GetTime() <= 0d)
+                {
+                    playing.SetTime(0);
+                    playing.SetSpeed(0);
+                }
+                else
+                {
+                    playing.SetSpeed(ReversedGetUpSpeed(playing.GetTime()));
+                }
             }
-            else
-            {
-                float fadeIn = Mathf.Clamp01(elapsed / ActionFadeIn);
-                bool hasFollowingAction = _actionSequence.Length > 0
-                    && _sequenceCursor + 1 < _actionSequence.Length;
-                float fadeOut = hasFollowingAction
-                    ? 1f
-                    : Mathf.Clamp01((_actionDuration - elapsed) / FadeOutFor(_activeAction));
-                weight = Mathf.Min(fadeIn, fadeOut);
-            }
+
+            float weight = _deathLocked ? DeathWeight(elapsed) : ActionWeight(elapsed);
 
             _rootMixer.SetInputWeight(0, 1f - weight);
             _rootMixer.SetInputWeight(1, weight);
@@ -1146,7 +1376,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             // Cross-fade inside the action mixer so sequence steps (fall -> crawl ->
             // get up) and interrupting one-shots blend instead of snapping.
             float crossFade = _previousAction >= 0
-                ? Mathf.Clamp01((Time.time - _actionSwitchedAt) / ActionCrossFade)
+                ? Mathf.Clamp01((Time.time - _actionSwitchedAt) / CrossFadeFor(_activeAction))
                 : 1f;
             for (int i = 0; i < _actionPlayables.Length; i++)
             {
@@ -1161,27 +1391,56 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 _previousAction = -1;
         }
 
+        // The playing action's weight `elapsed` seconds in: it fades in from the weight the
+        // action layer showed when it started and fades out at its end unless a sequence step
+        // follows.
+        private float ActionWeight(float elapsed)
+        {
+            float fadeIn = Mathf.Clamp01(_actionFadeFrom + elapsed / FadeInFor(_activeAction));
+            bool hasFollowingAction = _actionSequence.Length > 0
+                && _sequenceCursor + 1 < _actionSequence.Length;
+            float fadeOut = hasFollowingAction
+                ? 1f
+                : Mathf.Clamp01((_actionDuration - elapsed) / FadeOutFor(_activeAction));
+            return Mathf.Min(fadeIn, fadeOut);
+        }
+
+        // A death's weight `elapsed` seconds in: a cubic from the weight and slope the action
+        // layer had when he died to full weight, level, at DeathBlendDuration. A death in a
+        // fade-out dips on a little before it turns.
+        private float DeathWeight(float elapsed)
+        {
+            float u = Mathf.Clamp01(elapsed / DeathBlendDuration);
+            float u2 = u * u;
+            float u3 = u2 * u;
+            return Mathf.Clamp01((2f * u3 - 3f * u2 + 1f) * _actionFadeFrom
+                + (u3 - 2f * u2 + u) * DeathBlendDuration * _deathFadeSlope
+                + (3f * u2 - 2f * u3));
+        }
+
         private void ClearActionWeights()
         {
             if (!_actionMixer.IsValid())
                 return;
 
-            for (int i = 0; i < ActionCount; i++)
+            for (int i = 0; i < ActionStateCount; i++)
                 _actionMixer.SetInputWeight(i, 0f);
         }
 
-        private AnimationClip ActionClip(int index)
+        // The loader's clip for an action slot; null until WhistleblowerVisualAssets is Ready,
+        // which is also the only state the graph is ever built in.
+        private static AnimationClip ActionClip(int index)
         {
-            return index >= 0 && index < _actionClips.Length
-                ? _actionClips[index]
+            return index >= 0 && index < ActionStateClips.Length
+                ? WhistleblowerVisualAssets.Clip(ActionStateClips[index])
                 : null;
         }
 
-        private static float DurationFor(AnimationClip clip, float fallback)
+        // The length of an action slot's clip; its shipped length before the clips load.
+        private static float ActionLength(int index)
         {
-            return clip != null && clip.length > 0.05f
-                ? clip.length
-                : fallback;
+            AnimationClip clip = ActionClip(index);
+            return clip != null && clip.length > 0.05f ? clip.length : ActionClipLengths[index];
         }
 
         private void ResolveAnimator()
@@ -1200,11 +1459,12 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _activeAction = -1;
             _previousAction = -1;
             _lastLocomotionPhase = -1f;
+            _guardShuffleTime = 0f;
             _actionSequence = Array.Empty<int>();
             _sequenceCursor = 0;
-            // #983: _deathLocked is deliberately kept. A graph rebuild after he died (a
-            // disable/enable, a late Configure) used to clear the lock and replay the death
-            // clip from the top, standing a corpse up to fall over again.
+            // The death lock and its park slot and time stay: a graph rebuild after he died (a
+            // disable/enable, a late Configure) restores the pose he died in (RestoreDeathPose)
+            // instead of replaying a death that stands the corpse up.
             _idleCandidateSince = -1f;
             _hasMode = false;
             _strideLocomotion = -1;
@@ -1216,7 +1476,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _locomotionWeights = Array.Empty<float>();
             _actionPlayables = Array.Empty<AnimationClipPlayable>();
             _locomotionPlayables = Array.Empty<AnimationClipPlayable>();
-            _actionClips = Array.Empty<AnimationClip>();
 
             if (_animator != null && _savedController != null && _animator.runtimeAnimatorController == null)
                 _animator.runtimeAnimatorController = _savedController;

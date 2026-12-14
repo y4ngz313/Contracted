@@ -18,6 +18,8 @@ namespace Y4NGZCompany.Contracts.Payload
         private const float JoltIntensityReference = 0.36f;
         private const float NoisePositionAmplitude = 0.012f;
         private const float NoiseRotationAmplitude = 1.15f;
+        // #1702: how fast the owner's cosmetic hop lift eases out once its prediction ends.
+        private const float OwnerLiftDecaySeconds = 0.08f;
 
         private Transform _visual;
         private Vector3 _baseLocalPosition;
@@ -37,12 +39,21 @@ namespace Y4NGZCompany.Contracts.Payload
         private bool _joltLogged;
         private float _noiseSeed;
         private float _nextJoltSfxAt;
+        private PayloadCartController _controller;
+        // #1702: the owner pusher's own jump on the visual, ahead of the replicated root
+        // (PayloadCartController.TryGetOwnerHopLift). Root-local up only, like the rest of the
+        // vertical term; 0 on every peer but a client who is pushing and jumping.
+        private float _ownerLift;
 
         private void Awake()
         {
             _noiseSeed = Random.value * 100f;
+            _controller = GetComponent<PayloadCartController>();
             RefreshVisualRoot();
         }
+
+        /// <summary>#1702: drops any cosmetic hop lift at once (a new hold, a despawn).</summary>
+        internal void ResetOwnerLift() => _ownerLift = 0f;
 
         internal void RefreshVisualRoot()
         {
@@ -100,7 +111,9 @@ namespace Y4NGZCompany.Contracts.Payload
             float groundPitch = 0f;
             float groundRoll = 0f;
             float verticalTarget = 0f;
-            if (PayloadCartGroundSampler.TrySampleCartGround(transform, _groundSampleState, out PayloadCartGroundSampler.GroundSample sample))
+            // A15-F7: skip 4x per-frame ground raycasts on parked carts; a stationary cart cannot jolt over a step.
+            if ((instantSpeed >= 0.05f || _smoothedSpeed >= 0.05f)
+                && PayloadCartGroundSampler.TrySampleCartGround(transform, _groundSampleState, out PayloadCartGroundSampler.GroundSample sample))
             {
                 // The server now tilts and grounds the root collider. Only cosmetic rock/noise belongs here.
                 groundPitch = groundRoll = verticalTarget = 0f;
@@ -131,7 +144,16 @@ namespace Y4NGZCompany.Contracts.Payload
             float noiseYaw = Noise(_noiseSeed + 41f, Time.time * 11.9f) * NoiseRotationAmplitude * speed01 * 0.65f;
             float noiseRoll = Noise(_noiseSeed + 53f, Time.time * 19.4f) * NoiseRotationAmplitude * speed01;
 
-            _visual.localPosition = _baseLocalPosition + Vector3.up * (_verticalOffset + noiseY) + Vector3.right * noiseX;
+            // #1702: exact while the owner's hop runs, so the visual tracks his jump and the lift
+            // shrinks as the replicated root catches up; afterwards it eases out instead of snapping.
+            if (_controller != null && _controller.TryGetOwnerHopLift(out float ownerLift))
+                _ownerLift = ownerLift;
+            else if (_ownerLift != 0f)
+            {
+                _ownerLift *= Mathf.Exp(-dt / OwnerLiftDecaySeconds);
+                if (_ownerLift < 0.001f) _ownerLift = 0f;
+            }
+            _visual.localPosition = _baseLocalPosition + Vector3.up * (_verticalOffset + noiseY + _ownerLift) + Vector3.right * noiseX;
             Quaternion groundBaseRotation = Quaternion.Euler(-groundPitch, 0f, groundRoll);
             Quaternion offsetRotation = Quaternion.Euler(_rockPitch + noisePitch, noiseYaw, noiseRoll);
             _visual.localRotation = _baseLocalRotation * groundBaseRotation * offsetRotation;

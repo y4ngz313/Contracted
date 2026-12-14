@@ -8,8 +8,8 @@ namespace Y4NGZCompany.Contracts._Shared
     /// </summary>
     public enum ContractProgressionEventKind
     {
-        DefuseCorrectWire = 1,
-        DefuseCorrectCode = 2,
+        // Ids 1 and 2 (the native Defuse wire and code credits, removed in #1702) are retired
+        // and must never be reused: a consumer that still names them must not read a new kind.
         PayloadPilotSeconds = 3,
         WhistleblowerSighted = 4,
         WhistleblowerNeutralized = 5,
@@ -72,6 +72,14 @@ namespace Y4NGZCompany.Contracts._Shared
         // (Toy Store's mask statues) cannot credit the same step twice.
         SideObjectiveStepCompleted = 30,
         SideObjectiveCompleted = 31,
-        SideObjectiveRewardClaimed = 32
+        SideObjectiveRewardClaimed = 32,
+        // A contract's xp reward: crew-wide reward XP with the amount in Count, one copy per participant so every
+        // participant is credited, every copy CrewWide. Not an act, so the report gives it no line; Y4NGZUpgrades
+        // pays it by this member's name.
+        ContractRewardXp = 33,
+        // The host left this round's Survey beacons in the ship. A crew fact, not an act or a credit: the
+        // report gives it no line and Y4NGZUpgrades pays nothing for it. It rides this channel for the
+        // once-per-peer tip, the clients' in-ship state and the round-keyed replay to a joining client.
+        SurveyBeaconsInShip = 34
     }
 }

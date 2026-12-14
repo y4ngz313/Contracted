@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
@@ -13,18 +13,21 @@ using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts.BlackoutAudit;
 using Y4NGZCompany.Contracts.ShadowRaid;
+using Y4NGZCompany.Contracts.Survey;
 using Y4NGZCompany.Contracts.Lgu;
 using Y4NGZCompany.Contracts.ObjectiveHints;
+using Y4NGZCompany.Contracts.PestControl;
 using Y4NGZCompany.Escalations.BlacksiteRetrieval;
 using Y4NGZCompany.Escalations._Shared;
 using Y4NGZCompany.Facility.Interior;
 using Y4NGZCompany.Experience.UITheme;
 using Y4NGZCompany.Core.Compatibility;
 using Y4NGZCore.Modules.Monitor;
+using Y4NGZCore.Diagnostics;
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
-    /// #802. Hands the destination's Contracted-assigned contract to Lategame Upgrades so LGU
+    /// Hands the destination's Contracted-assigned contract to Lategame Upgrades so LGU
     /// spawns and plays it.
     ///
     /// The apply has to land before the floor generates: LGU's map objects spawn during
@@ -57,7 +60,7 @@ namespace Y4NGZCompany.Contracts._Shared
         private static string _ownedType;
 
         /// <summary>
-        /// #803. The fixed Contracted-to-LGU contract-type mapping, with no seam and no side
+        /// The fixed Contracted-to-LGU contract-type mapping, with no seam and no side
         /// effects, so the selection pool can ask it once per candidate. The five strings are
         /// spelled exactly as LGU spells them in <c>CommandParser.contracts</c>; anything else
         /// LGU silently ignores. Null means "not LGU-backed".
@@ -81,26 +84,32 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
-        /// <summary>#803. True when Lategame Upgrades, not Contracted, owns this contract's
-        /// spawning and play. #804 and #805 branch on it.</summary>
+        /// <summary>True when Lategame Upgrades, not Contracted, owns this contract's
+        /// spawning and play.</summary>
         internal static bool IsLguBacked(MoonContractType contract) => LguTypeStringFor(contract) != null;
 
         /// <summary>
-        /// #803. The runtime capability a contract needs before it can roll. Only the LGU-backed
+        /// The runtime capability a contract needs before it can roll. Only the LGU-backed
         /// directives have one: Lategame Upgrades must be chainloaded, its members must have
         /// resolved, and it must still offer that contract type - LGU deletes disabled types
         /// from its own list, so a host who turned Exorcism off in LGU never sees it here
-        /// either. Native Defuse is temporarily unavailable (#992).
+        /// either.
         ///
-        /// #804: this is the single answer. The eligibility gate in <c>MoonContractState</c> and
-        /// the Defuse balance audit line both call it; they used to carry a copy each, and two
-        /// copies of a three-clause availability rule is one copy too many.
+        /// This is the single answer. The eligibility gate in <c>MoonContractState</c>
+        /// calls it instead of carrying its own copy; two copies of a three-clause availability
+        /// rule is one copy too many.
         /// </summary>
         internal static bool IsContractCapabilityAvailable(MoonContractType contract)
         {
-            // #992: keep the implementation and tuning, but suspend all native assignments.
-            if (contract == MoonContractType.Defuse)
-                return false;
+            // A1-F1: if Whistleblower registration ran at startup and failed (missing/invalid bundle),
+            // do not roll Whistleblower onto moons where the witness can never spawn. When registration
+            // was never invoked (e.g. headless table tests), leave eligibility open.
+            if (contract == MoonContractType.Whistleblower)
+            {
+                return !Y4NGZCompany.Contracts.Whistleblower.WhistleblowerEnemyRegistry.RegistrationAttempted
+                    || (Y4NGZCompany.Contracts.Whistleblower.WhistleblowerEnemyRegistry.Registered
+                        && Y4NGZCompany.Contracts.Whistleblower.WhistleblowerEnemyRegistry.EnemyType != null);
+            }
 
             string lguType = LguTypeStringFor(contract);
             if (lguType == null)
@@ -306,14 +315,20 @@ namespace Y4NGZCompany.Contracts._Shared
                 new[] { typeof(NetworkObjectReference) });
         }
 
-        private static bool Prefix(NetworkObjectReference grabbedObject)
+        private static bool Prefix(PlayerControllerB __instance, NetworkObjectReference grabbedObject)
         {
             NetworkObjectReference reference = grabbedObject;
             if (!reference.TryGet(out NetworkObject networkObject) || networkObject == null)
                 return true;
             BreachHardDriveItem drive = networkObject.GetComponent<BreachHardDriveItem>();
-            return drive == null
-                || drive.SoldierCarrierNetworkId == 0UL && !drive.Extracted;
+            if (drive == null || (drive.SoldierCarrierNetworkId == 0UL && !drive.Extracted))
+                return true;
+
+            // Reject the grab cleanly on the server so the requesting client does not wait on
+            // GrabObjectClientRpc (same protocol contract as FuelChuteGrabPatch).
+            if (__instance != null && __instance.IsServer)
+                __instance.GrabObjectClientRpc(false, grabbedObject);
+            return false;
         }
     }
 
@@ -324,14 +339,33 @@ namespace Y4NGZCompany.Contracts._Shared
         [HarmonyPostfix]
         private static void SetShipReadyToLand_Postfix()
         {
-            // #1203: before the reset, so the preview's saved ledger is handed back and then
+            // First, so a later call that throws cannot leave the days-left popup held until its 60 s bound.
+            MoonContractDaysLeftDelayPatch.ReleaseShipReadyHold();
+            // Before the reset, so the preview's saved ledger is handed back and then
             // cleared with the rest of the round rather than restored over the new one.
             PerformanceReportPreview.CloseIfOpen("ship ready to land");
             MoonContractRoundStats.Reset("ship ready to land");
             MoonContractState.ResetRunState();
-            // New orbit: release the previous route's contract lock and roll a
-            // fresh assignment table for the day.
-            MoonContractState.RefreshAssignments("ship ready to land", force: true, clearLocks: true);
+            // New orbit: release the previous route's contract lock and roll a fresh assignment
+            // table after a real moon landing. Returning from a moon without a day clock
+            // (The Company / 71-Gordion, 0 days elapsed) keeps the existing table instead of
+            // letting crews re-roll contracts for free (B4-F1).
+            SelectableLevel previousLevel = StartOfRound.Instance?.currentLevel;
+            bool returningFromNoTimeMoon = previousLevel != null && !previousLevel.planetHasTime;
+            MoonContractState.RefreshAssignments(
+                returningFromNoTimeMoon ? "ship ready to land (no-time moon)" : "ship ready to land",
+                force: !returningFromNoTimeMoon,
+                clearLocks: !returningFromNoTimeMoon);
+            // The round's report moment has passed: a contract outcome no report retry settled is settled
+            // here, before the teardown below forgets whether a retry died with its HUD.
+            MoonContractRoundEndState.SettleReportLeftPending();
+            // Back in orbit is the other quiet moment to warm the report's sprites.
+            // Every peer reaches this; a report whose retry died with its HUD is torn down first
+            // so it cannot hold the prewarm off. A live retry is left to close its own report.
+            // Vanilla calls this while the XP hand-off may still show the report; the card
+            // keeps it through EndXp's Hide, and the next clear drops it (the next Fill at the latest).
+            MoonContractRoundEndState.AbandonPerformanceReport("ship ready to land", stopLiveRetry: false, keepHandOff: true);
+            ContractPerformanceReportUi.StartSpritePrewarm("ship ready to land");
         }
 
         [HarmonyPatch("ChangeLevel")]
@@ -344,7 +378,12 @@ namespace Y4NGZCompany.Contracts._Shared
             // AttemptRoute, so landing reads the same contract the player saw.
             SelectableLevel destination = StartOfRound.Instance?.currentLevel;
             if (destination != null)
+            {
                 MoonContractState.LockContractForLevelId(destination.levelID, "level route changed");
+                // B6-F20: play a subtle confirmation cue when routing to a moon with an active contract.
+                if (MoonContractState.GetCurrentContract() != MoonContractType.None)
+                    ContractHudAudio.Play(ContractHudAudioKind.Arrival);
+            }
             // Refresh only: keeps LGU's terminal commands honest in orbit, but does not arm the
             // retry - StartGame is the authoritative apply, and the assignment is idempotent so
             // browsing moons costs no LGU save writes.
@@ -353,23 +392,32 @@ namespace Y4NGZCompany.Contracts._Shared
 
         [HarmonyPatch("StartGame")]
         [HarmonyPrefix]
-        private static void StartGame_Prefix()
+        private static void StartGame_Prefix(StartOfRound __instance)
         {
+            // First, so a later call that throws cannot leave the days-left popup held until its 60 s bound.
+            MoonContractDaysLeftDelayPatch.ReleaseShipReadyHold();
             PerformanceReportPreview.CloseIfOpen("start game");
             MoonContractRoundStats.Reset("start game");
+            // The round-setup debug forces belong to this landing before its contract is primed.
+            if (__instance.inShipPhase)
+            {
+                MoonContractState.NoteForcedContractLandingStarted();
+                MoonEscalationState.NoteDebugForceLandingStarted();
+            }
             MoonContractLguBridge.ApplyCurrentContractToLGU("start game");
             MoonContractState.PrimeCurrentContractForRound();
             MoonContractRoundEndState.CaptureRoundStartContractSnapshot("start game");
-            // #451: nothing from the previous round's presentation may survive into
+            // Nothing from the previous round's presentation may survive into
             // this one. Idempotent — the discard path inside the snapshot capture
             // normally covers it, but a landing is the last point at which a stuck
             // HUD is still recoverable without a restart.
             ContractPerformanceReportUi.ForceRestoreRoundEndHudSuppression("start game");
             // Absolute last resort: a takeover interrupted by a scene change can
             // leave claims behind too. Landing is takeover-free by construction, so
-            // anything the registry still holds here is a leak, and one log line
-            // proves whether there was one.
-            // #610: a capability question, not a feature question. "Is anything at least as
+            // anything the registry still holds here is a leak, except a HUD theme's
+            // own stock claims (their live attachment releases them, so
+            // ForceRestoreAll keeps them), and one log line proves whether there was one.
+            // A capability question, not a feature question. "Is anything at least as
             // important as a monitor takeover on screen right now" is answerable by Core with
             // no reference to the takeover's assembly, and reads false in a profile that does
             // not ship one — which is the right answer, not merely a safe one.
@@ -377,20 +425,42 @@ namespace Y4NGZCompany.Contracts._Shared
                 HudSuppressionRegistry.ForceRestoreAll("start game");
         }
 
+        // The crew is fired and a new run begins, so a queued days-left popup is dropped. This runs on every
+        // peer, twice on the host (the send and the local execute); the cancel is idempotent.
+        [HarmonyPatch(nameof(StartOfRound.FirePlayersAfterDeadlineClientRpc))]
+        [HarmonyPostfix]
+        private static void FirePlayersAfterDeadlineClientRpc_Postfix() => MoonContractDaysLeftDelayPatch.CancelPendingReplay("players fired");
+
+        // A new StartOfRound is a new session on this peer (host, join, rejoin after its own disconnect):
+        // a ship-ready hold from the last lobby must not hold a popup call in this one.
+        [HarmonyPatch("Awake")]
+        [HarmonyPrefix]
+        private static void Awake_Prefix() => MoonContractDaysLeftDelayPatch.ForgetShipReadyHold();
+
         [HarmonyPatch("ShipLeave")]
         [HarmonyPostfix]
         private static void ShipLeave_Postfix()
         {
+            // First, so a failure later in this postfix cannot leave the escalation force's
+            // round-ended latch unset.
+            MoonEscalationState.NoteDebugForceShipLeft();
             PerformanceReportPreview.CloseIfOpen("ship leave");
             MoonContractRoundEndState.CaptureCurrentOutcomeIfMissing("ship leave");
-            // #540: the outcome above is captured first, so the round is already decided by the
+            // B6-F20: audible warning cue when departing with an active contract failed/abandoned.
+            if (MoonContractRoundEndState.HasPendingFailedContract)
+                ContractHudAudio.Play(ContractHudAudioKind.ObjectiveFailed);
+            // The report's optional-objective counts, latched on the host before the reset
+            // below wipes the side-objective state (the report is built at EndOfGameClientRpc).
+            MoonContractRoundEndState.CaptureSideObjectiveSnapshot("ship leave");
+            // The outcome above is captured first, so the round is already decided by the
             // time the escalations are told to hold. Their entities stay on the moon until
             // vanilla's own sweep clears it (MoonContractEscalationDepartureSweepPatch below)
             // rather than blinking out on the frame the lever's RPC lands.
             MoonContractState.ResetRunState(deferEntityTeardown: true);
+            MoonContractState.NoteForcedContractShipLeft();
         }
 
-        // #1203: the debug report preview hands its borrowed state back (the XP ledger above
+        // The debug report preview hands its borrowed state back (the XP ledger above
         // all) before any plugin records the real round into it. Upgrades records its ledger
         // snapshot from a FillEndGameStats prefix and finalizes from inside
         // EndOfGameClientRpc, with no order pinned against Company's own prefixes, so these
@@ -416,31 +486,35 @@ namespace Y4NGZCompany.Contracts._Shared
             PerformanceReportPreview.CloseIfOpen("fill endgame stats");
         }
 
+        // A disconnect also gives the endgame stats animator back the speed a report held it at;
+        // with no preview open and no hold, it does nothing.
         [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
         [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
         private static void Disconnect_ClosePreview()
         {
             PerformanceReportPreview.CloseIfOpen("disconnect");
+            ContractPerformanceReportUi.ReleaseEndgameStatsSpeed("disconnect");
         }
     }
 
     [HarmonyPatch(typeof(RoundManager), "GenerateNewFloor")]
     internal static class BlackoutDungeonFlowPatch
     {
+        private const string LethalLevelLoaderGuid = "imabatby.lethallevelloader";
         private static SelectableLevel _overrideLevel;
         private static IntWithRarity[] _originalFlows;
-        /// <summary>Map seed the floor-generation gate line was last logged for (#716/F5).</summary>
+        /// <summary>Map seed the floor-generation gate line was last logged for.</summary>
         private static int _floorGenerationGateLoggedSeed = int.MinValue;
 
         [HarmonyPrefix]
+        [HarmonyAfter(LethalLevelLoaderGuid)]
         private static void Prefix(RoundManager __instance)
         {
             Restore();
 
             try
             {
-                AuthoredPlacementCoverageReport.WriteReport("before floor generation");
                 if (__instance == null || __instance.currentLevel == null)
                     return;
 
@@ -448,21 +522,16 @@ namespace Y4NGZCompany.Contracts._Shared
                 // candidates only. Do not force their tiles into the dungeon flow.
 
                 MoonContractType contract = MoonContractState.GetCurrentContract();
-                // #446: this line used to carry only the contract context, which left the
-                // generation inputs invisible right where the Session 3 blackout starts. The
-                // flow itself is not picked until later inside GenerateNewFloor (vanilla rolls
-                // it from currentLevel.dungeonFlowTypes, and LethalLevelLoader's transpiler
-                // writes the size scalar after this prefix), so the flow name, final DungeonSize
-                // and tile-set/branch counts land in the companion
-                // "[MoonContracts.GenWatch] Floor generation parameters resolved" line emitted
-                // from DungeonGenerator.Generate. What is already known here is logged here.
+                // The flow itself is not picked until later inside GenerateNewFloor (vanilla
+                // rolls it from currentLevel.dungeonFlowTypes, and LethalLevelLoader's
+                // transpiler writes the size scalar after this prefix), so this line carries
+                // only what is already known here.
                 DungeonGenerator generator = __instance.dungeonGenerator != null
                     ? __instance.dungeonGenerator.Generator
                     : null;
-                // #716/F5: GenerateNewFloor re-enters on every generation attempt, so this
-                // eight-field line used to repeat several times per landing. It stays at Info
-                // — it is the anchor for interior investigations — but only once per round,
-                // keyed on the map seed that changes with each new round.
+                // GenerateNewFloor re-enters on every generation attempt, so this
+                // eight-field line is logged once per round, at Info — it is the anchor for
+                // interior investigations — keyed on the map seed that changes with each new round.
                 int mapSeed = StartOfRound.Instance != null ? StartOfRound.Instance.randomMapSeed : 0;
                 if (mapSeed != _floorGenerationGateLoggedSeed)
                 {
@@ -474,42 +543,53 @@ namespace Y4NGZCompany.Contracts._Shared
                         + $"mapSizeMultiplier={__instance.mapSizeMultiplier:0.###}, "
                         + $"incomingDungeonSize={(generator != null ? generator.LengthMultiplier.ToString("0.###") : "<no generator>")}, "
                         + $"maxAttemptCount={(generator != null ? generator.MaxAttemptCount.ToString() : "<no generator>")}, "
-                        + $"candidateFlows={(__instance.currentLevel.dungeonFlowTypes != null ? __instance.currentLevel.dungeonFlowTypes.Length : 0)}, "
-                        + $"softCap={(ContractsBootstrap.DungeonSizeSoftCap != null && ContractsBootstrap.DungeonSizeSoftCap.Value > 0f ? ContractsBootstrap.DungeonSizeSoftCap.Value.ToString("0.###") : "disabled")}.");
+                        + $"candidateFlows={(__instance.currentLevel.dungeonFlowTypes != null ? __instance.currentLevel.dungeonFlowTypes.Length : 0)}.");
                 }
 
+                SelectableLevel generationLevel = __instance.currentLevel;
+                MoonContractState.ComputeSourceCandidatesInfo(
+                    generationLevel.dungeonFlowTypes,
+                    out int sourceCandidateCount,
+                    out int sourceCandidateSignature);
                 IntWithRarity[] approvedFlows;
                 string reason;
                 string label;
                 if (contract == MoonContractType.BlackoutAudit)
                 {
-                    if (!MoonContractState.TryBuildBlackoutApprovedDungeonPool(__instance, out approvedFlows, out reason))
-                    {
-                        ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Blackout Audit could not force an approved interior: {reason}.");
-                        return;
-                    }
-
                     label = "Blackout Audit";
+                    if (!__instance.IsServer && MoonContractState.TryGetHostApprovedFlows(generationLevel, contract, out approvedFlows, out reason))
+                    {
+                        MoonContractState.ClearBlackoutFlowScanCache();
+                    }
+                    else
+                    {
+                        // Every peer scans at landing: the host's cache holds answers from its orbit roll, and a client has none.
+                        MoonContractState.ClearBlackoutFlowScanCache();
+                        if (!MoonContractState.TryBuildBlackoutApprovedDungeonPool(__instance, generationLevel, generationLevel, out approvedFlows, out reason))
+                        {
+                            ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Blackout Audit could not force an approved interior: {reason}.");
+                            return;
+                        }
+                        if (__instance.IsServer)
+                            MoonContractState.SendApprovedFlowsSnapshot(generationLevel.levelID, contract, sourceCandidateCount, sourceCandidateSignature, approvedFlows);
+                    }
                 }
                 else if (contract == MoonContractType.ShadowRaid)
                 {
-                    if (!MoonContractState.TryBuildShadowRaidApprovedDungeonPool(__instance, out approvedFlows, out reason))
-                    {
-                        ContractsBootstrap.Log?.LogWarning($"[MoonContracts.ShadowRaid] Shadow Raid could not force an authored interior: {reason}.");
-                        return;
-                    }
-
                     label = "Shadow Raid";
-                }
-                else if (contract == MoonContractType.Defuse)
-                {
-                    if (!MoonContractState.TryBuildDefuseApprovedDungeonPool(__instance, out approvedFlows, out reason))
+                    if (!__instance.IsServer && MoonContractState.TryGetHostApprovedFlows(generationLevel, contract, out approvedFlows, out reason))
                     {
-                        ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Defuse] Defuse could not force an authored interior: {reason}.");
-                        return;
                     }
-
-                    label = "Defuse";
+                    else
+                    {
+                        if (!MoonContractState.TryBuildShadowRaidApprovedDungeonPool(__instance, generationLevel, generationLevel, out approvedFlows, out reason))
+                        {
+                            ContractsBootstrap.Log?.LogWarning($"[MoonContracts.ShadowRaid] Shadow Raid could not force an authored interior: {reason}.");
+                            return;
+                        }
+                        if (__instance.IsServer)
+                            MoonContractState.SendApprovedFlowsSnapshot(generationLevel.levelID, contract, sourceCandidateCount, sourceCandidateSignature, approvedFlows);
+                    }
                 }
                 else
                 {
@@ -521,19 +601,12 @@ namespace Y4NGZCompany.Contracts._Shared
                 __instance.currentLevel.dungeonFlowTypes = approvedFlows;
                 if (contract == MoonContractType.ShadowRaid)
                 {
+                    MoonContractState.ClearBlackoutFlowScanCache();
                     AuthoredInteriorTileInjectionService.ApplyForApprovedFlows(
                         __instance,
                         approvedFlows,
                         false,
                         AuthoredInteriorPlacementKinds.BlacksiteContainer);
-                }
-                else if (contract == MoonContractType.Defuse)
-                {
-                    AuthoredInteriorTileInjectionService.ApplyForApprovedFlows(
-                        __instance,
-                        approvedFlows,
-                        false,
-                        AuthoredInteriorPlacementKinds.DeadDropBomb);
                 }
                 ContractsBootstrap.Log?.LogInfo($"[MoonContracts] {label} forcing approved interior pool for {__instance.currentLevel.PlanetName}: {reason}.");
             }
@@ -554,7 +627,10 @@ namespace Y4NGZCompany.Contracts._Shared
         private static Exception Finalizer(Exception __exception)
         {
             if (__exception != null)
+            {
+                MoonContractState.ClearBlackoutFlowScanCache();
                 AuthoredInteriorTileInjectionService.RestoreInjectedRules("generation finalizer");
+            }
 
             Restore();
             return __exception;
@@ -577,7 +653,11 @@ namespace Y4NGZCompany.Contracts._Shared
         [HarmonyPostfix]
         private static void Postfix()
         {
+            MoonContractState.ClearBlackoutFlowScanCache();
             AuthoredInteriorTileInjectionService.RestoreInjectedRules("finished generating level");
+            PestControlTrapPlacer.PrepareAuthoredPoses();
+            if (MoonContractState.GetCurrentContract() == MoonContractType.BlackoutAudit)
+                BlackoutBreakerDistressEffect.Prewarm();
         }
 
         [HarmonyFinalizer]
@@ -585,6 +665,7 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             if (__exception != null)
             {
+                MoonContractState.ClearBlackoutFlowScanCache();
                 AuthoredInteriorTileInjectionService.RestoreInjectedRules("generation finalizer");
             }
             return __exception;
@@ -640,31 +721,6 @@ namespace Y4NGZCompany.Contracts._Shared
         }
     }
 
-    // #292: vanilla rolls an 8% seeded dark start here (SetPowerOffAtStart ->
-    // TurnBreakerSwitchesOff). Its own Debug.Log lines never reach LogOutput.log, so a
-    // "lights all off" report could not be told apart from a mod bug. This postfix is
-    // observation only: it reads the flag vanilla just set and logs which branch rolled.
-    [HarmonyPatch(typeof(RoundManager), "SetPowerOffAtStart")]
-    internal static class VanillaDarkStartDiagnosticPatch
-    {
-        [HarmonyPostfix]
-        private static void Postfix(RoundManager __instance)
-        {
-            try
-            {
-                bool darkStart = __instance != null && __instance.powerOffPermanently;
-                int mapSeed = StartOfRound.Instance != null ? StartOfRound.Instance.randomMapSeed : 0;
-                ContractsBootstrap.Log?.LogInfo(
-                    $"[MoonContracts] Vanilla SetPowerOffAtStart rolled {(darkStart ? "DARK START (breaker switches turned off)" : "normal power")} (powerOffPermanently={darkStart}, mapSeed={mapSeed}).");
-                MoonContractState.LogInteriorPowerState("vanilla SetPowerOffAtStart");
-            }
-            catch (Exception e)
-            {
-                ContractsBootstrap.Log?.LogDebug($"[MoonContracts] Vanilla dark-start diagnostic skipped: {e.Message}");
-            }
-        }
-    }
-
     [HarmonyPatch(typeof(BreakerBox), nameof(BreakerBox.SwitchBreaker))]
     internal static class BlackoutBreakerSwitchPatch
     {
@@ -677,7 +733,7 @@ namespace Y4NGZCompany.Contracts._Shared
     }
 
     /// <summary>
-    /// #406: latches who flipped a breaker switch so the Blackout Audit completion is attributed.
+    /// Latches who flipped a breaker switch so the Blackout Audit completion is attributed.
     /// Both hooks are prefixes because the switch's UnityEvent reaches
     /// <c>BreakerBox.SwitchBreaker</c> from inside the patched bodies - a postfix would latch the
     /// actor after the audit had already decided it was complete.
@@ -728,8 +784,16 @@ namespace Y4NGZCompany.Contracts._Shared
             {
                 return trigger.GetComponentInParent<BreakerBox>() != null;
             }
-            catch
+            catch (Exception e)
             {
+                if (LogGate.Once("Contracted.Blackout.breakerSwitchCheck"))
+                {
+                    ContractsBootstrap.Log?.LogWarning(
+                        $"[MoonContracts.Blackout] Breaker switch check threw {e.GetType().Name}: {e.Message}; " +
+                        "this switch press is not credited to a player, so breaker progress may go unattributed; " +
+                        "check for another mod that changes the breaker box or its switches; later failures this round are not logged.");
+                }
+
                 return false;
             }
         }
@@ -925,9 +989,9 @@ namespace Y4NGZCompany.Contracts._Shared
     }
 
     /// <summary>Retires the escalation entities that <c>ShipLeave_Postfix</c> deliberately left
-    /// standing (#540).
+    /// standing.
     ///
-    /// <para>Vanilla reaches this the same way it always did: the ship-leave animation event calls
+    /// <para>Vanilla reaches this as follows: the ship-leave animation event calls
     /// <c>ElevatorAnimationEvents.ElevatorFullyRunning</c>, which calls
     /// <c>RoundManager.DetectElevatorIsRunning</c>, whose coroutine waits 1.5s and then runs
     /// <c>UnloadSceneObjectsEarly</c> to despawn every <c>EnemyAI</c> on the map. Escalation
@@ -956,41 +1020,30 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             ContractHUDManager.Instance?.Hide(immediate: true);
             ShadowRaidContract.RemoveReturnedDrillsFromShip("end game");
-            MoonContractRoundEndState.CaptureCurrentOutcomeIfMissing("end game rpc");
+            // Vanilla keeps carried and in-ship items through the night; a beacon belongs to its round.
+            // Each peer removes the beacons in its own player's slots, then the host the rest.
+            SurveyDroneItem.DestroyLocalPlayerBeacons();
+            SurveyDroneItem.RemoveAll("end game");
             int totalPlayers = Mathf.Max(1, connectedPlayersOnServer + 1);
             int playersDead = __instance != null
                 ? Mathf.Max(0, totalPlayers - __instance.livingPlayers)
                 : 0;
-            MoonContractRoundEndState.CaptureCrewLosses(playersDead, bodiesInsured, totalPlayers, "end game rpc");
-            // This prefix runs before the game's quota-rollover check, so a payout applied here
-            // is inside the value that check sees.
-            MoonContractRoundEndState.ApplyEndOfRoundEffects(beforeQuotaRolloverCheck: true);
+            if (__instance == null || !__instance.isChallengeFile)
+            {
+                MoonContractRoundEndState.CaptureCurrentOutcomeIfMissing("end game rpc");
+                MoonContractRoundEndState.CaptureCrewLosses(playersDead, bodiesInsured, totalPlayers, "end game rpc");
+                // This prefix runs before the game's quota-rollover check, so a payout applied here
+                // is inside the value that check sees.
+                MoonContractRoundEndState.ApplyEndOfRoundEffects(beforeQuotaRolloverCheck: true);
+            }
             MoonContractRoundStats.CaptureEndOfRound(playersDead, bodiesInsured, totalPlayers);
             MoonContractState.ResetRunState();
-        }
-    }
-
-    [HarmonyPatch(typeof(StartOfRound), "ResetShip")]
-    internal static class QuotaOverhaulResetShipPatch
-    {
-        [HarmonyPostfix]
-        private static void Postfix(StartOfRound __instance)
-        {
-            QuotaOverhaulRules.InitializeNewRun(__instance, "ship reset");
         }
     }
 
     [HarmonyPatch]
     internal static class QuotaOverhaulPlayerCountPatch
     {
-        [HarmonyPatch(typeof(StartOfRound), "Start")]
-        [HarmonyPostfix]
-        private static void Start_Postfix(StartOfRound __instance)
-        {
-            QuotaOverhaulRules.EnsureSaveStateLoaded(__instance);
-            QuotaOverhaulRules.RecordCurrentPlayerCountForFirstQuota();
-        }
-
         [HarmonyPatch(typeof(StartOfRound), "OnClientConnect")]
         [HarmonyPrefix]
         private static void OnClientConnect_Prefix(StartOfRound __instance)
@@ -1024,20 +1077,23 @@ namespace Y4NGZCompany.Contracts._Shared
     {
         [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
-        private static void Prefix(TimeOfDay __instance)
+        private static void Prefix(TimeOfDay __instance, out int __state)
         {
+            __state = __instance != null ? __instance.timesFulfilledQuota : 0;
             QuotaOverhaulRules.PrepareNextBaseQuotaAfterCompletion(__instance);
         }
 
-        // Last of the three Y4NGZCompany postfixes on SetNewProfitQuota. Harmony sorts them by
-        // priority across owners, so the declared order holds regardless of module init order:
-        // ship-systems rollover refill (Priority.First), quota milestone grants
-        // (Priority.Normal), then this rewrite of the next quota value.
+        // The Y4NGZ postfixes on SetNewProfitQuota, sorted by priority across owners so the order
+        // holds regardless of module init order: Ship Systems' fuel refill (Priority.First),
+        // Monitor Takeover's deadline window (Priority.HigherThanNormal), this rewrite of the next
+        // quota value (Priority.Last), then Monitor Takeover's rollover publisher (-10); quota
+        // milestone grants subscribe to the publisher's event. The prefix only computes the next
+        // quota; this postfix commits it once the quota advanced.
         [HarmonyPostfix]
         [HarmonyPriority(Priority.Last)]
-        private static void Postfix(TimeOfDay __instance)
+        private static void Postfix(TimeOfDay __instance, int __state)
         {
-            QuotaOverhaulRules.ApplyPreparedRolloverQuota(__instance);
+            QuotaOverhaulRules.ApplyPreparedRolloverQuota(__instance, __state);
         }
     }
 
@@ -1078,7 +1134,12 @@ namespace Y4NGZCompany.Contracts._Shared
         [HarmonyAfter(CoronerPluginGuid)]
         private static void Postfix(HUDManager __instance)
         {
+            MoonContractDaysLeftDelayPatch.HoldUntilShipReady();
             ContractPerformanceReportUi.CaptureForeignPlayerNotes(__instance);
+            // The report queued below starts about a second before vanilla's displayStats
+            // (StartOfRound.cs:3099, then :3233), while the endgame animator still holds the last
+            // round's finished clip; its clock follows only a stats trigger set from here on.
+            ContractPerformanceReportUi.BeginEndgameStatsEpoch();
             MoonContractRoundEndState.QueuePerformanceReportApply(__instance);
         }
     }
@@ -1086,18 +1147,25 @@ namespace Y4NGZCompany.Contracts._Shared
     [HarmonyPatch(typeof(HUDManager), nameof(HUDManager.DisplayDaysLeft))]
     internal static class MoonContractDaysLeftDelayPatch
     {
+        private static readonly DaysLeftPopupReplayGate ReplayGate =
+            new DaysLeftPopupReplayGate(message => ContractsBootstrap.Log?.LogInfo(message));
         private static Coroutine _delayCoroutine;
         private static HUDManager _delayHost;
         private static bool _replaying;
-        private static int _queuedDaysLeft;
 
-        // #716/G3, same class as the #451 _tooltipRestoreCoroutine fix: the handle is
-        // cleared only from the coroutine's tail, so quitting to the menu inside the delay
-        // window leaves it non-null for the life of the process. The next lobby's prefix
-        // then sees a "already queued" handle, swallows vanilla's popup and never replays
-        // it. Round boundaries and disconnects clear it explicitly.
+        internal static void HoldUntilShipReady() => ReplayGate.HoldUntilShipReady();
+
+        internal static void ReleaseShipReadyHold() => ReplayGate.ReleaseShipReadyHold(Time.realtimeSinceStartup);
+
+        internal static void ForgetShipReadyHold() => ReplayGate.ForgetShipReadyHold();
+
+        // The coroutine runs on its HUD and dies with it, so its tail runs only after the replay. A lost HUD or
+        // a quit inside the hold leaves the gate queued and the handle set until this clears both: the ship
+        // leaving, an automatic leave, a disconnect (through CancelAll) and the crew being fired.
         internal static void CancelPendingReplay(string reason)
         {
+            ContractPerformanceReportUi.EndChromeHoldForQueuedDaysLeft();
+            ReplayGate.Reset();
             if (_delayCoroutine == null && !_replaying)
                 return;
 
@@ -1112,62 +1180,61 @@ namespace Y4NGZCompany.Contracts._Shared
             if (_replaying
                 || __instance == null
                 || daysLeft < 0
-                || !ContractPerformanceReportUi.ShouldDelayDaysLeftPopup(__instance))
+                || !ReplayGate.TryQueue(daysLeft, ContractPerformanceReportUi.ShouldDelayDaysLeftPopup(__instance), out bool startRun))
             {
                 return true;
             }
 
-            _queuedDaysLeft = daysLeft;
-            if (_delayCoroutine == null)
+            if (startRun)
             {
                 _delayHost = __instance;
                 _delayCoroutine = __instance.StartCoroutine(ReplayWhenClear(__instance));
             }
 
-            ContractsBootstrap.Log?.LogInfo(
-                "[MoonContracts.ReportDiag] Delaying vanilla days-left popup until after performance report/XP: " +
-                $"daysLeft={daysLeft}.");
             return false;
         }
 
         private static IEnumerator ReplayWhenClear(HUDManager hud)
         {
-            while (hud != null
-                && (ContractPerformanceReportUi.ShouldDelayDaysLeftPopup(hud)
-                    || hud.displayingNewQuota))
+            while (hud != null)
             {
+                ContractPerformanceReportUi.HoldChromeWhileDaysLeftQueued(hud);
+                if (ReplayGate.Step(Time.realtimeSinceStartup, ContractPerformanceReportUi.ShouldDelayDaysLeftPopup(hud), out int daysLeft, out bool holdChrome))
+                {
+                    _replaying = true;
+                    try
+                    {
+                        ContractsBootstrap.Log?.LogInfo(
+                            "[MoonContracts.ReportDiag] Replaying delayed vanilla days-left popup: " +
+                            $"daysLeft={daysLeft}.");
+                        ContractPerformanceReportUi.HoldDaysLeftPopupSequence(hud, holdChrome);
+                        hud.DisplayDaysLeft(daysLeft);
+                    }
+                    finally
+                    {
+                        _replaying = false;
+                    }
+
+                    break;
+                }
+
                 yield return null;
             }
 
-            yield return new WaitForSeconds(0.15f);
-
-            if (hud != null)
-            {
-                _replaying = true;
-                try
-                {
-                    ContractsBootstrap.Log?.LogInfo(
-                        "[MoonContracts.ReportDiag] Replaying delayed vanilla days-left popup: " +
-                        $"daysLeft={_queuedDaysLeft}.");
-                    ContractPerformanceReportUi.HoldDaysLeftPopupSequence(hud);
-                    hud.DisplayDaysLeft(_queuedDaysLeft);
-                }
-                finally
-                {
-                    _replaying = false;
-                }
-            }
-
+            // Reached only after the replay: a destroyed or deactivated HUD stops this coroutine first, and CancelPendingReplay clears up then.
+            ReplayGate.Reset();
+            ContractPerformanceReportUi.EndChromeHoldForQueuedDaysLeft();
             _delayCoroutine = null;
             _delayHost = null;
         }
     }
 
     /// <summary>
-    /// #716/G3: shared teardown for the round-end popup delay patches. Each of them parks a
-    /// coroutine handle that its own tail is the only thing that clears; a quit or a round
-    /// boundary inside that window has to clear it from outside, or the handle outlives the
-    /// lobby and the next round's prefix suppresses a popup it will never replay.
+    /// Shared teardown for the round-end popup delays. The days-left patch parks a
+    /// coroutine handle that its own tail is the only thing that clears, and the report-to-XP
+    /// hand-off parks the queued XP call; a quit or a round boundary inside that window
+    /// has to clear both from outside, or they outlive the lobby and the next round's prefix
+    /// suppresses a popup it will never replay.
     /// </summary>
     internal static class MoonContractDelayedPopupLifecycle
     {
@@ -1179,7 +1246,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 if (runner != null)
                 {
                     try { runner.StopCoroutine(handle); }
-                    catch { }
+                    catch (Exception e) { ContractsBootstrap.Log?.LogDebug($"[MoonContracts.ReportDiag] Could not stop the pending {label} popup replay ({reason}): {e.Message}"); }
                 }
 
                 ContractsBootstrap.Log?.LogDebug(
@@ -1194,41 +1261,24 @@ namespace Y4NGZCompany.Contracts._Shared
         internal static void CancelAll(string reason)
         {
             MoonContractDaysLeftDelayPatch.CancelPendingReplay(reason);
-            MoonContractUpgradesXpUiDelayPatch.CancelPendingReplay(reason);
-            MoonContractPlayerLevelDelayPatch.CancelPendingReplay(reason);
+            ContractPerformanceReportUi.XpHandoff.Reset(reason);
         }
     }
 
+    /// <summary>
+    /// Y4NGZUpgrades' round XP presentation goes through the report-to-XP hand-off.
+    /// Under the report's hold the call is queued with its original arguments and replayed by
+    /// <see cref="ReportXpHandoff.Tick"/> right after the ready mark; the replay re-enters this
+    /// prefix after the hold has dropped, so it runs.
+    /// </summary>
     internal static class MoonContractUpgradesXpUiDelayPatch
     {
         private static MethodInfo _showRoundXpMethod;
         private static MethodInfo _markPresentationWindowReadyMethod;
-        private static PropertyInfo _isPresentationActiveProperty;
-        private static Coroutine _delayCoroutine;
-        private static HUDManager _queuedHud;
-        private static object _queuedLog;
-        private static bool _replaying;
 
         private static Harmony _harmony;
 
         internal static bool IsApplied => _showRoundXpMethod != null;
-
-        internal static bool HasQueuedReplayFor(HUDManager hud)
-        {
-            return hud != null && _delayCoroutine != null && _queuedHud == hud;
-        }
-
-        // #716/G3: see MoonContractDelayedPopupLifecycle. _queuedHud doubles as the
-        // coroutine host here, so it is the handle passed to the shared stop.
-        internal static void CancelPendingReplay(string reason)
-        {
-            if (_delayCoroutine == null && !_replaying)
-                return;
-
-            MoonContractDelayedPopupLifecycle.StopDelayCoroutine(ref _queuedHud, ref _delayCoroutine, "Y4NGZUpgrades XP/token", reason);
-            _queuedLog = null;
-            _replaying = false;
-        }
 
         // The initial Apply runs during this plugin's Awake, which can precede
         // the Y4NGZUpgrades assembly load (it depends on us, so it initializes
@@ -1250,18 +1300,30 @@ namespace Y4NGZCompany.Contracts._Shared
             if (_showRoundXpMethod == null)
             {
                 ContractsBootstrap.Log?.LogDebug("[MoonContracts.ReportDiag] Y4NGZUpgrades ShowRoundXp not found; direct XP UI delay patch skipped.");
+                Y4NGZCore.Interop.PluginPresence.WarnShapeChanged(
+                    ContractsBootstrap.Log,
+                    "MoonContracts.ReportDiag",
+                    "Round XP bar delay",
+                    "com.y4ngz.upgrades",
+                    "Y4NGZUpgrades.ProgressionXpBarUi.ShowRoundXp",
+                    "the XP bar delay patch is skipped, so round XP may show before the performance report finishes",
+                    Plugin.Name,
+                    Plugin.Version);
                 return;
             }
 
-            _isPresentationActiveProperty = _showRoundXpMethod.DeclaringType?.GetProperty(
-                "IsPresentationActive",
-                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
             _markPresentationWindowReadyMethod = _showRoundXpMethod.DeclaringType?.GetMethod(
                 "MarkPresentationWindowReady",
                 BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
                 null,
                 new[] { typeof(HUDManager) },
                 null);
+            if (_markPresentationWindowReadyMethod == null)
+            {
+                ContractsBootstrap.Log?.LogInfo(
+                    "[MoonContracts.ReportDiag] Y4NGZUpgrades MarkPresentationWindowReady(HUDManager) not found; " +
+                    "the XP handoff replays ShowRoundXp without the ready mark.");
+            }
 
             var prefix = AccessTools.Method(typeof(MoonContractUpgradesXpUiDelayPatch), nameof(Prefix));
             harmony.Patch(_showRoundXpMethod, prefix: new HarmonyMethod(prefix) { priority = Priority.First });
@@ -1270,206 +1332,110 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static bool Prefix(HUDManager hud, object log)
         {
-            ContractPerformanceReportUi.XpPopupGateSnapshot gate =
-                ContractPerformanceReportUi.GetXpPopupGateSnapshot(hud);
-            ContractsBootstrap.Log?.LogInfo(
-                "[MoonContracts.ReportDiag] Y4NGZUpgrades XP/token gate: " +
-                $"replaying={_replaying}, hudPresent={hud != null}, logPresent={log != null}, " +
-                gate.FormatForLog() + ".");
-
-            if (_replaying
-                || hud == null
-                || !gate.ShouldDelay)
-            {
+            if (hud == null)
                 return true;
-            }
 
-            _queuedHud = hud;
-            _queuedLog = log;
-            bool alreadyQueued = _delayCoroutine != null;
-            if (_delayCoroutine == null)
-                _delayCoroutine = hud.StartCoroutine(ReplayWhenReportClear(hud));
-
+            Action markReady = _markPresentationWindowReadyMethod != null
+                ? () => _markPresentationWindowReadyMethod.Invoke(null, new object[] { hud })
+                : (Action)null;
+            bool queued = ContractPerformanceReportUi.XpHandoff.TryQueue(
+                "Y4NGZUpgrades",
+                markReady,
+                () => _showRoundXpMethod.Invoke(null, new[] { hud, log }),
+                Time.realtimeSinceStartup);
             ContractsBootstrap.Log?.LogInfo(
-                alreadyQueued
-                    ? "[MoonContracts.ReportDiag] Coalesced duplicate delayed Y4NGZUpgrades XP/token UI request."
-                    : "[MoonContracts.ReportDiag] Delaying Y4NGZUpgrades XP/token UI until after performance report.");
-            return false;
-        }
-
-        private static IEnumerator ReplayWhenReportClear(HUDManager hud)
-        {
-            yield return ContractPerformanceReportUi.WaitForPerformanceReportXpReplayClear(hud, "Y4NGZUpgrades");
-            yield return new WaitForSeconds(0.05f);
-
-            if (hud != null && _showRoundXpMethod != null)
-            {
-                ContractPerformanceReportUi.BeginXpPopupSequence(hud, "Y4NGZUpgrades", _queuedLog);
-                yield return ContractPerformanceReportUi.WaitForXpPopupEntrance(hud);
-                MarkUpgradesPresentationWindowReady(hud);
-                _replaying = true;
-                try
-                {
-                    ContractsBootstrap.Log?.LogInfo("[MoonContracts.ReportDiag] Replaying delayed Y4NGZUpgrades XP/token UI.");
-                    _showRoundXpMethod.Invoke(null, new[] { hud, _queuedLog });
-                }
-                catch (Exception ex)
-                {
-                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts.ReportDiag] Failed replaying Y4NGZUpgrades XP/token UI: {ex}");
-                }
-                finally
-                {
-                    _replaying = false;
-                }
-
-                yield return ContractPerformanceReportUi.WaitForXpPopupSequence(hud, IsUpgradesPresentationActive);
-                yield return ContractPerformanceReportUi.EndXpPopupSequence(hud);
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.ReportDiag] Delayed Y4NGZUpgrades XP/token UI sequence finished.");
-            }
-
-            _queuedHud = null;
-            _queuedLog = null;
-            _delayCoroutine = null;
-        }
-
-        private static void MarkUpgradesPresentationWindowReady(HUDManager hud)
-        {
-            if (_markPresentationWindowReadyMethod == null
-                || !ContractPerformanceReportUi.IsXpPopupEntranceReady(hud))
-            {
-                return;
-            }
-
-            try
-            {
-                _markPresentationWindowReadyMethod.Invoke(null, new object[] { hud });
-            }
-            catch
-            {
-            }
-        }
-
-        private static bool IsUpgradesPresentationActive()
-        {
-            if (_isPresentationActiveProperty == null)
-                return false;
-
-            try
-            {
-                return _isPresentationActiveProperty.GetValue(null, null) is bool active && active;
-            }
-            catch
-            {
-                return false;
-            }
+                "[MoonContracts.ReportDiag] Y4NGZUpgrades XP/token request: " +
+                $"queued={queued}, logPresent={log != null}, " +
+                ContractPerformanceReportUi.XpHandoff.FormatForLog() + ".");
+            return !queued;
         }
     }
 
+    /// <summary>
+    /// Vanilla's level-up when Y4NGZUpgrades does not own the XP presentation. Queued
+    /// under the report's hold and replayed by the hand-off; a dropped call would lose the
+    /// round's XP, because SetPlayerLevelSmoothly is the only writer of the local level.
+    /// </summary>
     [HarmonyPatch(typeof(HUDManager), nameof(HUDManager.SetPlayerLevel))]
     internal static class MoonContractPlayerLevelDelayPatch
     {
-        private static Coroutine _delayCoroutine;
-        private static HUDManager _delayHost;
-        private static bool _replaying;
-        private static bool _queuedIsDead;
-        private static bool _queuedMostProfitable;
-        private static bool _queuedAllPlayersDead;
-
-        // #716/G3: see MoonContractDelayedPopupLifecycle.
-        internal static void CancelPendingReplay(string reason)
-        {
-            if (_delayCoroutine == null && !_replaying)
-                return;
-
-            MoonContractDelayedPopupLifecycle.StopDelayCoroutine(ref _delayHost, ref _delayCoroutine, "vanilla XP", reason);
-            _replaying = false;
-        }
-
         [HarmonyPrefix]
         [HarmonyPriority(Priority.Last)]
         [HarmonyAfter(new[] { "com.y4ngz.upgrades" })]
         private static bool Prefix(HUDManager __instance, bool isDead, bool mostProfitable, bool allPlayersDead)
         {
-            ContractPerformanceReportUi.XpPopupGateSnapshot gate =
-                ContractPerformanceReportUi.GetXpPopupGateSnapshot(__instance);
-            bool upgradesPatchApplied = MoonContractUpgradesXpUiDelayPatch.IsApplied;
-            bool upgradesReplayQueued = MoonContractUpgradesXpUiDelayPatch.HasQueuedReplayFor(__instance);
-            ContractsBootstrap.Log?.LogInfo(
-                "[MoonContracts.ReportDiag] Vanilla XP gate: " +
-                $"replaying={_replaying}, hudPresent={__instance != null}, " +
-                $"upgradesPatchApplied={upgradesPatchApplied}, upgradesReplayQueued={upgradesReplayQueued}, " +
-                $"isDead={isDead}, mostProfitable={mostProfitable}, allPlayersDead={allPlayersDead}, " +
-                gate.FormatForLog() + ".");
+            if (__instance == null)
+                return true;
 
-            if (_replaying
-                || __instance == null
-                || !gate.ShouldDelay)
+            if (MoonContractUpgradesXpUiDelayPatch.IsApplied)
             {
+                if (ContractPerformanceReportUi.XpHandoff.HoldsPresentation)
+                    ContractsBootstrap.Log?.LogInfo("[MoonContracts.ReportDiag] Vanilla XP delay yielded; Y4NGZUpgrades ShowRoundXp owns XP replay.");
                 return true;
             }
 
-            if (upgradesPatchApplied)
-            {
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.ReportDiag] Vanilla XP delay yielded; Y4NGZUpgrades ShowRoundXp owns XP replay.");
-                return true;
-            }
-
-            if (upgradesReplayQueued)
-            {
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.ReportDiag] Vanilla XP replay skipped; Y4NGZUpgrades XP/token UI replay is already queued.");
-                return false;
-            }
-
-            _queuedIsDead = isDead;
-            _queuedMostProfitable = mostProfitable;
-            _queuedAllPlayersDead = allPlayersDead;
-
-            if (_delayCoroutine == null)
-            {
-                _delayHost = __instance;
-                _delayCoroutine = __instance.StartCoroutine(ReplayWhenReportClear(__instance));
-            }
-
-            ContractsBootstrap.Log?.LogInfo(
-                "[MoonContracts.ReportDiag] Delaying vanilla XP popup until after performance report: " +
-                $"isDead={isDead}, mostProfitable={mostProfitable}, allPlayersDead={allPlayersDead}.");
-            return false;
+            return !QueueVanillaLevelUp(__instance, isDead, mostProfitable, allPlayersDead);
         }
 
-        private static IEnumerator ReplayWhenReportClear(HUDManager hud)
+        // Separate from the prefix so the replay closure is only built for a call that reaches
+        // the hand-off.
+        private static bool QueueVanillaLevelUp(HUDManager hud, bool isDead, bool mostProfitable, bool allPlayersDead)
         {
-            yield return ContractPerformanceReportUi.WaitForPerformanceReportXpReplayClear(hud, "vanilla");
-            yield return new WaitForSeconds(0.05f);
+            bool queued = ContractPerformanceReportUi.XpHandoff.TryQueue(
+                "vanilla",
+                null,
+                () => hud.SetPlayerLevel(isDead, mostProfitable, allPlayersDead),
+                Time.realtimeSinceStartup);
+            ContractsBootstrap.Log?.LogInfo(
+                "[MoonContracts.ReportDiag] Vanilla XP request: " +
+                $"queued={queued}, isDead={isDead}, mostProfitable={mostProfitable}, allPlayersDead={allPlayersDead}, " +
+                ContractPerformanceReportUi.XpHandoff.FormatForLog() + ".");
+            return queued;
+        }
+    }
 
-            if (hud != null)
-            {
-                ContractPerformanceReportUi.BeginXpPopupSequence(
-                    hud,
-                    "vanilla",
-                    _queuedIsDead,
-                    _queuedMostProfitable,
-                    _queuedAllPlayersDead);
-                yield return ContractPerformanceReportUi.WaitForXpPopupEntrance(hud);
-                _replaying = true;
-                try
-                {
-                    ContractsBootstrap.Log?.LogInfo(
-                        "[MoonContracts.ReportDiag] Replaying delayed vanilla XP popup: " +
-                        $"isDead={_queuedIsDead}, mostProfitable={_queuedMostProfitable}, allPlayersDead={_queuedAllPlayersDead}.");
-                    hud.SetPlayerLevel(_queuedIsDead, _queuedMostProfitable, _queuedAllPlayersDead);
-                }
-                finally
-                {
-                    _replaying = false;
-                }
+    /// <summary>
+    /// The end-of-round stats fill that actually ran, last of every postfix, so every other
+    /// report writer has had its turn, arms the report and XP reveals of a HUD theme drawing them while
+    /// Contracted owns them. The XP box arms here because Y4NGZUpgrades replaces the level-up; its page
+    /// stays hidden until shown. A fill another mod's prefix skipped arms nothing.
+    /// </summary>
+    [HarmonyPatch(typeof(HUDManager), nameof(HUDManager.FillEndGameStats))]
+    internal static class MoonContractRoundEndThemeReportPatch
+    {
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.Last)]
+        private static void Postfix(HUDManager __instance, bool __runOriginal)
+        {
+            Animator endgameStats = __instance != null ? __instance.endgameStatsAnimator : null;
+            Animator levelUp = __instance != null ? __instance.playerLevelBoxAnimator : null;
+            ContractPerformanceReportUi.RoundEndTheme.OnFillEndGameStats(
+                endgameStats != null ? endgameStats.transform : null,
+                levelUp != null ? levelUp.transform : null,
+                __runOriginal);
+        }
+    }
 
-                yield return ContractPerformanceReportUi.WaitForXpPopupSequence(hud);
-                yield return ContractPerformanceReportUi.EndXpPopupSequence(hud);
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.ReportDiag] Delayed vanilla XP popup sequence finished.");
-            }
+    /// <summary>
+    /// The level-up that actually ran, last of every postfix, hands the round end from the
+    /// report to the XP box for a HUD theme drawing both while Contracted owns them; the XP box the
+    /// report fill already armed is not armed again. The call
+    /// <see cref="MoonContractPlayerLevelDelayPatch"/> queues under the report's hold skips the
+    /// original, so only its replay, on the frame the box is shown, reaches the binding.
+    /// </summary>
+    [HarmonyPatch(typeof(HUDManager), nameof(HUDManager.SetPlayerLevel))]
+    internal static class MoonContractRoundEndThemeXpPatch
+    {
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.Last)]
+        private static void Postfix(HUDManager __instance, bool __runOriginal)
+        {
+            if (!__runOriginal)
+                return;
 
-            _delayCoroutine = null;
-            _delayHost = null;
+            Animator levelUp = __instance != null ? __instance.playerLevelBoxAnimator : null;
+            if (levelUp != null)
+                ContractPerformanceReportUi.RoundEndTheme.BeginXp(levelUp.transform);
         }
     }
 
@@ -1480,75 +1446,43 @@ namespace Y4NGZCompany.Contracts._Shared
         [HarmonyPriority(Priority.First)]
         private static bool Prefix(Animator __instance, string name)
         {
-            if (name == "displayPenalty"
-                && HUDManager.Instance != null
-                && __instance == HUDManager.Instance.endgameStatsAnimator
-                && MoonContractRoundEndState.ShouldMergeWithPenaltyPopup())
+            if (name != ContractPerformanceReportUi.VanillaEndgameStatsPenaltyTriggerName
+                || HUDManager.Instance == null
+                || __instance != HUDManager.Instance.endgameStatsAnimator)
             {
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts] Vanilla penalty popup allowed; merged contract report will overlay if ApplyPenalty completes.");
+                return true;
             }
+
+            // Vanilla plays the fines panel after the level box; under the report it
+            // would cut the XP window short, so it waits for the window to close. The re-fired
+            // trigger re-enters this prefix after the window has ended, and passes.
+            if (DeferUntilXpWindowCloses(__instance))
+                return false;
 
             return true;
         }
-    }
 
-    [HarmonyPatch(typeof(HUDManager), nameof(HUDManager.ApplyPenalty))]
-    internal static class MoonContractMergedPenaltyPatch
-    {
-        private sealed class PenaltyPatchState
+        // Separate from the prefix (which runs for every SetTrigger in the game) so the
+        // re-fire closure is only built for the endgame animator's fines trigger.
+        private static bool DeferUntilXpWindowCloses(Animator animator)
         {
-            internal bool Merge;
-            internal int CreditsBefore;
+            return ContractPerformanceReportUi.XpHandoff.TryDeferPenalty(
+                () => animator.SetTrigger(ContractPerformanceReportUi.VanillaEndgameStatsPenaltyTriggerName),
+                Time.realtimeSinceStartup);
         }
 
-        [HarmonyPrefix]
-        [HarmonyPriority(Priority.First)]
-        private static void Prefix(int playersDead, out PenaltyPatchState __state)
-        {
-            var terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
-            __state = new PenaltyPatchState
-            {
-                Merge = MoonContractRoundEndState.ShouldMergeWithPenaltyPopup(playersDead),
-                CreditsBefore = terminal != null ? terminal.groupCredits : 0,
-            };
-
-            if (__state.Merge)
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts] Captured pre-penalty credits for merged contract/fines report.");
-        }
-
+        // Stamps the stats triggers the performance report's clock follows
+        // (ContractPerformanceReportUi.NoteEndgameStatsTrigger). Only a trigger that was actually
+        // set counts. Every SetTrigger in the game passes here, so the endgame animator is matched
+        // by reference (no native Unity-null check) before anything else.
         [HarmonyPostfix]
-        [HarmonyPriority(Priority.Last)]
-        private static void Postfix(HUDManager __instance, int playersDead, int bodiesInsured, PenaltyPatchState __state)
+        private static void StampStatsTrigger(Animator __instance, string name, bool __runOriginal)
         {
-            if (__state == null || !__state.Merge)
+            HUDManager hud = HUDManager.Instance;
+            if (ReferenceEquals(hud, null) || !ReferenceEquals(__instance, hud.endgameStatsAnimator) || !__runOriginal)
                 return;
 
-            var terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
-            int creditsAfter = terminal != null ? terminal.groupCredits : __state.CreditsBefore;
-            string penaltyAddition = __instance?.statsUIElements?.penaltyAddition?.text
-                ?? $"{playersDead} casualties";
-            string penaltyTotal = __instance?.statsUIElements?.penaltyTotal?.text
-                ?? $"DUE: ${Mathf.Max(0, __state.CreditsBefore - creditsAfter)}";
-
-            ContractsBootstrap.Log?.LogInfo("[MoonContracts] ApplyPenalty completed; queueing merged contract/fines report.");
-            MoonContractRoundEndState.QueueMergedPenaltyNotification(
-                __instance,
-                playersDead,
-                bodiesInsured,
-                __state.CreditsBefore,
-                creditsAfter,
-                penaltyAddition,
-                penaltyTotal);
-        }
-    }
-
-    [HarmonyPatch(typeof(StartOfRound), "AllPlayersHaveRevivedClientRpc")]
-    internal static class MoonContractShipNotificationPatch
-    {
-        [HarmonyPostfix]
-        private static void Postfix(StartOfRound __instance)
-        {
-            MoonContractRoundEndState.QueueShipNotification(__instance);
+            ContractPerformanceReportUi.NoteEndgameStatsTrigger(name);
         }
     }
 
@@ -1556,8 +1490,18 @@ namespace Y4NGZCompany.Contracts._Shared
     internal static class SurveyDropshipOpenPatch
     {
         [HarmonyPrefix]
-        private static void Prefix(ItemDropship __instance)
+        private static void Prefix(ItemDropship __instance, out bool __state)
         {
+            // NEW-01: vanilla enables the dropship trigger while still descending (shipLanded == false)
+            // and guards its own item spawn with shipLanded && !shipDoorsOpened. Mirror that gate so
+            // interacting with a descending dropship never spawns beacons or the raid drill mid-air.
+            __state = __instance != null && SurveyDeliveryRule.ShouldOpenDropshipCargo(
+                __instance.IsServer,
+                __instance.shipLanded,
+                __instance.shipDoorsOpened);
+            if (!__state)
+                return;
+
             try
             {
                 ShadowRaidContract.PrepareDropshipDoorOpen(__instance);
@@ -1569,16 +1513,77 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         [HarmonyPostfix]
-        private static void Postfix(ItemDropship __instance)
+        private static void Postfix(ItemDropship __instance, bool __state)
         {
+            if (!__state)
+                return;
+
+            // One try per contract, so a Survey failure cannot skip the drill.
             try
             {
                 MoonContractState.TrySpawnSurveyDronesFromDropship(__instance);
-                ShadowRaidContract.TrySpawnDrillFromDropship(__instance);
             }
             catch (Exception e)
             {
                 ContractsBootstrap.Log?.LogError($"[MoonContracts] Survey dropship spawn failed: {e}");
+            }
+
+            try
+            {
+                ShadowRaidContract.TrySpawnDrillFromDropship(__instance);
+            }
+            catch (Exception e)
+            {
+                ContractsBootstrap.Log?.LogError($"[MoonContracts] Shadow Raid dropship drill spawn failed: {e}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Host-side: a landed item drop ship carrying contract cargo (the Shadow Raid drill or the
+    /// Survey beacons) opens its own doors shortly before vanilla sends it away, so that cargo and
+    /// everything else aboard drop instead of leaving with it. Every other drop ship and every
+    /// vehicle delivery keeps vanilla's behaviour. One attempt per landing.
+    /// </summary>
+    [HarmonyPatch(typeof(ItemDropship), "Update")]
+    internal static class ContractDropshipAutoOpenPatch
+    {
+        private static bool _attemptedThisLanding;
+
+        [HarmonyPrefix]
+        private static void Prefix(ItemDropship __instance)
+        {
+            if (!__instance.shipLanded)
+            {
+                _attemptedThisLanding = false;
+                return;
+            }
+
+            if (_attemptedThisLanding || !__instance.IsServer)
+                return;
+
+            bool drill = ShadowRaidContract.DrillAwaitsDropshipDelivery();
+            bool beacons = MoonContractState.SurveyBeaconsAwaitDropshipDelivery();
+            float shipTimer = __instance.shipTimer;
+            float deltaTime = Time.deltaTime;
+            if (!ContractDropshipAutoOpenRule.ShouldOpen(__instance.shipLanded, __instance.shipDoorsOpened,
+                    __instance.deliveringVehicle, drill || beacons, shipTimer, deltaTime))
+                return;
+
+            _attemptedThisLanding = true;
+            try
+            {
+                __instance.TryOpeningShip();
+                float secondsLeft = Mathf.Max(0f, ContractDropshipAutoOpenRule.VanillaLeaveSeconds - (shipTimer + deltaTime));
+                ContractsBootstrap.Log?.LogInfo(
+                    $"[MoonContracts] Contract drop ship opened itself {secondsLeft:0.0} s before leaving " +
+                    $"(shipTimer={shipTimer:0.0}, drill={(drill ? "yes" : "no")}, beacons={(beacons ? "yes" : "no")}).");
+            }
+            catch (Exception e)
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    $"[MoonContracts] Contract drop ship failed to open itself (drill={(drill ? "yes" : "no")}, beacons={(beacons ? "yes" : "no")}): {e}; " +
+                    "it leaves with its cargo unless a player opens it; check the exception.");
             }
         }
     }
@@ -1586,7 +1591,7 @@ namespace Y4NGZCompany.Contracts._Shared
     [HarmonyPatch(typeof(RoundManager), "Update")]
     internal static class MoonContractRuntimePatch
     {
-        /// <summary>Diagnostic timing for the 2026-07-31 investigation: profiler hitch lines show
+        /// <summary>Diagnostic timing: profiler hitch lines show
         /// a single ~25 ms RoundManager.Update call about once per second, but method-level data
         /// cannot say whether this chain owns it. When one postfix pass exceeds this threshold,
         /// the per-step breakdown below names the owner — or exonerates the chain entirely.</summary>
@@ -1598,8 +1603,6 @@ namespace Y4NGZCompany.Contracts._Shared
         private const double SlowPassPlayThresholdMilliseconds = 16.0;
         /// <summary>Rate limit so a persistently slow step reports, not spams.</summary>
         private const float SlowPassLogIntervalSeconds = 5f;
-        /// <summary>Steps under this are noise and stay out of the reported line.</summary>
-        private const double StepReportThresholdMilliseconds = 0.5;
 
         private static readonly string[] StepNames =
         {
@@ -1608,7 +1611,6 @@ namespace Y4NGZCompany.Contracts._Shared
             "CodeRebirthCrashedShipObjectiveState.UpdateRuntime",
             "ShipPowerEscalationObjectiveState.UpdateRuntime",
             "BlacksiteMonsterTargeting.UpdateRuntime",
-            "InteriorInjectionService.UpdateRuntime",
             "ShadowRaidContract.UpdateRuntime",
             "MoonContractRoundStats.UpdateRuntime",
             "AuthoredPlacementRoundReport.FlushHostIfReady",
@@ -1618,15 +1620,26 @@ namespace Y4NGZCompany.Contracts._Shared
 
         // Sized from StepNames so adding a step cannot silently desync the two.
         private static readonly double[] StepMilliseconds = new double[StepNames.Length];
+        // A catch site and message per step, built once from StepNames: each step's first fault
+        // warns on its own, so a second step's fault is not hidden behind an earlier one's.
+        private static readonly string[] StepFailureSites = Array.ConvertAll(StepNames, name => "runtime-update." + name);
+        private static readonly string[] StepFailureMessages =
+            Array.ConvertAll(StepNames, name => "[MoonContracts] Runtime contract update failed in " + name);
+        // Children of the monster and side-objective steps use the same slow-pass line.
+        // Repeated per-target work is aggregated into fixed storage, never formatted on a fast pass.
+        private static readonly MoonContractStepRecorder SubSteps = new MoonContractStepRecorder(64);
+        // Internal so the Blackout Audit init, which runs inside the mechanics step, can put
+        // its BlackoutAudit.Init.* phases on this line too.
+        internal static readonly Action<string, long, bool> SubStepRecorder = SubSteps.Recorder;
         private static float _nextSlowPassLogAt;
         private static bool _patchOwnersLogged;
-        /// <summary>Landed-edge tracking for the A1 landing-hitch instrumentation.</summary>
+        /// <summary>Landed-edge tracking for the landing-hitch instrumentation.</summary>
         private static bool _shipWasLanded;
-        /// <summary>#716/A4: frames the contract mechanics chain stands aside for after
+        /// <summary>Frames the contract mechanics chain stands aside for after
         /// <c>shipHasLanded</c> flips. Vanilla stacks its own landing work — several
         /// <c>ES3.Save</c> calls among it — on that exact frame, and the contract runtime
         /// transition (Blackout zone init, the Whistleblower guard sweep, first-frame
-        /// contract spawns) piled onto the same one. Nothing in the chain or its consumers
+        /// contract spawns) would pile onto the same one. Nothing in the chain or its consumers
         /// reads a mechanics result before the next frame: the objective queries the HUD
         /// runs call their own Ensure* entry points, and the other steps in this
         /// postfix are independent subsystems.</summary>
@@ -1641,36 +1654,41 @@ namespace Y4NGZCompany.Contracts._Shared
         private static int _revealFrame = -1000;
 
         /// <summary>Called by the HUD as it reveals the contract card, so the pass covering
-        /// the reveal frame escapes the rate limit that used to silence exactly it.</summary>
+        /// the reveal frame escapes the rate limit that would otherwise silence it.</summary>
         internal static void MarkRevealFrame()
         {
             _revealFrame = Time.frameCount;
         }
 
+        internal static void ResetSessionState()
+        {
+            _shipWasLanded = false;
+            _landedDeferFramesRemaining = 0;
+            _revealFrame = -1000;
+        }
+
         [HarmonyPostfix]
         private static void Postfix()
         {
-            // #944 S11 U6: the whole runtime pass stands down while netcode is not listening.
-            // Run 1 line 71954 threw NotListeningException out of PayloadContract.TrySpawnCart on
-            // the teardown frame: RoundManager.Update still ticks after NetworkManager has stopped,
-            // and every step below can reach a spawn, a despawn or an RPC. This is the same guard
-            // ContractProgressionNetwork.EnsureNetworkHandlers uses (ContractProgressionNetwork.cs:67):
+            // The whole runtime pass stands down while netcode is not listening: RoundManager.Update
+            // still ticks on the teardown frame after NetworkManager has stopped (PayloadContract.TrySpawnCart
+            // threw NotListeningException there), and every step below can reach a spawn, a despawn or an RPC.
+            // This is the same guard ContractProgressionNetwork.EnsureNetworkHandlers uses (ContractProgressionNetwork.cs:67):
             // Singleton null-check plus IsListening, nothing weaker. Not a shutdown-only check -
             // it is also false before the session starts, which is the other frame range where the
             // chain has nothing to act on.
             //
-            // #951 S11H U3 (c): and it stands down while a disconnect is in flight. IsListening is
+            // It also stands down while a disconnect is in flight. IsListening is
             // still true on the frame GameNetworkManager.Disconnect resets the run state, which is
-            // exactly when the chain has the most to break: Test 3's 133.84 ms frame re-rolled
-            // Blacksite and re-ran interior injection on a level already being torn down (log
-            // 80181-80322). The rule itself is MoonContractRunGate, pinned by
+            // exactly when the chain has the most to break: it could re-roll Blacksite and re-run
+            // interior injection on a level already being torn down. The rule itself is MoonContractRunGate, pinned by
             // BlacksiteTierTwoThreeRegression.
             NetworkManager network = NetworkManager.Singleton;
             if (!MoonContractRunGate.ShouldRunRuntimePass(network != null && network.IsListening, MoonContractRunGate.Disconnecting))
                 return;
 
             LogRoundManagerUpdatePatchOwnersOnce();
-            // #802: outside the timed step chain on purpose - it is a no-op on every frame
+            // Outside the timed step chain on purpose - it is a no-op on every frame
             // but the few between StartGame and the floor finishing generation, and giving it
             // a timed step of its own would add a slow-pass report column for a line that never
             // costs anything.
@@ -1684,14 +1702,17 @@ namespace Y4NGZCompany.Contracts._Shared
                 // +1 because the counter also covers the pass that resumes the chain: the
                 // landed frame and the one after it are skipped, and landed + 2 runs it.
                 _landedDeferFramesRemaining = landed ? LandedTransitionDeferFrames + 1 : 0;
+                // Keep unclaimed preparation off the landing and contract-transition frames.
+                if (landed)
+                    BlacksitePreparationLane.Shared.HoldThrough(Time.frameCount + LandedTransitionDeferFrames);
                 if (!landed)
                     _revealFrame = -1000;
             }
 
-            // #716/A4: the landed frame and the one after it run the rest of the chain but
+            // The landed frame and the one after it run the rest of the chain but
             // leave the contract mechanics alone, so the transition lands clear of vanilla's
-            // landing burst. "Landed-frame" in the report still means the frame the contract
-            // transition actually ran on — now landed + LandedTransitionDeferFrames — so the
+            // landing burst. "Landed-frame" in the report means the frame the contract
+            // transition actually ran on — landed + LandedTransitionDeferFrames — so the
             // line keeps measuring the pass that owns the transition cost.
             bool runMechanics = true;
             bool landedFrame = false;
@@ -1707,67 +1728,127 @@ namespace Y4NGZCompany.Contracts._Shared
             int sinceReveal = Time.frameCount - _revealFrame;
             bool revealFrame = sinceReveal >= 0 && sinceReveal <= 1;
 
-            long passStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            long passStart = MoonContractStepRecorder.Timestamp();
+            // Each step has its own catch, so a step that throws every frame still lets every later
+            // step run, and the step that threw is charged its time up to the end of its catch.
+            long t0 = passStart;
             try
             {
-                // Execution order and failure semantics are unchanged from the untimed version:
-                // the steps run in the same sequence inside one try, so a throwing step still
-                // skips the rest of the pass and logs the same error.
-                long t0 = passStart;
                 if (runMechanics)
                     MoonContractState.UpdateActiveContractMechanics();
-                t0 = MarkStep(0, t0);
-                MoonEscalationState.UpdateRuntime();
-                t0 = MarkStep(1, t0);
-                CodeRebirthCrashedShipObjectiveState.UpdateRuntime();
-                t0 = MarkStep(2, t0);
-                ShipPowerEscalationObjectiveState.UpdateRuntime();
-                t0 = MarkStep(3, t0);
-                BlacksiteMonsterTargeting.UpdateRuntime();
-                t0 = MarkStep(4, t0);
-                InteriorInjectionService.UpdateRuntime();
-                t0 = MarkStep(5, t0);
-                // #393: InteriorSupportSpawner.UpdateRuntime moved out with the spawner and
-                // now runs from LethalCCTV's own RoundManager.Update postfix, so it is no
-                // longer one of this chain's timed steps.
-                ShadowRaidContract.UpdateRuntime();
-                t0 = MarkStep(6, t0);
-                MoonContractRoundStats.UpdateRuntime();
-                t0 = MarkStep(7, t0);
-                AuthoredPlacementRoundReport.FlushHostIfReady();
-                t0 = MarkStep(8, t0);
-                // #1195: Wesley's Interiors side objective - host poll, local sight check, replay.
-                SideObjectiveRuntime.UpdateRuntime();
-                t0 = MarkStep(9, t0);
-                // #1197: the local objective pity timer - reads the locate row, sends nothing.
-                ObjectiveHintRuntime.UpdateRuntime();
-                MarkStep(10, t0);
             }
             catch (Exception e)
             {
-                // #716/G5: this is a per-frame path. A fault that reproduces every frame used
-                // to write a full stack trace 60 times a second, which buries the first
-                // occurrence — the only one that carries the state that caused it.
-                MoonContractCatchReporter.Report(
-                    "runtime-update",
-                    "[MoonContracts] Runtime contract update failed",
-                    e,
-                    includeStackOnFirst: true);
+                ReportStepFailure(0, e);
             }
+            t0 = MarkStep(0, t0);
+            try
+            {
+                MoonEscalationState.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(1, e);
+            }
+            t0 = MarkStep(1, t0);
+            try
+            {
+                CodeRebirthCrashedShipObjectiveState.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(2, e);
+            }
+            t0 = MarkStep(2, t0);
+            try
+            {
+                ShipPowerEscalationObjectiveState.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(3, e);
+            }
+            t0 = MarkStep(3, t0);
+            try
+            {
+                using (new MoonContractTimingScope.Collection(SubStepRecorder))
+                    BlacksiteMonsterTargeting.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(4, e);
+            }
+            t0 = MarkStep(4, t0);
+            // InteriorSupportSpawner.UpdateRuntime runs from LethalCCTV's own RoundManager.Update postfix,
+            // so it is not one of this chain's timed steps.
+            // The Shadow Raid placement children (ShadowRaid.Place.*) join the slow-pass line.
+            try
+            {
+                using (new MoonContractTimingScope.Collection(SubStepRecorder))
+                    ShadowRaidContract.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(5, e);
+            }
+            t0 = MarkStep(5, t0);
+            try
+            {
+                MoonContractRoundStats.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(6, e);
+            }
+            t0 = MarkStep(6, t0);
+            try
+            {
+                AuthoredPlacementRoundReport.FlushHostIfReady();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(7, e);
+            }
+            t0 = MarkStep(7, t0);
+            // Wesley's Interiors side objective - host poll, local sight check, replay.
+            try
+            {
+                using (new MoonContractTimingScope.Collection(SubStepRecorder))
+                    SideObjectiveRuntime.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(8, e);
+            }
+            t0 = MarkStep(8, t0);
+            // The local objective pity timer - reads the locate row, sends nothing.
+            try
+            {
+                ObjectiveHintRuntime.UpdateRuntime();
+            }
+            catch (Exception e)
+            {
+                ReportStepFailure(9, e);
+            }
+            MarkStep(9, t0);
 
-            ReportIfSlow(ToMilliseconds(System.Diagnostics.Stopwatch.GetTimestamp() - passStart), landedFrame, revealFrame);
+            ReportIfSlow(MoonContractStepRecorder.ElapsedMilliseconds(passStart), landedFrame, revealFrame);
         }
 
         private static long MarkStep(int index, long stepStart)
         {
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepMilliseconds[index] = ToMilliseconds(now - stepStart);
+            long now = MoonContractStepRecorder.Timestamp();
+            StepMilliseconds[index] = MoonContractStepRecorder.ToMilliseconds(now - stepStart);
             return now;
         }
 
-        private static double ToMilliseconds(long ticks)
+        /// <summary>This is a per-frame path. A fault that reproduces every frame would write a full
+        /// stack trace 60 times a second, which buries the first occurrence — the only one that
+        /// carries the state that caused it — so each step warns once with the stack, then logs at
+        /// Debug.</summary>
+        private static void ReportStepFailure(int step, Exception e)
         {
-            return ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            MoonContractCatchReporter.Report(StepFailureSites[step], StepFailureMessages[step], e, includeStackOnFirst: true);
         }
 
         private static void ReportIfSlow(double passMilliseconds, bool landedFrame, bool revealFrame)
@@ -1778,9 +1859,9 @@ namespace Y4NGZCompany.Contracts._Shared
                 : SlowPassPlayThresholdMilliseconds;
             bool overThreshold = passMilliseconds >= threshold;
 
-            // A1: the landed frame and the reveal frame are the two frames the landing-hitch
-            // investigation actually needs, and the 5 s rate limit silenced exactly them —
-            // the landed frame armed the limit and the reveal 1.5 s later fell inside it. Both
+            // The landed frame and the reveal frame are the two frames the landing-hitch
+            // investigation needs, and the 5 s rate limit would silence them —
+            // the landed frame arms the limit and the reveal 1.5 s later falls inside it. Both
             // are exempt from the limit, and the landed frame reports once per round even when
             // it is under threshold so the baseline is on record rather than inferred from
             // silence. Neither line is on the diagnostics toggle: they are once per round.
@@ -1812,22 +1893,23 @@ namespace Y4NGZCompany.Contracts._Shared
             line.Append("ms:");
             for (int i = 0; i < StepMilliseconds.Length; i++)
             {
-                if (StepMilliseconds[i] < StepReportThresholdMilliseconds)
+                if (StepMilliseconds[i] < MoonContractStepRecorder.ReportThresholdMilliseconds)
                     continue;
                 line.Append(' ');
                 line.Append(StepNames[i]);
                 line.Append('=');
                 line.Append(StepMilliseconds[i].ToString("0.00"));
                 line.Append("ms");
-                // #503: the contract mechanics step owns a whole chain of its own, so when it
+                // The contract mechanics step owns a whole chain of its own, so when it
                 // is the reported step its nested breakdown is inlined right behind it.
                 if (i == 0)
                 {
                     line.Append(" [");
-                    MoonContractState.AppendMechanicsBreakdown(line, StepReportThresholdMilliseconds);
+                    MoonContractState.AppendMechanicsBreakdown(line, MoonContractStepRecorder.ReportThresholdMilliseconds);
                     line.Append(" ]");
                 }
             }
+            SubSteps.AppendTo(line);
 
             if (warn)
                 ContractsBootstrap.Log?.LogWarning(line.ToString());
@@ -1838,6 +1920,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static void ClearStepTimes()
         {
+            SubSteps.Clear();
             for (int i = 0; i < StepMilliseconds.Length; i++)
                 StepMilliseconds[i] = 0.0;
             MoonContractState.ClearMechanicsStepTimes();
@@ -1893,7 +1976,7 @@ namespace Y4NGZCompany.Contracts._Shared
             }
             catch (Exception e)
             {
-                // #716/G5: one hit per swing, so a persistent fault repeats indefinitely at
+                // One hit per swing, so a persistent fault repeats indefinitely at
                 // Debug and is never seen. Surface the first one.
                 MoonContractCatchReporter.Report(
                     "enemy-hit-stats",
@@ -1912,7 +1995,7 @@ namespace Y4NGZCompany.Contracts._Shared
             try
             {
                 MoonContractRoundStats.NotifyEnemyKilled(__instance);
-                // #804: the extermination cull is counted off this same postfix. Vanilla drives
+                // The extermination cull is counted off this same postfix. Vanilla drives
                 // KillEnemy through KillEnemyClientRpc on every peer, so each machine arrives at
                 // the same count without any Contracted networking. It filters on the contract
                 // and the species itself, so this is a per-kill dictionary miss on every other
@@ -1921,7 +2004,7 @@ namespace Y4NGZCompany.Contracts._Shared
             }
             catch (Exception e)
             {
-                // #716/G5: see the hit-stat postfix above.
+                // See the hit-stat postfix above.
                 MoonContractCatchReporter.Report(
                     "enemy-kill-stats",
                     "[MoonContracts.ReportStats] Enemy kill stat capture failed",
@@ -1930,13 +2013,10 @@ namespace Y4NGZCompany.Contracts._Shared
         }
     }
 
-    // #716/B3: WhistleblowerEnemySpawnPatch used to sit here as a second
-    // RoundManager.Update postfix calling MoonContractState.EnsureWhistleblowerTarget.
-    // MoonContractRuntimePatch already reaches the same call every frame through
-    // UpdateActiveContractMechanics -> UpdateWhistleblowerContract, so this postfix only
-    // ever added a duplicate spawned-enemy scan per frame — and, being ungated, ran the
-    // whole placement search during descent and in orbit. Removed; the mechanics branch is
-    // the single owner.
+    // MoonContractRuntimePatch reaches EnsureWhistleblowerTarget every frame through
+    // UpdateActiveContractMechanics -> UpdateWhistleblowerContract, so the mechanics branch is its
+    // single owner; a second RoundManager.Update postfix would only add a duplicate spawned-enemy scan
+    // per frame and, being ungated, run the whole placement search during descent and in orbit.
 
     [HarmonyPatch]
     internal static class WhistleblowerEnemySpawnGuardPatch
@@ -1956,29 +2036,6 @@ namespace Y4NGZCompany.Contracts._Shared
 
             __result = default;
             return false;
-        }
-    }
-
-    [HarmonyPatch]
-    internal static class WhistleblowerEnemyIndexSpawnGuardPatch
-    {
-        private static IEnumerable<MethodBase> TargetMethods()
-        {
-            MethodInfo method = AccessTools.Method(
-                typeof(RoundManager),
-                "SpawnEnemyGameObject",
-                new[] { typeof(Vector3), typeof(float), typeof(int) });
-
-            if (method != null)
-                yield return method;
-            else
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Could not find RoundManager.SpawnEnemyGameObject(Vector3,float,int); Whistleblower index spawn guard was not patched.");
-        }
-
-        private static bool Prefix(RoundManager __instance, int enemyIndex)
-        {
-            EnemyType enemyType = MoonContractState.ResolveLevelEnemyType(__instance, enemyIndex);
-            return MoonContractState.ShouldAllowWhistleblowerSpawn(enemyType);
         }
     }
 }

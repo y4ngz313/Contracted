@@ -75,7 +75,7 @@ namespace Y4NGZCompany.Contracts._Shared
         internal const string RubberRooms = "RubberRooms";
         internal const string ToyStore = "ToyStore";
 
-        internal const string FallbackTitle = "Complete the optional objective";
+        internal const string FallbackTitle = "Complete the objective";
         internal const string FallbackClaimVerb = "Collect the reward";
 
         private const SideObjectiveSightKind Prop = SideObjectiveSightKind.Prop;
@@ -92,7 +92,7 @@ namespace Y4NGZCompany.Contracts._Shared
             new SideObjectiveCopy(GrandArmory, "Morse", "Decipher the morse code", "Open the case", Prop),
 
             // Atlantean Citadel - "Open vault".
-            new SideObjectiveCopy(AtlanteanCitadel, "Weight", "Fill the waters of tribute", "Open the vault", Prop), // INFERRED: "Weight" is the tribute lever puzzle.
+            new SideObjectiveCopy(AtlanteanCitadel, "Weight", "Fill the tribute waters", "Open the vault", Prop), // INFERRED: "Weight" is the tribute lever puzzle.
             new SideObjectiveCopy(AtlanteanCitadel, "Fountains", "Turn on the fountains", "Open the vault", Prop),
             new SideObjectiveCopy(AtlanteanCitadel, "Stars", "Seek the hidden stars", "Open the vault", Prop),
 
@@ -102,8 +102,8 @@ namespace Y4NGZCompany.Contracts._Shared
             new SideObjectiveCopy(Carnival, "Wind", "Brave the wind", "Press the button", Prop), // INFERRED: ExplosionFaceAnimator and Cages props.
 
             // Asten Lab - "Open door". No published names; every row INFERRED from keys and props.
-            new SideObjectiveCopy(AstenLab, "Security", "Check the security monitors", "Open the door", Prop), // INFERRED: SecurityMonitors completes it.
-            new SideObjectiveCopy(AstenLab, "Contamination", "Kill the contaminated fleas", "Open the door", Enemy), // INFERRED: ContaminatedFleaSpawner, 5 kills.
+            new SideObjectiveCopy(AstenLab, "Security", "Check the monitors", "Open the door", Prop), // INFERRED: SecurityMonitors completes it.
+            new SideObjectiveCopy(AstenLab, "Contamination", "Kill the fleas", "Open the door", Enemy), // INFERRED: ContaminatedFleaSpawner, 5 kills.
             new SideObjectiveCopy(AstenLab, "Lockdown", "Lift the lockdown", "Open the door", Prop), // INFERRED: AcidMakingObjective feeds AcidTrigger.
 
             // Expanded Facility - "Twist dial". INFERRED: changelog order does not match prop names.
@@ -119,12 +119,12 @@ namespace Y4NGZCompany.Contracts._Shared
             // Fractured Complex - "Open doors".
             new SideObjectiveCopy(FracturedComplex, "Fusebox", "Fix the power panels", "Open the doors", Prop),
             new SideObjectiveCopy(FracturedComplex, "Pressure", "Stabilise the pressure", "Open the doors", Prop),
-            new SideObjectiveCopy(FracturedComplex, "Security", "Traverse the security room", "Open the doors", Prop),
+            new SideObjectiveCopy(FracturedComplex, "Security", "Cross the security room", "Open the doors", Prop),
 
             // Greenhouse - "Open doors". Plasma is sighted on its CockroachPatch props; the
             // renderer-less MatchItemSpawner beside them is sighted at its transform.
             new SideObjectiveCopy(Greenhouse, "Towers", "Power the towers", "Open the doors", Prop),
-            new SideObjectiveCopy(Greenhouse, "Pressure", "Stabilise the water pressure", "Open the doors", Prop),
+            new SideObjectiveCopy(Greenhouse, "Pressure", "Stabilise the pressure", "Open the doors", Prop),
             new SideObjectiveCopy(Greenhouse, "Plasma", "Burn the Blatodara", "Open the doors", Prop),
 
             // Art Gallery - no trigger text: a codepad on the container claims it.

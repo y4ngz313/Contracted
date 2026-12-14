@@ -7,7 +7,6 @@ using UnityEngine.AI;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts.ShadowRaid;
 using Y4NGZCompany.Contracts._Shared;
-using Y4NGZCompany.Contracts.Defuse;
 using Y4NGZCompany.Contracts.Payload;
 using Y4NGZCompany.Facility.Interior;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
@@ -15,10 +14,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     internal static class BlacksiteHardDriveObjectiveService
     {
         private const float ExpectedTargetRadius = 1.75f;
-        private const float DriveVerticalOffset = 0.14f;
-        // #314 D8: the deterministic pose scan walks every inside AI node with a NavMesh sample and
-        // a path-distance estimate. While the drive is unresolvable that ran at the mission refresh
-        // rate, so a failure now backs off and a success is cached for the round.
+        // The deterministic pose scan walks every inside AI node with a NavMesh sample and
+        // a path-distance estimate, so a failure backs off and a success is cached for the round.
         private const float TargetResolveRetrySeconds = 5f;
         // The resolve backoff is per mission: two missions sharing one static clock would let the
         // first one's failed attempt silence the second's retry for the whole window.
@@ -99,22 +96,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 && drive.SoldierCarrierNetworkId == mission.CarrierNetworkId;
         }
 
-        internal static void InitializeMissionServer(BlacksiteRetrievalMissionController mission)
-        {
-            if (mission == null || !mission.IsServer || !mission.IsInitialized)
-                return;
-            RegisterMission(mission);
-            TryResolveMissionTargetAndDriveServer(mission);
-        }
-
         internal static void UpdateMissionServer(BlacksiteRetrievalMissionController mission)
         {
             if (mission == null || !mission.IsServer || mission.IsTerminal || !mission.IsInitialized)
                 return;
 
             MoonContractType current = MoonContractState.GetCurrentContract();
-            // #1075: "the contract changed" is only a fact when the reading is a real contract. A
-            // None read can now also mean the assignment table is momentarily unresolved (no current
+            // "The contract changed" is only a fact when the reading is a real contract. A
+            // None read can also mean the assignment table is momentarily unresolved (no current
             // level mid-transition), and tearing a live mission down over that would be a
             // false abort, so an unresolved tick simply skips the comparison and re-asks next tick.
             // Host-side: the guard above already returned off the server, so this is not the client
@@ -144,7 +133,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
 
             BlacksiteHardDriveState state = drive.GetPhysicalState(out ulong carrierId);
-            // #1219 B3: a soldier-held drive the manifest owns is reported by the manifest's
+            // A soldier-held drive the manifest owns is reported by the manifest's
             // ReconcileDriveCarriers alone (the record is the custody truth); every other state keeps
             // this owner.
             if (state == BlacksiteHardDriveState.SoldierHeld && mission.Objectives != null
@@ -157,7 +146,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // An untouched, never-carried drive cannot displace itself. Latch the
                 // expected-target assessment instead of re-deriving it from the item
                 // transform, which jitters across the radius during fall/settle cycles
-                // and previously flapped the mission state and contract HUD every tick.
+                // and would flap the mission state and contract HUD every tick.
                 float distance = Vector3.Distance(drive.transform.position, mission.TargetPosition);
                 if (distance <= ExpectedTargetRadius
                     || mission.DriveState == BlacksiteHardDriveState.AtExpectedTarget)
@@ -165,11 +154,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     state = BlacksiteHardDriveState.AtExpectedTarget;
                     if (distance > ExpectedTargetRadius)
                     {
-                        BlacksiteDiagnostics.LogRateLimited(
-                            "drive-expected-target-latch",
-                            10f,
-                            "Drive",
-                            $"expected-target latch held; physical distance {distance:0.00}m exceeds radius {ExpectedTargetRadius:0.00}m at {drive.transform.position}.");
+                        if (BlacksiteDiagnostics.AllowRateLimited("drive-expected-target-latch", 10f)
+                            && BlacksiteDiagnostics.AllowLine())
+                            BlacksiteDiagnostics.Log(
+                                "Drive",
+                                $"expected-target latch held; physical distance {distance:0.00}m exceeds radius {ExpectedTargetRadius:0.00}m at {drive.transform.position}.");
                     }
                 }
             }
@@ -180,7 +169,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (drive == null)
                 return;
-            if (drive.OriginContract == MoonContractType.ShadowRaid)
+            // A4-F9: a prior round's Shadow Raid drive left aboard the ship survives round cleanup
+            // so the crew can sell it; ignore it when checking this round's Shadow Raid objective.
+            if (drive.OriginContract == MoonContractType.ShadowRaid && ShadowRaidContract.IsCurrentRoundDrive(drive))
                 ShadowRaidContract.NotifyHardDriveFound(source);
 
             BlacksiteRetrievalMissionController mission = FindMission(drive.MissionNetworkId);
@@ -238,18 +229,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return;
             }
 
-            if (drive.ShouldCleanupUntouchedEventDrive())
-            {
-                NetworkObject networkObject = drive.NetworkObject;
-                if (networkObject != null && networkObject.IsSpawned)
-                    networkObject.Despawn(destroy: true);
-                else
-                    UnityEngine.Object.Destroy(drive.gameObject);
-                ContractsBootstrap.Log?.LogInfo(
-                    $"[MoonContracts.Blacksite] Removed untouched event hard drive during {reason}.");
-                return;
-            }
-
             drive.DetachMissionServer();
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts.Blacksite] Preserved touched or contract-owned hard drive during {reason}.");
@@ -301,26 +280,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 ? target.Drive.GetComponent<BreachHardDriveItem>()
                 : FindDriveForMission(mission);
 
-            if (BlacksiteRetrievalRules.UsesEmbeddedHardDrive(mission.Contract))
-            {
-                if (drive == null)
-                    return;
-                drive.ConfigureObjectiveServer(
-                    mission.Contract,
-                    mission.MissionNetworkId,
-                    eventCreated: false);
-            }
-            else if (BlacksiteRetrievalRules.CreatesEventHardDrive(mission.Contract))
-            {
-                drive = drive ?? SpawnEventHardDriveServer(mission, target);
-            }
-            else
-            {
+            if (!BlacksiteRetrievalRules.UsesEmbeddedHardDrive(mission.Contract) || drive == null)
                 return;
-            }
-
-            if (drive == null)
-                return;
+            drive.ConfigureObjectiveServer(mission.Contract, mission.MissionNetworkId);
             mission.SetDriveServer(drive);
             UpdateMissionServer(mission);
         }
@@ -335,78 +297,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     return PayloadContract.TryGetBlacksiteRetrievalTarget(out target);
                 case MoonContractType.ShadowRaid:
                     return ShadowRaidContract.TryGetBlacksiteRetrievalTarget(out target);
-                // #941 S11 U3: the Defuse arm is gone with the Defuse adapter. It only supplied a
-                // first-approach pose; UsesEmbeddedHardDrive already rejected Defuse above, and
-                // Defuse now runs the default raid, whose apparatus comes from the filtered
-                // fallback in BlacksiteObjectiveManifestController.Raid.cs.
+                // Only the contracts above supply a first-approach pose. Every other
+                // contract is rejected by UsesEmbeddedHardDrive above and runs the default
+                // raid, whose apparatus comes from the filtered fallback in
+                // BlacksiteObjectiveManifestController.Raid.cs.
                 default:
                     target = default;
                     return false;
             }
-        }
-
-        private static BreachHardDriveItem SpawnEventHardDriveServer(
-            BlacksiteRetrievalMissionController mission,
-            BlacksiteRetrievalTargetPose target)
-        {
-            BreachHardDriveItem existing = FindDriveForMission(mission);
-            if (existing != null)
-                return existing;
-
-            if (!BreachHardDriveItemRegistry.TryGet(out Item item) || item?.spawnPrefab == null)
-            {
-                ContractsBootstrap.Log?.LogWarning(
-                    "[MoonContracts.Blacksite] Hard-drive item prefab is unavailable.");
-                return null;
-            }
-
-            Transform props = StartOfRound.Instance?.propsContainer;
-            GameObject spawned = UnityEngine.Object.Instantiate(
-                item.spawnPrefab,
-                target.Position + Vector3.up * DriveVerticalOffset,
-                target.Rotation,
-                props);
-            if (spawned == null)
-                return null;
-
-            spawned.name = $"BlacksiteRetrieval_HardDrive_{mission.MissionNetworkId}";
-            if (!spawned.activeSelf)
-                spawned.SetActive(true);
-
-            PhysicsProp prop = spawned.GetComponent<PhysicsProp>();
-            if (prop != null)
-            {
-                prop.itemProperties = item;
-                prop.isInFactory = true;
-                prop.fallTime = 0f;
-                prop.startFallingPosition = spawned.transform.localPosition;
-                prop.targetFloorPosition = spawned.transform.localPosition;
-                prop.SetScrapValue(BreachHardDriveItemRegistry.ScrapValue);
-            }
-
-            NetworkObject networkObject = spawned.GetComponent<NetworkObject>();
-            BreachHardDriveItem drive = spawned.GetComponent<BreachHardDriveItem>();
-            if (networkObject == null || drive == null)
-            {
-                ContractsBootstrap.Log?.LogWarning(
-                    "[MoonContracts.Blacksite] Hard-drive prefab lacks required network components.");
-                UnityEngine.Object.Destroy(spawned);
-                return null;
-            }
-
-            if (!networkObject.IsSpawned)
-                networkObject.Spawn();
-            if (props != null)
-                networkObject.TrySetParent(props);
-            drive.ConfigureObjectiveServer(mission.Contract, mission.MissionNetworkId, true);
-            RegisterDrive(drive);
-            if (RoundManager.Instance != null)
-                RoundManager.Instance.totalScrapValueInLevel += BreachHardDriveItemRegistry.ScrapValue;
-
-            ContractsBootstrap.Log?.LogInfo(
-                $"[MoonContracts.Blacksite] Spawned {mission.Contract} mission hard drive " +
-                $"at {target.Position} via {target.Source}.");
-            return drive;
         }
 
         private static BreachHardDriveItem FindDriveForMission(

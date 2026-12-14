@@ -51,5 +51,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         internal static string Target(EnemyAI enemy) =>
             enemy != null ? "monster:" + enemy.GetType().Name : None;
+
+        // #1840: the Y4NGZ Upgrades courier drone, one per lobby, so it needs no id.
+        internal const string DroneTarget = "drone";
     }
 }

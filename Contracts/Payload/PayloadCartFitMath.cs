@@ -1,10 +1,11 @@
 using System;
 using System.Collections.Generic;
+using Y4NGZCompany.Facility.Interior.Placement;
 
 namespace Y4NGZCompany.Contracts.Payload
 {
     /// <summary>A doorway position projected into fractional grid-cell coordinates.</summary>
-    internal readonly struct PayloadCartDoorwayCell
+    internal readonly struct PayloadCartDoorwayCell : IPlacementDoorwayCell<PayloadCartDoorwayCell>
     {
         internal readonly float I;
         internal readonly float J;
@@ -14,13 +15,17 @@ namespace Y4NGZCompany.Contracts.Payload
             I = i;
             J = j;
         }
+
+        float IPlacementDoorwayCell<PayloadCartDoorwayCell>.I => I;
+        float IPlacementDoorwayCell<PayloadCartDoorwayCell>.J => J;
+        PayloadCartDoorwayCell IPlacementDoorwayCell<PayloadCartDoorwayCell>.At(float i, float j) => new PayloadCartDoorwayCell(i, j);
     }
 
     /// <summary>
     /// One clearance tier the fit may settle for. Tiers are tried preferred-first; a
     /// lower tier drops the travel lane and then narrows the pusher strip so a cramped room
-    /// still gets a cart on genuinely clear floor rather than the old tile-center guess. The
-    /// strip is never dropped outright: the player grabs the cart from behind the handle (#877).
+    /// still gets a cart on genuinely clear floor. The
+    /// strip is never dropped outright: the player grabs the cart from behind the handle.
     /// </summary>
     internal readonly struct PayloadCartFitTier
     {
@@ -81,6 +86,33 @@ namespace Y4NGZCompany.Contracts.Payload
     }
 
     /// <summary>
+    /// What the spawn order reads of one scanned tile's fitted pose, kept pure so both
+    /// orders are tested headless. <see cref="EntranceDistance"/> is the NavMesh walk the placer
+    /// measured (from the main door in raid mode, from the nearest inside entrance in free mode);
+    /// <see cref="FitScore"/> is the tile's best <see cref="PayloadCartFitCandidate.Score"/>.
+    /// </summary>
+    internal readonly struct PayloadCartRankKey
+    {
+        /// <summary>A complete NavMesh walk reached the fitted pose.</summary>
+        internal readonly bool Walkable;
+        internal readonly float EntranceDistance;
+        internal readonly bool IsRoom;
+        internal readonly float FitScore;
+
+        /// <summary>The last tie-break, compared ordinally; never null.</summary>
+        internal readonly string TileName;
+
+        internal PayloadCartRankKey(bool walkable, float entranceDistance, bool isRoom, float fitScore, string tileName)
+        {
+            Walkable = walkable;
+            EntranceDistance = entranceDistance;
+            IsRoom = isRoom;
+            FitScore = fitScore;
+            TileName = tileName ?? string.Empty;
+        }
+    }
+
+    /// <summary>
     /// Pure rectangle-fit and scoring over a boolean clear-cell mask — no UnityEngine, no
     /// physics — so the Payload cart spawn search is testable headless. The cart is an
     /// oriented rectangle of <c>widthCells x bodyLengthCells</c>; behind its handle (local +Z)
@@ -92,7 +124,7 @@ namespace Y4NGZCompany.Contracts.Payload
     internal static class PayloadCartFitMath
     {
         /// <summary>
-        /// Pull toward the room centre (#1271: the cart spawns in the middle of the room, clear of
+        /// Pull toward the room centre (the cart spawns in the middle of the room, clear of
         /// every wall and object). It dominates the pose: one metre off centre outweighs the whole
         /// swing of the other terms, doorway facing (-1.5..+1.5) plus border (0..1) plus runway
         /// (0..2), which is 6.0; their largest positive sum is 4.5. The tier bonus never competes
@@ -123,14 +155,27 @@ namespace Y4NGZCompany.Contracts.Payload
         internal const float DoorwayExclusionCells = 1f;
 
         /// <summary>
-        /// Chebyshev margin in cells between the rectangle and any cell that drops away (#877).
+        /// Chebyshev margin in cells between the rectangle and any cell that drops away.
         /// The runway measurement stops at a ledge instead of rejecting it, so nothing else keeps
         /// the cart off a walkway above a pit; two cells is a metre of floor between the widest
         /// part of the rectangle and the lip, which survives the shove a Blacksite operator gives it.
         /// </summary>
         internal const int DropExclusionCells = 2;
 
-        // #1305 C1 (D6): one clear-sum buffer for every refit; the fit runs on the main thread only.
+        /// <summary>
+        /// The least entrance walk to a fitted pose, so the cart never starts beside the
+        /// entrance. Poses short of it are ranked after every pose past it.
+        /// </summary>
+        internal const float MinEntranceWalkMeters = 25f;
+
+        /// <summary>The entrance-walk band ranked first (60-120 m), then deeper, then shallower.</summary>
+        internal const float SpawnBandNearMeters = 60f;
+        internal const float SpawnBandFarMeters = 120f;
+
+        /// <summary>The band centre: within a band the raid order takes the walk nearest it first.</summary>
+        private const float SpawnBandCentreMeters = (SpawnBandNearMeters + SpawnBandFarMeters) * 0.5f;
+
+        // One clear-sum buffer for every refit; the fit runs on the main thread only.
         private static int[] _clearSums = new int[0];
 
         /// <summary>
@@ -175,17 +220,14 @@ namespace Y4NGZCompany.Contracts.Payload
 
                 for (int quadrant = 0; quadrant < 4; quadrant++)
                 {
-                    bool alongJ = quadrant == 0 || quadrant == 2;
-                    int rectW = alongJ ? widthCells : along;
-                    int rectH = alongJ ? along : widthCells;
-                    if (rectW > cellsX || rectH > cellsZ)
+                    if (!PlacementGridMath.TryQuadrantRect(quadrant, widthCells, along, cellsX, cellsZ, out int rectW, out int rectH))
                         continue;
 
                     for (int j0 = 0; j0 + rectH <= cellsZ; j0++)
                     {
                         for (int i0 = 0; i0 + rectW <= cellsX; i0++)
                         {
-                            if (CountClear(sums, cellsX, i0, j0, rectW, rectH) != rectW * rectH)
+                            if (PlacementGridMath.CountClear(sums, cellsX, i0, j0, rectW, rectH) != rectW * rectH)
                                 continue;
 
                             if (TouchesDoorway(doorways, i0, j0, rectW, rectH))
@@ -304,33 +346,13 @@ namespace Y4NGZCompany.Contracts.Payload
             IReadOnlyList<PayloadCartDoorwayCell> doorways,
             float tierBonus)
         {
-            float di = (candidate.BodyCenterI - tileCenterI) * cellSizeMeters;
-            float dj = (candidate.BodyCenterJ - tileCenterJ) * cellSizeMeters;
-            candidate.CenteringScore = -CenteringWeightPerMeter * (float)Math.Sqrt(di * di + dj * dj);
+            candidate.CenteringScore = PlacementGridMath.CenteringScore(
+                CenteringWeightPerMeter, candidate.BodyCenterI, candidate.BodyCenterJ, tileCenterI, tileCenterJ, cellSizeMeters);
 
             // Travel direction is away from the handle. The best doorway it points at scores.
             float travelI = -candidate.HandleI;
             float travelJ = -candidate.HandleJ;
-            float bestFacing = 0f;
-            if (doorways != null && doorways.Count > 0)
-            {
-                bestFacing = -1f;
-                for (int d = 0; d < doorways.Count; d++)
-                {
-                    float toDoorI = doorways[d].I - candidate.BodyCenterI;
-                    float toDoorJ = doorways[d].J - candidate.BodyCenterJ;
-                    float length = (float)Math.Sqrt(toDoorI * toDoorI + toDoorJ * toDoorJ);
-                    if (length < 1e-4f)
-                        continue;
-
-                    float facing = (travelI * toDoorI + travelJ * toDoorJ) / length;
-                    if (facing > bestFacing)
-                        bestFacing = facing;
-                }
-
-                if (bestFacing < -1f)
-                    bestFacing = 0f;
-            }
+            float bestFacing = PlacementGridMath.BestDoorwayFacing(doorways, candidate.BodyCenterI, candidate.BodyCenterJ, travelI, travelJ);
 
             candidate.DoorwayScore = DoorwayFacingWeight * bestFacing;
             candidate.BorderScore = BorderClearWeight * MeasureBorderClearFraction(clear, cellsX, cellsZ, i0, j0, rectW, rectH);
@@ -455,7 +477,7 @@ namespace Y4NGZCompany.Contracts.Payload
 
                 if (i < 0 || j < 0 || i + w > cellsX || j + h > cellsZ)
                     break;
-                if (CountClear(sums, cellsX, i, j, w, h) != w * h)
+                if (PlacementGridMath.CountClear(sums, cellsX, i, j, w, h) != w * h)
                     break;
                 runway++;
             }
@@ -473,39 +495,7 @@ namespace Y4NGZCompany.Contracts.Payload
             int rectW,
             int rectH)
         {
-            int total = 0;
-            int clearCount = 0;
-
-            for (int i = i0 - 1; i <= i0 + rectW; i++)
-            {
-                AccumulateBorderCell(clear, cellsX, cellsZ, i, j0 - 1, ref total, ref clearCount);
-                AccumulateBorderCell(clear, cellsX, cellsZ, i, j0 + rectH, ref total, ref clearCount);
-            }
-
-            for (int j = j0; j < j0 + rectH; j++)
-            {
-                AccumulateBorderCell(clear, cellsX, cellsZ, i0 - 1, j, ref total, ref clearCount);
-                AccumulateBorderCell(clear, cellsX, cellsZ, i0 + rectW, j, ref total, ref clearCount);
-            }
-
-            return total > 0 ? clearCount / (float)total : 0f;
-        }
-
-        private static void AccumulateBorderCell(
-            bool[] clear,
-            int cellsX,
-            int cellsZ,
-            int i,
-            int j,
-            ref int total,
-            ref int clearCount)
-        {
-            total++;
-            if (i < 0 || j < 0 || i >= cellsX || j >= cellsZ)
-                return;
-
-            if (clear[j * cellsX + i])
-                clearCount++;
+            return PlacementGridMath.MeasureBorderClearFraction(clear, cellsX, cellsZ, i0, j0, rectW, rectH);
         }
 
         private static int[] BuildClearSums(bool[] clear, int cellsX, int cellsZ)
@@ -513,27 +503,80 @@ namespace Y4NGZCompany.Contracts.Payload
             int length = (cellsX + 1) * (cellsZ + 1);
             int[] sums = _clearSums.Length >= length ? _clearSums : (_clearSums = new int[length]);
             Array.Clear(sums, 0, length);
-            int stride = cellsX + 1;
-            for (int j = 0; j < cellsZ; j++)
-            {
-                int rowSum = 0;
-                for (int i = 0; i < cellsX; i++)
-                {
-                    if (clear[j * cellsX + i])
-                        rowSum++;
-                    sums[(j + 1) * stride + (i + 1)] = sums[j * stride + (i + 1)] + rowSum;
-                }
-            }
-
+            PlacementGridMath.FillClearSums(clear, cellsX, cellsZ, sums);
             return sums;
         }
 
-        private static int CountClear(int[] sums, int cellsX, int i0, int j0, int w, int h)
+        /// <summary>Band rank of an entrance walk: 0 in band, 1 deeper, 2 shallower.</summary>
+        internal static int SpawnBand(float walk)
         {
-            int stride = cellsX + 1;
-            int i1 = i0 + w;
-            int j1 = j0 + h;
-            return sums[j1 * stride + i1] - sums[j0 * stride + i1] - sums[j1 * stride + i0] + sums[j0 * stride + i0];
+            return walk < SpawnBandNearMeters ? 2 : walk > SpawnBandFarMeters ? 1 : 0;
+        }
+
+        internal static string SpawnBandName(float walk)
+        {
+            int band = SpawnBand(walk);
+            return band == 0 ? "in" : band == 1 ? "deep" : "shallow";
+        }
+
+        /// <summary>
+        /// The raid-mode spawn order, measured from the main door the
+        /// soldiers haul to. Walkable poses first, then poses at least <see cref="MinEntranceWalkMeters"/>
+        /// out, then the band (60-120 m, past 120 m, short of 60 m), rooms before transit tiles, the walk
+        /// nearest the band centre (90 m), and the tile name. The fit score is not read.
+        /// </summary>
+        internal static int CompareRaidRank(in PayloadCartRankKey a, in PayloadCartRankKey b)
+        {
+            int order = CompareReachThenDepth(a, b);
+            if (order != 0)
+                return order;
+            order = SpawnBand(a.EntranceDistance).CompareTo(SpawnBand(b.EntranceDistance));
+            if (order != 0)
+                return order;
+            if (a.IsRoom != b.IsRoom)
+                return a.IsRoom ? -1 : 1;
+            return CompareBandCentreThenName(a, b);
+        }
+
+        /// <summary>
+        /// The free-mode spawn order, used when no Blacksite raid can happen this round, so
+        /// no soldier haul shapes it. Walkable poses first, then poses at least
+        /// <see cref="MinEntranceWalkMeters"/> out, then rooms before transit tiles, then the band, then
+        /// the better centred pose (higher fit score), then the walk nearest 90 m, and the tile name.
+        /// </summary>
+        internal static int CompareFreeRank(in PayloadCartRankKey a, in PayloadCartRankKey b)
+        {
+            int order = CompareReachThenDepth(a, b);
+            if (order != 0)
+                return order;
+            if (a.IsRoom != b.IsRoom)
+                return a.IsRoom ? -1 : 1;
+            order = SpawnBand(a.EntranceDistance).CompareTo(SpawnBand(b.EntranceDistance));
+            if (order != 0)
+                return order;
+            order = b.FitScore.CompareTo(a.FitScore);
+            if (order != 0)
+                return order;
+            return CompareBandCentreThenName(a, b);
+        }
+
+        private static int CompareReachThenDepth(in PayloadCartRankKey a, in PayloadCartRankKey b)
+        {
+            if (a.Walkable != b.Walkable)
+                return a.Walkable ? -1 : 1;
+            bool aFar = a.EntranceDistance >= MinEntranceWalkMeters;
+            bool bFar = b.EntranceDistance >= MinEntranceWalkMeters;
+            if (aFar != bFar)
+                return aFar ? -1 : 1;
+            return 0;
+        }
+
+        private static int CompareBandCentreThenName(in PayloadCartRankKey a, in PayloadCartRankKey b)
+        {
+            int byDistance = Math.Abs(a.EntranceDistance - SpawnBandCentreMeters).CompareTo(Math.Abs(b.EntranceDistance - SpawnBandCentreMeters));
+            if (byDistance != 0)
+                return byDistance;
+            return string.CompareOrdinal(a.TileName, b.TileName);
         }
     }
 }

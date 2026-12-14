@@ -30,6 +30,14 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             NetworkVariableReadPermission.Everyone,
             NetworkVariableWritePermission.Server);
 
+        // NEW-22a: vanilla's EnemyAI.isOutside is not replicated automatically on custody world flips,
+        // so clients never saw IsInsideFacility flip false during outdoor Blacksite extraction and
+        // missed the lethal HUD card tint. Replicate his world flag alongside _custodyEscort.
+        private readonly NetworkVariable<bool> _replicatedOutside = new NetworkVariable<bool>(
+            false,
+            NetworkVariableReadPermission.Everyone,
+            NetworkVariableWritePermission.Server);
+
         // Server-only custody bookkeeping. None of it is replicated: the escort id above is all a
         // client needs, and every decision below is taken on the host.
         private int _custodyEscortMember = -1;
@@ -48,8 +56,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private BlacksiteSoldierAI _attachedCarrier;
         private Vector3 _attachedSeat;
         private Vector3 _attachedVelocity;
-        // His solid root capsule (WhistleblowerEnemyRegistry.EnsureBodyCollider), off while held.
-        private CapsuleCollider _attachedBodyCollider;
 
         // #1293 R2: where he is held, metres in his carrier's yaw frame: 0.55 m behind him and
         // 0.35 m to his left, held by the arm.
@@ -84,8 +90,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             ? BlacksiteObjectiveManifestController.Resolve(_custodyEscort.Value)?.GetComponent<BlacksiteSoldierAI>()
             : null;
 
-        /// <summary>True while he is in the facility. The observation path tests against it.</summary>
-        internal bool IsInsideFacility => !isOutside;
+        /// <summary>True while he is in the facility. The observation path and HUD extraction tint read it.</summary>
+        internal bool IsInsideFacility => (IsServer || NetworkManager.Singleton == null || !NetworkManager.Singleton.IsListening)
+            ? !isOutside
+            : !_replicatedOutside.Value;
 
         /// <summary>
         /// Takes the witness into custody. Refuses off the server, with the escort switched off,
@@ -111,6 +119,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (!BlacksiteCustodyPolicy.CanBegin(stage, witnessAlive: true, escortAlive: true, takeDistanceMetres: reach))
                 return false;
 
+            CloseOpportunityServer();
             SetCustodyEscortServer(escort);
             _custodyTakenAt = Time.time;
 
@@ -390,13 +399,23 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #1293 R2: the attachment, on every peer and a late joiner included, keyed on the
+        /// Every peer, every frame: the attachment first, then his solid root capsule, so the capsule
+        /// rule reads this frame's hold and the next physics step already sees it.
+        /// </summary>
+        private void LateUpdate()
+        {
+            ApplyAttachment();
+            SyncBodyCollider();
+        }
+
+        /// <summary>
+        /// The attachment, on every peer and a late joiner included, keyed on the
         /// replicated escort id and never on the behaviour state. While it names a living carrier
         /// this peer resolves, his pose is the carrier's seat (<see cref="CustodySeat"/> in the
         /// carrier's yaw). Nothing here writes serverPosition: the host's vanilla position sync
         /// publishes the body this writes, so a release hands off from where he actually is.
         /// </summary>
-        private void LateUpdate()
+        private void ApplyAttachment()
         {
             BlacksiteSoldierAI carrier = AttachmentCarrier();
             if (carrier == null)
@@ -416,10 +435,18 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _attachedSeat = seat;
             transform.SetPositionAndRotation(seat, yaw);
             _lastPosition = seat;
-            // His world is his carrier's on the host only: a soldier's isOutside is host-local
-            // (clients keep the prefab default), exactly as the deleted portal crossing was.
-            if (IsServer && isOutside != carrier.isOutside)
-                SetCustodyWorld(carrier.isOutside);
+            // His world is his carrier's on the host; clients mirror the replicated world flag.
+            if (IsServer)
+            {
+                if (isOutside != carrier.isOutside)
+                    SetCustodyWorld(carrier.isOutside);
+                else if (_replicatedOutside.Value != isOutside)
+                    _replicatedOutside.Value = isOutside;
+            }
+            else if (isOutside != _replicatedOutside.Value)
+            {
+                isOutside = _replicatedOutside.Value;
+            }
         }
 
         // The carrier this peer writes him from: the replicated escort, alive, resolved here.
@@ -438,12 +465,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _attached = true;
             _attachedCarrier = carrier;
             _attachedVelocity = Vector3.zero;
-            if (_attachedBodyCollider == null)
-                _attachedBodyCollider = GetComponent<CapsuleCollider>();
-            // His solid capsule must not push his carrier or the squad; weapon sweeps still land
-            // on his trigger child (WhistleblowerEnemyRegistry.EnsureCollisionChild).
-            if (_attachedBodyCollider != null && !_attachedBodyCollider.isTrigger)
-                _attachedBodyCollider.enabled = false;
         }
 
         private void DetachFromCarrier()
@@ -451,8 +472,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _attached = false;
             _attachedCarrier = null;
             _attachedVelocity = Vector3.zero;
-            if (_attachedBodyCollider != null && !_attachedBodyCollider.isTrigger)
-                _attachedBodyCollider.enabled = true;
             _lastPosition = transform.position;
         }
 
@@ -473,6 +492,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 isOutside = outside;
             }
 
+            if (IsServer)
+                _replicatedOutside.Value = outside;
             GameObject[] nodes = RoundManager.Instance != null
                 ? (outside ? RoundManager.Instance.outsideAINodes : RoundManager.Instance.insideAINodes)
                 : null;
@@ -521,7 +542,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         // squad's own enemy sight does (BlacksiteSoldierAI.HasLineOfSight, eye to target +1.1).
         private const float RallyEyeHeight = 1.2f;
         // A recognition survives a pillar for as long as a sighting survives a glance away
-        // (SightingHoldSeconds, what the scan node and the contract card already hold one for).
+        // (SightingHoldSeconds, what the contract card and the camera marker already hold one for).
         // Past it the soldier is not "seen" any more and the walk is given up, which is what keeps
         // "unseen soldiers do not attract him" true of a man who has started walking.
         private const float RallyRecognitionHoldSeconds = SightingHoldSeconds;
@@ -676,7 +697,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (!IsServer)
                 return false;
             // The danger term reads the discovery sample that is already being taken at 10 Hz for
-            // the scan node and the card: a player with a line of sight inside talking distance.
+            // the contract card and the camera marker: a player with a line of sight inside
+            // talking distance.
             bool playerAtHand = _cachedAnyObserver
                 && _cachedObserver != null
                 && _cachedObserverDistance <= DiscoveryDistance;

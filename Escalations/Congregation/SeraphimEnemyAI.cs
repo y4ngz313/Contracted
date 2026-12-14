@@ -9,6 +9,7 @@ using UnityEngine.Rendering;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Experience.Scan;
 using Y4NGZCompany.Core.Compat;
 namespace Y4NGZCompany.Escalations.Congregation
 {
@@ -68,7 +69,6 @@ namespace Y4NGZCompany.Escalations.Congregation
         private const float RiseShakeSmallMeters = 160f;
         private const float RiseDustMaxLifetimeSeconds = 4.2f;
         private const int SeraphimHealth = 18;
-        private const int ScanNodeLayer = 22;
         private const int BeamTargetKindPlayer = 0;
         private const int BeamTargetKindCultist = 1;
         // The scan header is a 12-character window of the contract HUD's scramble stream,
@@ -149,6 +149,7 @@ namespace Y4NGZCompany.Escalations.Congregation
         private bool _initialized;
         private bool _rising;
         private bool _beamActive;
+        private double _beamEndsAt;
         private bool _hasTargetClientId;
 
         internal static float ResolveVisualScale()
@@ -207,7 +208,7 @@ namespace Y4NGZCompany.Escalations.Congregation
         // first EnsureRuntimeComponents after activation, where an instantiated body binds them.
         private bool _visualAnimatorRebindPending;
         // #1336 S6: the central eye. Main_eye gazes along its local +Y and, at the rest pose, along
-        // the model root's -Z; null on the legacy fullmesh, which keeps the root-offset beam origin.
+        // the model root's -Z; null until the visual is built, when the beam starts at the root offset.
         private const string MainEyeBonePath = "Ophanim/Root/Ophaim_main_eye/Main_eye";
         private static readonly Vector3 MainEyeLocalGaze = new Vector3(
             SeraphimEyeAim.MainEyeLocalGazeAxis.X, SeraphimEyeAim.MainEyeLocalGazeAxis.Y, SeraphimEyeAim.MainEyeLocalGazeAxis.Z);
@@ -366,7 +367,8 @@ namespace Y4NGZCompany.Escalations.Congregation
             };
             InitializeClientRpc(_ritualPoint, _ritualRotation, _scale, _hoverHeight, _riseDuration, _riseStartNetworkTime, rpcParams);
             if (_lockedAnimationId >= 0 || isEnemyDead || _hasAimTarget)
-                ResyncAnimationClientRpc(_lockedAnimationId, isEnemyDead, _aimTargetKind, _aimTargetId, _hasAimTarget, rpcParams);
+                ResyncAnimationClientRpc(_lockedAnimationId, isEnemyDead, _aimTargetKind, _aimTargetId, _hasAimTarget,
+                    _lockedAnimationStartedAt, _beamEndsAt, rpcParams);
         }
 
         public override void OnNetworkSpawn()
@@ -407,8 +409,9 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         public override void OnNetworkDespawn()
         {
-            // The last partial sampler window, so a Seraphim despawned between flushes still reports.
-            if (_frameCost.IsFinalFlushDue())
+            // The last partial sampler window, so a Seraphim despawned between flushes still reports
+            // (only with Performance Timing Logging on).
+            if (_frameCost.IsFinalFlushDue(ContractsBootstrap.PerformanceTimingLogging?.Value == true))
                 FlushFrameCost();
             StopBeamLocal();
             if (_chantSource != null)
@@ -448,12 +451,17 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         public override void Update()
         {
-            long frameStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            // #1405: sampling, its timestamps and the 10 s report exist only for the
+            // Performance Timing Logging line; the switch is read per frame so it can be toggled live.
+            bool sampling = _frameCost.BeginFrame(ContractsBootstrap.PerformanceTimingLogging?.Value == true);
+            long frameStart = sampling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             base.Update();
-            long baseEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+            long baseEnd = sampling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             EnsureRuntimeComponentsSafe();
             UpdateRiseVisual();
             // The local victim's lift keeps Update timing; the beam line is drawn in LateUpdate.
+            if (_beamActive && (isEnemyDead || GetNetworkTime() >= _beamEndsAt))
+                StopBeamLocal();
             if (_beamActive)
                 ApplyLocalBeamLift();
             UpdateVisibilityAura();
@@ -461,7 +469,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             UpdateScanNodeGlitch();
             MaintainLockedAnimationState();
             TightenRendererBoundsAfterRise();
-            long visualEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+            long visualEnd = sampling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
             long serverTicks = 0;
             if (isEnemyDead)
@@ -473,24 +481,30 @@ namespace Y4NGZCompany.Escalations.Congregation
                 UpdateServerMovement();
                 UpdateServerTargeting();
                 UpdateServerVoices();
-                serverTicks = System.Diagnostics.Stopwatch.GetTimestamp() - visualEnd;
+                if (sampling)
+                    serverTicks = System.Diagnostics.Stopwatch.GetTimestamp() - visualEnd;
             }
 
-            _frameCost.AddFrame(System.Diagnostics.Stopwatch.GetTimestamp() - frameStart, baseEnd - frameStart, visualEnd - baseEnd, serverTicks);
-            if (_frameCost.IsDue(Time.unscaledTime))
-                FlushFrameCost();
+            if (sampling)
+            {
+                _frameCost.AddFrame(System.Diagnostics.Stopwatch.GetTimestamp() - frameStart, baseEnd - frameStart, visualEnd - baseEnd, serverTicks);
+                if (_frameCost.IsDue(Time.unscaledTime))
+                    FlushFrameCost();
+            }
         }
 
         /// <summary>After the animators evaluated this frame's pose: the rise Root correction, then
         /// the eye aim on top of the pose, then the beam from the aimed eye (#1336 S6).</summary>
         private void LateUpdate()
         {
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool sampling = _frameCost.Sampling;
+            long start = sampling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (_riseRootCorrectionActive)
                 ApplyRiseRootCorrection();
             UpdateEyeAim(Time.deltaTime);
             UpdateBeamVisual();
-            _frameCost.AddLateUpdate(System.Diagnostics.Stopwatch.GetTimestamp() - start);
+            if (sampling)
+                _frameCost.AddLateUpdate(System.Diagnostics.Stopwatch.GetTimestamp() - start);
         }
 
         /// <summary>#1336 S6, every peer, sidecar only: turns Main_eye toward the attack target,
@@ -698,6 +712,15 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         private void RegisterTransientLight(Light light)
         {
+            // #1405: the sampler that used to prune this list now runs only with Performance Timing
+            // Logging on, so destroyed lights leave here instead: the list never holds more than the
+            // live lights plus the one being added, and a later sampler count stays accurate.
+            for (int i = _transientLights.Count - 1; i >= 0; i--)
+            {
+                if (_transientLights[i] == null)
+                    _transientLights.RemoveAt(i);
+            }
+
             if (light != null && !_transientLights.Contains(light))
                 _transientLights.Add(light);
         }
@@ -739,7 +762,16 @@ namespace Y4NGZCompany.Escalations.Congregation
                 return;
 
             _deadHandled = true;
+            if (IsServerAuthority()) ReleaseInterruptedCultist();
+            // A10-F1: actually stop any in-flight beam/attack coroutine instead of only nulling its reference.
+            if (_attackRoutine != null)
+            {
+                StopCoroutine(_attackRoutine);
+                _attackRoutine = null;
+            }
             StopAgentMotion();
+            if (IsServerAuthority() && NetworkObject != null && NetworkObject.IsSpawned)
+                EndBeamClientRpc();
             StopBeamLocal();
             ClearAimTarget();
             if (_chantSource != null)
@@ -766,6 +798,8 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             isEnemyDead = true;
             _attackRoutine = null;
+            // A10-F5 / B3-F4: clear the ascension HUD row once Seraphim is slain.
+            CongregationEscalationState.NotifySeraphimKilled(this);
             if (IsServerAuthority() && NetworkObject != null && NetworkObject.IsSpawned)
                 PlayAnimationClientRpc(AnimAttackEnd);
             else
@@ -780,10 +814,15 @@ namespace Y4NGZCompany.Escalations.Congregation
         {
             isEnemyDead = true;
             _deadHandled = true;
-            _attackRoutine = null;
+            if (_attackRoutine != null)
+            {
+                StopCoroutine(_attackRoutine);
+                _attackRoutine = null;
+            }
             StopAgentMotion();
             StopBeamLocal();
             ClearAimTarget();
+            CongregationEscalationState.NotifySeraphimKilled(this);
             if (_chantSource != null)
                 _chantSource.Stop();
             SwitchToBehaviourStateOnLocalClient(3);
@@ -868,7 +907,9 @@ namespace Y4NGZCompany.Escalations.Congregation
             StopAgentMotion();
             if (_attackRoutine != null)
             {
-                if (TryResolveCurrentTargetPoint(out Vector3 attackPoint))
+                // The eye, line and body must follow the same actor even if a
+                // closer player crosses the line during the lead or hold.
+                if (_hasAimTarget && TryResolveTargetPoint(_aimTargetKind, _aimTargetId, out Vector3 attackPoint))
                     FacePosition(attackPoint, 120f);
                 return;
             }
@@ -899,7 +940,7 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         private void UpdateServerTargeting()
         {
-            if (Time.time < _nextSearchTime)
+            if (_attackRoutine != null || Time.time < _nextSearchTime)
                 return;
 
             _nextSearchTime = Time.time + 0.35f;
@@ -912,7 +953,7 @@ namespace Y4NGZCompany.Escalations.Congregation
                 _targetClientId = 0UL;
                 _hasTargetClientId = false;
 
-                if (_rising || _attackRoutine != null || Time.time < _nextAttackReadyTime || !CanAttackCultist(cultist))
+                if (_rising || Time.time < _nextAttackReadyTime || !CanAttackCultist(cultist))
                     return;
 
                 _attackRoutine = StartCoroutine(AttackCultistRoutine(cultist));
@@ -930,7 +971,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (best != null && (!hadPreviousTarget || _targetClientId != previousTarget))
                 PlayRandomVoiceNetworked();
 
-            if (_rising || _attackRoutine != null || Time.time < _nextAttackReadyTime || best == null)
+            if (_rising || Time.time < _nextAttackReadyTime || best == null)
                 return;
 
             if (!CanAttackTarget(best))
@@ -951,7 +992,7 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         private IEnumerator AttackPlayerRoutine(PlayerControllerB target)
         {
-            if (!CanAttackTarget(target))
+            if (isEnemyDead || _deadHandled || !CanAttackTarget(target))
             {
                 _attackRoutine = null;
                 yield break;
@@ -968,9 +1009,10 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             yield return new WaitForSeconds(AttackStartLeadSeconds);
 
-            if (!CanContinueAttackTarget(target))
+            if (isEnemyDead || _deadHandled || !CanContinueAttackTarget(target))
             {
-                PlayAnimationClientRpc(AnimAttackEnd);
+                if (!isEnemyDead && !_deadHandled)
+                    PlayAnimationClientRpc(AnimAttackEnd);
                 _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                 _attackRoutine = null;
                 yield break;
@@ -978,15 +1020,16 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             float beamDuration = ExecutionHoldSeconds;
             PlayAnimationClientRpc(AnimAttackLoop);
-            BeginBeamClientRpc(BeamTargetKindPlayer, target.actualClientId, beamDuration);
+            BeginBeamClientRpc(BeamTargetKindPlayer, target.actualClientId, GetNetworkTime() + beamDuration + ExecutionImpactLeadSeconds);
 
             float beamElapsed = 0f;
             while (beamElapsed < beamDuration)
             {
-                if (!CanContinueAttackTarget(target))
+                if (isEnemyDead || _deadHandled || !CanContinueAttackTarget(target))
                 {
                     EndBeamClientRpc();
-                    PlayAnimationClientRpc(AnimAttackEnd);
+                    if (!isEnemyDead && !_deadHandled)
+                        PlayAnimationClientRpc(AnimAttackEnd);
                     _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                     _attackRoutine = null;
                     yield break;
@@ -996,10 +1039,11 @@ namespace Y4NGZCompany.Escalations.Congregation
                 yield return null;
             }
 
-            if (!CanContinueAttackTarget(target))
+            if (isEnemyDead || _deadHandled || !CanContinueAttackTarget(target))
             {
                 EndBeamClientRpc();
-                PlayAnimationClientRpc(AnimAttackEnd);
+                if (!isEnemyDead && !_deadHandled)
+                    PlayAnimationClientRpc(AnimAttackEnd);
                 _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                 _attackRoutine = null;
                 yield break;
@@ -1009,10 +1053,11 @@ namespace Y4NGZCompany.Escalations.Congregation
             PlayExecutionImpactClientRpc(impact);
             yield return new WaitForSeconds(ExecutionImpactLeadSeconds);
 
-            if (!CanContinueAttackTarget(target))
+            if (isEnemyDead || _deadHandled || !CanContinueAttackTarget(target))
             {
                 EndBeamClientRpc();
-                PlayAnimationClientRpc(AnimAttackEnd);
+                if (!isEnemyDead && !_deadHandled)
+                    PlayAnimationClientRpc(AnimAttackEnd);
                 _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                 _attackRoutine = null;
                 yield break;
@@ -1026,14 +1071,23 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             yield return new WaitForSeconds(AttackEndSettleSeconds);
 
-            PlayAnimationClientRpc(UnityEngine.Random.value > 0.35f ? AnimIdleFast : AnimIdle);
+            if (!isEnemyDead && !_deadHandled)
+                PlayAnimationClientRpc(UnityEngine.Random.value > 0.35f ? AnimIdleFast : AnimIdle);
             _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value);
             _attackRoutine = null;
         }
 
+        private void ReleaseInterruptedCultist()
+        {
+            CongregantAI actor = _targetCultist;
+            if (actor == null || actor.isEnemyDead || !actor.IsSeraphimExecutionLocked
+                || actor.NetworkObject == null || !actor.NetworkObject.IsSpawned) return;
+            actor.BeginFleeServer(_ritualPoint, actor.transform.position - _ritualPoint);
+        }
+
         private IEnumerator AttackCultistRoutine(CongregantAI target)
         {
-            if (!CanAttackCultist(target))
+            if (isEnemyDead || _deadHandled || !CanAttackCultist(target))
             {
                 _attackRoutine = null;
                 yield break;
@@ -1050,9 +1104,11 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             yield return new WaitForSeconds(AttackStartLeadSeconds);
 
-            if (!CanAttackCultist(target))
+            if (isEnemyDead || _deadHandled || !CanAttackCultist(target))
             {
-                PlayAnimationClientRpc(AnimAttackEnd);
+                ReleaseInterruptedCultist();
+                if (!isEnemyDead && !_deadHandled)
+                    PlayAnimationClientRpc(AnimAttackEnd);
                 _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                 _attackRoutine = null;
                 yield break;
@@ -1061,15 +1117,16 @@ namespace Y4NGZCompany.Escalations.Congregation
             Vector3 liftStart = target.transform.position;
             float beamDuration = ExecutionHoldSeconds;
             PlayAnimationClientRpc(AnimAttackLoop);
-            BeginBeamClientRpc(BeamTargetKindCultist, networkId, beamDuration);
+            BeginBeamClientRpc(BeamTargetKindCultist, networkId, GetNetworkTime() + beamDuration + ExecutionImpactLeadSeconds);
 
             float beamElapsed = 0f;
             while (beamElapsed < beamDuration)
             {
-                if (!IsCultistTargetValid(target))
+                if (isEnemyDead || _deadHandled || !IsCultistTargetValid(target))
                 {
                     EndBeamClientRpc();
-                    PlayAnimationClientRpc(AnimAttackEnd);
+                    if (!isEnemyDead && !_deadHandled)
+                        PlayAnimationClientRpc(AnimAttackEnd);
                     _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                     _attackRoutine = null;
                     yield break;
@@ -1082,10 +1139,11 @@ namespace Y4NGZCompany.Escalations.Congregation
                 yield return null;
             }
 
-            if (!IsCultistTargetValid(target))
+            if (isEnemyDead || _deadHandled || !IsCultistTargetValid(target))
             {
                 EndBeamClientRpc();
-                PlayAnimationClientRpc(AnimAttackEnd);
+                if (!isEnemyDead && !_deadHandled)
+                    PlayAnimationClientRpc(AnimAttackEnd);
                 _nextAttackReadyTime = Time.time + Mathf.Max(2f, ContractsBootstrap.CultSeraphimAttackCooldownSeconds.Value * 0.5f);
                 _attackRoutine = null;
                 yield break;
@@ -1096,10 +1154,11 @@ namespace Y4NGZCompany.Escalations.Congregation
             PlayExecutionImpactClientRpc(impact);
             yield return new WaitForSeconds(ExecutionImpactLeadSeconds);
 
-            if (!IsCultistTargetValid(target))
+            if (isEnemyDead || _deadHandled || !IsCultistTargetValid(target))
             {
                 EndBeamClientRpc();
-                PlayAnimationClientRpc(AnimAttackEnd);
+                if (!isEnemyDead && !_deadHandled)
+                    PlayAnimationClientRpc(AnimAttackEnd);
                 _nextAttackReadyTime = Time.time + Mathf.Max(0.5f, CultistExecutionCooldownSeconds);
                 _attackRoutine = null;
                 yield break;
@@ -1113,7 +1172,8 @@ namespace Y4NGZCompany.Escalations.Congregation
 
             yield return new WaitForSeconds(AttackEndSettleSeconds);
 
-            PlayAnimationClientRpc(UnityEngine.Random.value > 0.35f ? AnimIdleFast : AnimIdle);
+            if (!isEnemyDead && !_deadHandled)
+                PlayAnimationClientRpc(UnityEngine.Random.value > 0.35f ? AnimIdleFast : AnimIdle);
             _nextAttackReadyTime = Time.time + Mathf.Max(0.5f, CultistExecutionCooldownSeconds);
             _targetCultist = null;
             _attackRoutine = null;
@@ -1177,26 +1237,6 @@ namespace Y4NGZCompany.Escalations.Congregation
                 && HorizontalDistance(transform.position, cultist.transform.position) <= ResolveAttackRange();
         }
 
-        private bool TryResolveCurrentTargetPoint(out Vector3 point)
-        {
-            CongregantAI cultist = ResolveCurrentCultistTarget();
-            if (cultist != null)
-            {
-                point = GetCultistAimPoint(cultist);
-                return true;
-            }
-
-            PlayerControllerB player = ResolveCurrentTarget();
-            if (player != null)
-            {
-                point = GetPlayerAimPoint(player);
-                return true;
-            }
-
-            point = Vector3.zero;
-            return false;
-        }
-
         private PlayerControllerB ResolveCurrentTarget()
         {
             if (IsTargetValid(_targetPlayer))
@@ -1225,7 +1265,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             // PlayerIsTargetable's per-rejection "Targetable A" log; plus the host's mob-ignore switch.
             if (player.isInHangarShipRoom
                 || !PlayerIsTargetable(player, cannotBeInShip: false, overrideInsideFactoryCheck: false)
-                || MobIgnoreBridge.IsIgnored(player.actualClientId))
+                || MobIgnoreBridge.IsIgnored(player))
                 return false;
 
             return true;
@@ -1247,18 +1287,41 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         private bool CanAttackTarget(PlayerControllerB player)
         {
-            if (!IsTargetValid(player))
+            if (isEnemyDead || _deadHandled || !IsTargetValid(player))
                 return false;
 
-            return HorizontalDistance(transform.position, player.transform.position) <= ResolvePlayerAttackStartRange();
+            return HorizontalDistance(transform.position, player.transform.position) <= ResolvePlayerAttackStartRange()
+                && HasBeamLineOfSight(player);
         }
 
         private bool CanContinueAttackTarget(PlayerControllerB player)
         {
-            if (!IsTargetValid(player))
+            if (isEnemyDead || _deadHandled || !IsTargetValid(player))
                 return false;
 
-            return HorizontalDistance(transform.position, player.transform.position) <= ResolvePlayerAttackContinueRange();
+            return HorizontalDistance(transform.position, player.transform.position) <= ResolvePlayerAttackContinueRange()
+                && HasBeamLineOfSight(player);
+        }
+
+        // A10-F7: require unobstructed LOS for the execution beam so buildings, rocks, and closed
+        // doors provide cover instead of letting the beam kill through solid geometry.
+        private bool HasBeamLineOfSight(PlayerControllerB player)
+        {
+            if (player == null)
+                return false;
+
+            Vector3 origin = GetBeamOrigin();
+            Vector3 target = GetPlayerAimPoint(player);
+            int mask = StartOfRound.Instance != null
+                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault | (1 << 9)
+                : ~0;
+            if (!Physics.Linecast(origin, target, out RaycastHit hit, mask, QueryTriggerInteraction.Ignore))
+                return true;
+
+            Transform hitTransform = hit.transform;
+            if (hitTransform == null)
+                return true;
+            return hitTransform.IsChildOf(player.transform) || hitTransform.IsChildOf(transform);
         }
 
         private Vector3 BuildTargetHoverPosition(Vector3 targetGround)
@@ -2319,7 +2382,6 @@ namespace Y4NGZCompany.Escalations.Congregation
             scanObject.transform.localPosition = Vector3.up * Mathf.Clamp(_scale * 0.05f, 0.25f, 1.25f);
             scanObject.transform.localRotation = Quaternion.identity;
             scanObject.transform.localScale = Vector3.one;
-            scanObject.layer = ResolveLayer("ScanNode", ScanNodeLayer);
             try
             {
                 scanObject.tag = "DoNotSet";
@@ -2364,15 +2426,10 @@ namespace Y4NGZCompany.Escalations.Congregation
                 return;
 
             scanNode.gameObject.name = "ScanNode";
-            scanNode.gameObject.layer = ResolveLayer("ScanNode", ScanNodeLayer);
-            if (!preserveHeader || string.IsNullOrWhiteSpace(scanNode.headerText) || string.Equals(scanNode.headerText, "Ophanim", StringComparison.OrdinalIgnoreCase))
-                scanNode.headerText = BuildGlitchScanHeader();
-            scanNode.subText = "SIGNAL CORRUPT";
-            scanNode.maxRange = 220;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 1;
-            scanNode.creatureScanID = -1;
+            string header = !preserveHeader || string.IsNullOrWhiteSpace(scanNode.headerText) || string.Equals(scanNode.headerText, "Ophanim", StringComparison.OrdinalIgnoreCase)
+                ? BuildGlitchScanHeader()
+                : scanNode.headerText;
+            ScanNodePolicy.Apply(scanNode, ScanNodeRole.GiantEnemy, ScanNodePolicy.Danger, header, "SIGNAL CORRUPT");
             scanNode.scrapValue = 0;
         }
 
@@ -2584,8 +2641,13 @@ namespace Y4NGZCompany.Escalations.Congregation
             }
         }
 
-        private void StartBeamLocal(int targetKind, ulong targetId, float duration)
+        private void StartBeamLocal(int targetKind, ulong targetId, double endsAt, bool replay)
         {
+            if (isEnemyDead || !SeraphimEyeAim.BeamVisible(endsAt, GetNetworkTime())) return;
+            if (_beamActive && _beamTargetKind == targetKind && _beamTargetId == targetId && _beamEndsAt == endsAt)
+                return;
+            if (_beamActive) StopBeamLocal();
+            _beamEndsAt = endsAt;
             _beamTargetKind = targetKind;
             _beamTargetId = targetId;
             _beamActive = true;
@@ -2607,19 +2669,13 @@ namespace Y4NGZCompany.Escalations.Congregation
                 SeraphimEffectDriver.Attach(_beamImpactEffect, lifetime: 0f);
             }
 
-            PlayBeamCueLocal(GetBeamOrigin());
-            StartCoroutine(StopBeamAfter(duration + 0.35f));
-        }
-
-        private IEnumerator StopBeamAfter(float seconds)
-        {
-            yield return new WaitForSeconds(Mathf.Max(0.1f, seconds));
-            StopBeamLocal();
+            if (!replay) PlayBeamCueLocal(GetBeamOrigin());
         }
 
         private void StopBeamLocal()
         {
             _beamActive = false;
+            _beamEndsAt = 0d;
             _beamTargetId = 0UL;
             _beamTargetKind = BeamTargetKindPlayer;
             if (_beamLine != null)
@@ -3210,8 +3266,8 @@ namespace Y4NGZCompany.Escalations.Congregation
                 EnsureAnimatorState(_animator);
         }
 
-        /// <summary>Owns single-play states through their last frame. Authored loops run continuously;
-        /// only the legacy fallback's non-looping clips need a once-per-cycle re-seat.</summary>
+        /// <summary>Owns single-play states through their last frame. A loop state that is playing is
+        /// left alone; one the animator has left is re-seated on the clock.</summary>
         private void EnsureAnimatorState(Animator animator)
         {
             if (animator == null || animator.runtimeAnimatorController == null)
@@ -3254,7 +3310,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             float elapsed = Mathf.Max(0f, (float)(GetNetworkTime() - startedAt));
             if (IsInitialRiseIdle() && elapsed < RiseHandoffSeconds)
             {
-                // Keep the clock-owned handoff identical for the sidecar and legacy fallback.
+                // The rise handoff is clock-owned, the same on every peer.
                 if (reconstructRisePose)
                 {
                     animator.Play(GetAnimationState(AnimAwakening), 0, 0.9999f);
@@ -3430,8 +3486,8 @@ namespace Y4NGZCompany.Escalations.Congregation
         }
 
         /// <summary>The root rotation that makes the model face along <paramref name="facing"/>: the
-        /// sidecar model looks along its root's -Z (its eye's rest gaze), the legacy fullmesh along
-        /// +Z. Every peer derives it from its own eye bone.</summary>
+        /// sidecar model looks along its root's -Z (its eye's rest gaze). Every peer derives it from
+        /// its own eye bone; before the visual is built the root takes the facing unchanged.</summary>
         private Quaternion ToRootRotation(Quaternion facing)
         {
             return _eyeBone != null ? facing * Quaternion.Euler(0f, SeraphimEyeAim.SidecarFacingYawDegrees, 0f) : facing;
@@ -3443,8 +3499,8 @@ namespace Y4NGZCompany.Escalations.Congregation
             return _eyeBone != null ? -transform.forward : transform.forward;
         }
 
-        /// <summary>The central eye, as animated and aimed this frame (#1336 S6); the legacy fullmesh
-        /// has no eye bone and keeps its root offset.</summary>
+        /// <summary>The central eye, as animated and aimed this frame (#1336 S6); before the visual
+        /// is built, a point above the root.</summary>
         private Vector3 GetBeamOrigin()
         {
             if (_eyeBone != null)
@@ -3595,12 +3651,6 @@ namespace Y4NGZCompany.Escalations.Congregation
             PlayRiseEffectsLocal();
         }
 
-        private static int ResolveLayer(string layerName, int fallback)
-        {
-            int layer = LayerMask.NameToLayer(layerName);
-            return layer >= 0 ? layer : fallback;
-        }
-
         [ClientRpc]
         private void PlayAnimationClientRpc(int animationId)
         {
@@ -3612,9 +3662,15 @@ namespace Y4NGZCompany.Escalations.Congregation
         /// carries <c>isEnemyDead</c>, which no other resend does, and the attack's aim target
         /// (#1336 S6), applied before the early returns so a joiner mid-attack aims its eye.</summary>
         [ClientRpc]
-        private void ResyncAnimationClientRpc(int animationId, bool dead, int aimTargetKind, ulong aimTargetId, bool hasAimTarget, ClientRpcParams clientRpcParams = default)
+        private void ResyncAnimationClientRpc(int animationId, bool dead, int aimTargetKind, ulong aimTargetId, bool hasAimTarget,
+            double animationStartedAt, double beamEndsAt, ClientRpcParams clientRpcParams = default)
         {
-            if (!dead && hasAimTarget)
+            bool restoreBeam = !dead && hasAimTarget && SeraphimEyeAim.BeamVisible(beamEndsAt, GetNetworkTime());
+            if (restoreBeam)
+                StartBeamLocal(aimTargetKind, aimTargetId, beamEndsAt, replay: true);
+            else if (_beamActive)
+                StopBeamLocal();
+            if (!dead && hasAimTarget && (beamEndsAt == 0d || restoreBeam))
                 SetAimTarget(aimTargetKind, aimTargetId);
             else
                 ClearAimTarget();
@@ -3628,7 +3684,7 @@ namespace Y4NGZCompany.Escalations.Congregation
             if (animationId == _lockedAnimationId)
                 return;
 
-            PlayAnimationLocal(animationId);
+            PlayAnimationLocal(animationId, animationStartedAt);
         }
 
         [ClientRpc]
@@ -3653,9 +3709,9 @@ namespace Y4NGZCompany.Escalations.Congregation
         }
 
         [ClientRpc]
-        private void BeginBeamClientRpc(int targetKind, ulong targetId, float duration)
+        private void BeginBeamClientRpc(int targetKind, ulong targetId, double endsAt)
         {
-            StartBeamLocal(targetKind, targetId, duration);
+            StartBeamLocal(targetKind, targetId, endsAt, replay: false);
         }
 
         [ClientRpc]

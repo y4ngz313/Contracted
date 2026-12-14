@@ -1,10 +1,7 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
@@ -25,14 +22,9 @@ public abstract partial class BundyAIBase
             return false;
         }
 
-        if (!UsesBatterySabotageDiversion)
-        {
-            ExitBatterySabotageRoute("battery broke");
-            return false;
-        }
-
-        bool forcedByBlockedShipTarget = TryForceBatterySabotageForBlockedShipTarget();
-        if (!forcedByBlockedShipTarget && !BundyShipSystemsBridge.IsBatterySabotageTargetActive(this))
+        // Forcing an existing target clears ShipSystems' interruption state.
+        if (!BundyShipSystemsBridge.IsBatterySabotageTargetActive(this)
+            && !TryForceBatterySabotageForBlockedShipTarget(strangerTargetSheltered))
         {
             ExitBatterySabotageRoute("battery broke");
             return false;
@@ -65,22 +57,26 @@ public abstract partial class BundyAIBase
             return false;
         }
 
+        ExitStrangerShipSiegeFallback("battery siege took over");
+        // A switch task or a door saw approach on his way owns his destination from its start to its end, as it
+        // does against the pursuit resolver (DoAIInterval): rewriting it every interval would walk him off the
+        // stand point.
+        if (_doorOpener != null && (_doorOpener.IsWorkingSwitch || _doorOpener.IsApproachingDoorSaw))
+        {
+            RunBaseAIIntervalIfSafe();
+            return true;
+        }
+
         DriveBatterySabotageDestination(destination);
         RunBaseAIIntervalIfSafe();
         return true;
     }
 
-    private bool TryForceBatterySabotageForBlockedShipTarget()
+    private bool TryForceBatterySabotageForBlockedShipTarget(bool strangerTargetSheltered)
     {
-        bool strangerTargetSheltered = IsStrangerTargetShelteredInClosedShip();
-        if (_strangerTargetingActive && !strangerTargetSheltered)
-            return false;
-
         PlayerControllerB target = _strangerTargetingActive ? _strangerTarget : _primaryTarget;
-        if (!IsLivingPlayer(target) || !PlayerIsAtShip(target))
-            return false;
-
-        if (!strangerTargetSheltered && HasDirectAccessLineToPlayer(target))
+        // A sheltered target has already passed both the living and ship checks.
+        if (!strangerTargetSheltered && (!PlayerIsAtShip(target) || HasDirectAccessLineToPlayer(target)))
             return false;
 
         bool wasActive = _batterySabotageRouteActive;
@@ -121,6 +117,8 @@ public abstract partial class BundyAIBase
         return IsLivingPlayer(player) && (player.isInHangarShipRoom || player.isInElevator);
     }
 
+    private NavMeshPath _shipAccessPath;
+
     private bool HasDirectAccessLineToPlayer(PlayerControllerB player)
     {
         if (!IsLivingPlayer(player) || !AgentReadyForMovement())
@@ -132,7 +130,7 @@ public abstract partial class BundyAIBase
 
         try
         {
-            NavMeshPath path = new NavMeshPath();
+            NavMeshPath path = _shipAccessPath ??= new NavMeshPath();
             if (agent != null && agent.enabled && agent.isOnNavMesh && agent.CalculatePath(destination, path))
                 return path.status == NavMeshPathStatus.PathComplete;
         }
@@ -242,7 +240,7 @@ public abstract partial class BundyAIBase
 
     private void TryEnterNonTargetInterruptFromAttack(PlayerControllerB attacker)
     {
-        if (!IsReachableHuntTarget(attacker) || attacker == _primaryTarget)
+        if (!IsHuntCandidate(attacker) || attacker == _primaryTarget)
             return;
 
         _pursuitZeroTarget = attacker;
@@ -348,14 +346,42 @@ public abstract partial class BundyAIBase
         if (victim == null)
             return;
 
+        // #1396 D3: a dead dummy's slot can host a new dummy, which starts with the finisher.
+        if (_dummyFinisherFallbackPlayerIndex >= 0 && _dummyFinisherFallbackPlayerIndex == GetPlayerIndex(victim))
+            _dummyFinisherFallbackPlayerIndex = -1;
+
         if (victim == _pursuitZeroTarget && victim != _primaryTarget)
         {
+            if (_isAfterlifePossessed)
+            {
+                _pursuitZeroTarget = null;
+                return;
+            }
             ExitPursuitZero($"{reason} killed non-target interrupt");
             return;
         }
 
         if (victim != _primaryTarget)
             return;
+
+        if (_isAfterlifePossessed)
+        {
+            _primaryTarget = null;
+            _pursuitZeroTarget = null;
+            targetPlayer = null;
+            if (_strangerTargetingActive)
+            {
+                _strangerTarget = null;
+                _hasStrangerLastKnownPosition = false;
+                ClearStrangerDestinationOverride();
+                ResetStrangerExitLurk();
+                _strangerLiveTargetUntil = float.NegativeInfinity;
+                _strangerHuntHoldUntil = float.NegativeInfinity;
+                _strangerRecentMemoryUntil = float.NegativeInfinity;
+                _strangerLastKnownVelocity = Vector3.zero;
+            }
+            return;
+        }
 
         PlayerControllerB nextTarget = _strangerTargetingActive ? null : SelectRandomLivingPlayer(victim);
         _primaryTarget = nextTarget;
@@ -388,30 +414,35 @@ public abstract partial class BundyAIBase
 
     private bool TryBeginAttackOpportunity(PlayerControllerB huntTarget)
     {
+        if (PortalHoldsAttack(huntTarget, out bool pullStarted))
+            return pullStarted;
+
         // Chainsaw finishers no longer roll against health. A qualifying landed hit owns one exact
         // six-second window; while it is active, Bundy commits to that victim and either reaches the
         // live front slot or lets the opportunity expire without substituting another basic attack.
+        // A window whose finisher can no longer play is released and this opportunity hits normally.
         if (UsesForcedCriticalFinisherGate &&
             TryGetForcedCriticalFinisherTarget(out PlayerControllerB forcedCriticalVictim))
         {
             if (!FinishersEnabled)
             {
                 LogAttackGateDiagnostic(
-                    $"BundyForcedCritical finisher unavailable; victim pool not ready for {PlayerLabel(forcedCriticalVictim)}.");
-                return false;
+                    $"BundyForcedCritical finisher unavailable for {PlayerLabel(forcedCriticalVictim)}; window released, basic attack.");
+                ReleaseForcedCriticalFinisherWindow("finishers unavailable");
             }
-
-            if (!TryGetCompleteNavigationPathDistanceCached(
+            else if (!TryGetCompleteNavigationPathDistanceCached(
                     forcedCriticalVictim.transform.position,
-                    out float forcedCriticalPathDistance))
+                    out _))
             {
                 LogAttackGateDiagnostic(
                     $"BundyForcedCritical no complete path; target={PlayerLabel(forcedCriticalVictim)}.");
                 return false;
             }
-
-            BeginForcedCriticalFinisherApproach(forcedCriticalVictim, forcedCriticalPathDistance);
-            return true;
+            else
+            {
+                BeginForcedCriticalFinisherApproach(forcedCriticalVictim);
+                return true;
+            }
         }
 
         if (Time.time < _nextAttackAllowedAt)
@@ -446,30 +477,41 @@ public abstract partial class BundyAIBase
             return false;
         }
 
-        bool healthAllowsFinisher = !UsesForcedCriticalFinisherGate &&
-            (!RequireHalfHealthForFinisher || IsPlayerAtHalfHealthOrLower(huntTarget));
-        // Stage 2 Part B: when he lunges, the finisher must also be reachable from lunge range, otherwise
-        // the larger basic-attack lunge range always pre-empts the (short) finisher range and finishers
-        // almost never fire. Let the finisher trigger from the same range and run in.
-        float finisherStartRange = (UsesAttackLunge && FinishersEnabled)
-            ? GetBasicAttackStartRange(BasicAttackRange)
-            : FinisherAttackRange;
         bool finishersReady = FinishersEnabled;
-        bool canFinisher = finishersReady && healthAllowsFinisher && distance <= finisherStartRange;
-        if (DebugLogs && healthAllowsFinisher && distance <= Mathf.Max(finisherStartRange, FinisherAttackRange))
-            LogInfo($"FinisherGate: ready={finishersReady}, healthAllows={healthAllowsFinisher}, dist={distance:F2}m, startRange={finisherStartRange:F2}m, chance={FinisherChance:F2}, basicActions={BasicActionsEnabled}.");
-        if (canFinisher && (!BasicActionsEnabled || UnityEngine.Random.value <= FinisherChance))
-        {
-            if (UsesAttackLunge && distance > FinisherAttackRange)
-                BeginFinisherLunge(huntTarget); // run in; the real finisher fires on contact
-            else
-                BeginFinisher(huntTarget);
-            return true;
-        }
 
         float attackStartRange = Mathf.Max(BasicAttackRange, GetBasicAttackStartRange(BasicAttackRange));
         if (distance > attackStartRange)
             return false;
+
+        // #1396 D3: a Y4NGZDebugTools dummy goes straight to the paired chainsaw finisher on the
+        // first valid opportunity, where a real player would take the basic attack: no basic hit
+        // first, no roll, no two-hit gate. The opened window then runs the same approach as a real
+        // forced-critical victim (front slot, facing and position tolerance, six seconds, owner-only
+        // kill). The dummy probe runs only when the gate is in use; the policy refuses otherwise.
+        // When the last window on this dummy went unused, this opportunity is a basic attack and
+        // the next one tries the finisher again (BeginBasicAttack clears the fallback).
+        bool dummyFinisherCandidate =
+            UsesForcedCriticalFinisherGate && BundyDummyVictims.IsLivingHostDummy(huntTarget);
+        bool previousDummyWindowUnused =
+            dummyFinisherCandidate &&
+            _dummyFinisherFallbackPlayerIndex >= 0 &&
+            _dummyFinisherFallbackPlayerIndex == GetPlayerIndex(huntTarget);
+        if (BundyDummyVictimPolicy.ShouldStartDummyFinisher(
+                UsesForcedCriticalFinisherGate,
+                finishersReady,
+                dummyFinisherCandidate,
+                previousDummyWindowUnused) &&
+            TryOpenDummyFinisherWindow(huntTarget))
+        {
+            BeginForcedCriticalFinisherApproach(huntTarget);
+            return true;
+        }
+
+        if (dummyFinisherCandidate && !finishersReady)
+            LogAttackGateDiagnostic($"BundyDummyFinisher unavailable; victim pool not ready for {PlayerLabel(huntTarget)}.");
+        else if (previousDummyWindowUnused)
+            LogAttackGateDiagnostic(
+                $"BundyDummyFinisher fallback to basic attack; previous window ended without a kill for {PlayerLabel(huntTarget)}.");
 
         if (!BasicActionsEnabled)
             return false;
@@ -522,13 +564,13 @@ public abstract partial class BundyAIBase
         // the run is already spent, so a stagger here costs the swing it paid for. Cleared with the
         // rest of the attack state in the action cleanup.
         _sprintArrivalAttackActive = _sprintPhase == SprintPhase.Running;
-        if (!_hasActedOnce)
-        {
-            _hasActedOnce = true;
-            _tauntPending = true; // taunt once, after his very first attack on a player
-        }
+        // #1396 D3: the basic attack owed after an unused dummy window is now under way, so the
+        // next opportunity on this dummy tries the finisher again.
+        if (_dummyFinisherFallbackPlayerIndex >= 0 && _dummyFinisherFallbackPlayerIndex == GetPlayerIndex(victim))
+            _dummyFinisherFallbackPlayerIndex = -1;
+        // #2210 D6: first-attack taunt arms only when a basic attack actually lands damage
+        // (ResolveBasicAttackImpact) so a whiffed opening swing never taunts at thin air.
         int nearbyLivingPlayerCount = CountLivingPlayersNear(transform.position, MultiAttackNearbyRange);
-        int previousAttackIndex = _lastAttackIndex;
         // #281/#282: a combo opener uses its sequence's fixed opening swing (chain: pattern[0],
         // spin loop: the spin index) so the sequence is deterministic; everything else keeps the
         // rotation-based selection.
@@ -538,9 +580,8 @@ public abstract partial class BundyAIBase
             : SelectBasicAttackIndex(nearbyLivingPlayerCount, _lastAttackIndex);
         _lastAttackIndex = attackIndex;
         _activeAttackIndex = attackIndex;
-        _activeAttackCountsAsGrab = BasicAttackCountsAsGrab(attackIndex);
+        _activeAttackCountsAsGrab = false;
         _activeBasicVictim = victim;
-        _activeBasicVictimPaired = false;
         _activePairedActionId = null;
         _postBasicAttackWalkUntil = 0f;
         ClearBasicAttackContactLatch();
@@ -550,7 +591,6 @@ public abstract partial class BundyAIBase
         InvalidateRuntimeChainsawPropCache();
         float impactDelay = GetBasicAttackImpactDelay(attackIndex);
         float recoverDelay = GetBasicAttackRecoverDelay(attackIndex);
-        ArmBasicAttackVisualExit(attackIndex);
 
         BeginTimedAction(
             ActionKind.Attack,
@@ -569,19 +609,14 @@ public abstract partial class BundyAIBase
         _attackActiveWindowStartAt = Time.time + Mathf.Max(0f, impactDelay - AttackActiveLeadSeconds);
         _attackActiveWindowEndAt = Time.time + Mathf.Max(impactDelay, impactDelay + AttackActiveTrailSeconds);
         EnterAttackPhase(AttackPhase.Windup, "attack begin");
-        LogAttackSeamEvent("attack-start");
 
-        if (_activeAttackCountsAsGrab)
-            _grabbedTarget = victim;
-
-        // Stage 2: a normal (non-grab) basic attack lunges. Paired/grab attacks are root-locked, so
-        // they must not lunge — cleared below once pairing is known.
+        // Stage 2: a basic attack lunges.
         // Job 2a item 6: consult the lunge path here too. The gate in TryStartAttack only runs when
         // distance > BasicAttackRange, so an attack started from INSIDE basic range previously lunged
         // without ever checking whether the path was clear. A blocked path still attacks — he is in
         // range, the swing is legitimate — it just does not surge into geometry to get there.
-        bool lungePathClear = victim == null || HasClearLungePathTo(victim.transform.position, victim);
-        _lungeActive = UsesAttackLunge && !_activeAttackCountsAsGrab && lungePathClear;
+        bool lungePathClear = victim != null && HasClearLungePathTo(victim.transform.position, victim);
+        _lungeActive = UsesAttackLunge && lungePathClear;
         if (_lungeActive && victim != null)
         {
             // Commit the lunge to where the player is RIGHT NOW. Job 2a: this aim now re-tracks the live
@@ -589,38 +624,25 @@ public abstract partial class BundyAIBase
             // freezes — so a dodge inside the commit window still makes the lunge miss.
             CommitLungeAim(victim.transform.position);
         }
-        else if (UsesAttackLunge && !_activeAttackCountsAsGrab && !lungePathClear && DebugLogs)
+        else if (UsesAttackLunge && !lungePathClear && DebugLogs)
         {
             LogDiagnostic(
                 $"BundyLungeDrive lunge suppressed at attack start; path blocked, target={PlayerLabel(victim)}, " +
                 $"dist={(victim != null ? Vector3.Distance(transform.position, victim.transform.position) : -1f):F2}m.");
         }
         PrepareActionMovement(victim);
-        // #281/#282: combo reps have no paired/playable choreography — a root-locked pair would end
-        // the advance and the rep re-triggers would fight the playable. Combos stay physical-contact only.
-        _activeBasicVictimPaired = comboOpenerIndex < 0 && TryBeginPairedBasicAttack(victim, attackIndex);
-        if (_activeBasicVictimPaired)
-        {
-            _lungeActive = false;
-            ClearLungeAim();
-        }
         // #288: publish eagerly here rather than waiting for the next Update tick — this is the
-        // frame the sprint-arrival and paired latches settle, and it is also the frame a swing is
+        // frame the sprint-arrival latch settles, and it is also the frame a swing is
         // most likely to be shot out of.
         MaintainReactionSuppressionMirror();
-        // Job 1 correction (run 6): attack COUNT is the plan's primary combat metric — "judge combat by
-        // attack count, contact resolution" — and the first Job 1 pass left no line saying an attack
-        // started at the default verbosity. attack-start rode on [BundyAttackSeam] (Anim, 2) and
-        // BundyBasicAttackDiag (Combat, 2), so run 6 could only be counted through "Action complete:
-        // Attack" and a throttled hold:windup sample. This is the missing half of BundyBasicAttackDamage:
-        // one is the numerator, this is the denominator, and neither is judgeable without the other.
+        // Attack count is the primary combat metric: this line is the denominator for
+        // BundyBasicAttackDamage, and neither is judgeable without the other.
         LogInfo(
             BundyLogCategory.Combat,
             0,
             $"BundyAttackStart attackIndex={attackIndex}, target={PlayerLabel(victim)}, " +
             $"dist={(victim != null ? Vector3.Distance(transform.position, victim.transform.position) : -1f):F2}m, " +
-            $"impactDelay={impactDelay:F2}s, lunge={_lungeActive}, paired={_activeBasicVictimPaired}, " +
-            $"grab={_activeAttackCountsAsGrab}");
+            $"impactDelay={impactDelay:F2}s, lunge={_lungeActive}");
         // C3.2: the attack line lands AFTER the windup is visibly underway, not on the trigger
         // frame. Timer-based (animation events are dead): 0.45s clears the animator transition
         // plus the 0.30s lunge plant, and still leads the earliest blade contact (1.17s) by
@@ -631,44 +653,10 @@ public abstract partial class BundyAIBase
         // just past the expected contact moment.
         if (IsServer && UsesMovementLoopSwingModulation && !_sawStalled)
             PulseChainsawSwellClientRpc(impactDelay + 0.3f);
-        // Task D option: lead every swing with a rev over the running loop. Config-gated OFF by
-        // default — chainsaw_rev.wav is a 10s pull-start clip, so layering it per swing needs an
-        // in-game A/B before committing (a trimmed rev one-shot would be the clean version).
-        if (IsServer &&
-            UsesSawStallCycle &&
-            !_sawStalled &&
-            (BundyPlugin.ModConfig?.ChainsawAttackRevOneShot?.Value ?? false))
-        {
-            PlayRandomBundyAudio(BundyAudioCue.ChainsawRev, ChainsawAudioVolume, 0.98f, 1.02f);
-        }
-        bool attackerPlayableActive = BundyAttackerPlayableController.IsActive(this);
-        if (_activeBasicVictimPaired)
-            BeginPairedActionRootLock(transform.position, transform.rotation);
-        if (!attackerPlayableActive)
-            PlayAttack(attackIndex);
-        else if (DebugLogs)
-            LogWarning($"BundyBasicAttackDiag animator trigger skipped; paired attacker playable is active for attackIndex={attackIndex}.");
-
-        string attackIndexParam = creatureAnimator != null
-            ? ReadAnimatorInteger(creatureAnimator, BundyAnimatorParams.AttackIndex)
-            : "<no-animator>";
-        // Job 1: the per-attack flow trace, including the 0.25s-interval coroutine below. Combat
-        // category, per-tick tier — BundyLungeDrive at verbosity 1 carries what combat is judged on now.
-        if (ShouldLog(BundyLogCategory.Combat, 2))
-        {
-            LogInfo(
-                BundyLogCategory.Combat,
-                2,
-                $"BundyBasicAttackDiag start: target={PlayerLabel(victim)}, selectedAttackIndex={attackIndex}, " +
-                $"nearbyPlayers={nearbyLivingPlayerCount}, lastAttackIndexBeforeSelect={previousAttackIndex}, " +
-                $"animatorAttackIndexAfterSet={attackIndexParam}, grabProxy={_activeAttackCountsAsGrab}, " +
-                $"pairedVictim={_activeBasicVictimPaired}, pairedAttacker={attackerPlayableActive}, " +
-                $"impactDelay={impactDelay:F2}s, recoverDelay={recoverDelay:F2}s, animator={FormatAnimatorIdentity(creatureAnimator)}.");
-            StartCoroutine(LogBasicAttackFlowDiagnostics(victim, attackIndex));
-        }
+        PlayAttack(attackIndex);
     }
 
-    private void BeginForcedCriticalFinisherApproach(PlayerControllerB victim, float pathDistance)
+    private void BeginForcedCriticalFinisherApproach(PlayerControllerB victim)
     {
         float remaining = GetForcedCriticalFinisherRemainingSeconds(victim);
         if (!IsLivingPlayer(victim) || remaining <= 0f)
@@ -683,65 +671,15 @@ public abstract partial class BundyAIBase
         _activeAttackCountsAsGrab = false;
         _activeFinisherVictimPaired = false;
         CaptureForcedCriticalFinisherApproachForward(victim);
-        _nextForcedCriticalApproachLogAt = Time.time;
 
         BeginTimedAction(ActionKind.Finisher, victim, 0f, remaining, remaining);
-        WriteInfoLine(
-            $"BundyForcedCritical approach begin: target={PlayerLabel(victim)}, " +
-            $"pathDistance={pathDistance:F2}m, remaining={remaining:F2}s, " +
-            $"stickyApproachForward={FormatVector(_forcedCriticalApproachForward)}.");
         MaintainForcedCriticalFinisherApproach();
     }
 
-    // Stage 2 Part B: begin a finisher by RUNNING IN at lunge speed (full-body run, no swing, no snap),
-    // then firing the real BeginFinisher on contact. Keeps the paired-finisher machinery untouched —
-    // it only changes how he closes the gap and when the grab fires.
-    private void BeginFinisherLunge(PlayerControllerB victim)
-    {
-        _finisherLungeActive = true;
-        _lungeActive = true;                 // reuse the fast lunge movement (DriveActionApproach)
-        _finisherLungeUntil = Time.time + FinisherLungeTimeoutSeconds;
-        _activeFinisherVictim = victim;
-        _activeAttackIndex = -1;
-        _activeAttackCountsAsGrab = false;   // not grabbing yet — just charging in
-        _activeFinisherVictimPaired = false;
-        // Commit the finisher run-in to where the player is RIGHT NOW (dodgeable) — it won't re-track.
-        CommitLungeAim(victim.transform.position);
-        // Lightweight Finisher lock so pursuit yields; the paired finisher itself is NOT started here.
-        BeginTimedAction(ActionKind.Finisher, victim, 0f, FinisherLungeTimeoutSeconds, FinisherLungeTimeoutSeconds);
-        LogInfo($"Finisher lunge begin: target={PlayerLabel(victim)}, dist={Vector3.Distance(transform.position, victim.transform.position):F2}m.");
-    }
-
-    // Per-frame while running in for a finisher: face + drive toward the victim; on contact, hand off to
-    // the real BeginFinisher (snap + paired animation, unchanged). Miss/timeout -> recover.
+    // Per-frame while closing on a forced-critical finisher victim.
     private void MaintainFinisherLunge()
     {
-        if (UsesForcedCriticalFinisherGate)
-        {
-            MaintainForcedCriticalFinisherApproach();
-            return;
-        }
-
-        PlayerControllerB victim = _activeFinisherVictim;
-        if (!IsLivingPlayer(victim) || Time.time >= _finisherLungeUntil)
-        {
-            _finisherLungeActive = false;
-            _lungeActive = false;
-            CompleteAction("finisher lunge miss/timeout");
-            return;
-        }
-
-        // Aim is committed at lunge start (no re-tracking). Fire the real finisher only if the LIVE player
-        // is actually within grab range — so a dodge during the run-in makes the finisher whiff & recover.
-        if (Vector3.Distance(transform.position, victim.transform.position) <= FinisherAttackRange)
-        {
-            _finisherLungeActive = false;
-            _lungeActive = false;
-            BeginFinisher(victim); // contact: trigger the real (snap + paired) finisher
-            return;
-        }
-
-        DriveActionApproach(victim); // charge toward the committed point at lunge speed
+        MaintainForcedCriticalFinisherApproach();
     }
 
     private void MaintainForcedCriticalFinisherApproach()
@@ -759,8 +697,6 @@ public abstract partial class BundyAIBase
         if (!TryGetForcedCriticalFinisherFrontSlot(victim, out Vector3 frontSlot))
         {
             HoldAgentWithoutReset();
-            LogAttackGateDiagnostic(
-                $"BundyForcedCritical front slot unreachable; target={PlayerLabel(victim)}, remaining={remaining:F2}s.");
             return;
         }
 
@@ -775,25 +711,17 @@ public abstract partial class BundyAIBase
             : 0f;
         bool snapMeasured = TryMeasurePendingFinisherRootSnap(victim, out Vector3 pendingSnap);
         float pendingSnapDistance = snapMeasured ? pendingSnap.magnitude : float.PositiveInfinity;
-        LogForcedCriticalFinisherApproach(
-            victim,
-            frontSlot,
-            positionDelta.magnitude,
-            yawError,
-            pendingSnapDistance,
-            remaining);
-
         if (positionDelta.magnitude <= ForcedCriticalFinisherPositionTolerance &&
             yawError <= ForcedCriticalFinisherYawToleranceDegrees &&
             pendingSnapDistance <= ForcedCriticalFinisherPositionTolerance)
         {
             HoldAgentWithoutReset();
+            // #1746 SP7: keep the six-second hold/expiry when every animated body sweep is blocked.
+            if (!HasChainsawFinisherClearance(victim))
+                return;
+
             _finisherLungeActive = false;
             _lungeActive = false;
-            WriteInfoLine(
-                $"BundyForcedCritical finisher entry ready: target={PlayerLabel(victim)}, " +
-                $"positionError={positionDelta.magnitude:F3}m, yawError={yawError:F1}deg, " +
-                $"pendingRootSnap={pendingSnapDistance:F3}m, remaining={remaining:F2}s.");
             BeginFinisher(victim);
             return;
         }
@@ -858,44 +786,6 @@ public abstract partial class BundyAIBase
         _hasForcedCriticalApproachForward = true;
     }
 
-    private void LogForcedCriticalFinisherApproach(
-        PlayerControllerB victim,
-        Vector3 frontSlot,
-        float slotError,
-        float yawError,
-        float pendingSnapDistance,
-        float remaining)
-    {
-        if (Time.time < _nextForcedCriticalApproachLogAt)
-            return;
-        _nextForcedCriticalApproachLogAt =
-            Time.time + ForcedCriticalApproachLogIntervalSeconds;
-
-        Vector3 victimVelocity = victim?.thisController != null
-            ? victim.thisController.velocity
-            : Vector3.zero;
-        victimVelocity.y = 0f;
-        Vector3 currentVictimForward = victim != null ? victim.transform.forward : Vector3.forward;
-        currentVictimForward.y = 0f;
-        if (currentVictimForward.sqrMagnitude < 0.001f)
-            currentVictimForward = Vector3.forward;
-        currentVictimForward.Normalize();
-        Vector3 victimToBundy = victim != null
-            ? transform.position - victim.transform.position
-            : Vector3.zero;
-        victimToBundy.y = 0f;
-        float currentFrontDot = victimToBundy.sqrMagnitude > 0.001f
-            ? Vector3.Dot(currentVictimForward, victimToBundy.normalized)
-            : 1f;
-
-        WriteInfoLine(
-            $"BundyForcedCriticalApproach: target={PlayerLabel(victim)}, remaining={remaining:F2}s, " +
-            $"victimSpeed={victimVelocity.magnitude:F2}m/s, slot={FormatVector(frontSlot)}, " +
-            $"slotError={slotError:F3}m, yawError={yawError:F1}deg, " +
-            $"pendingRootSnap={pendingSnapDistance:F3}m, currentVictimFrontDot={currentFrontDot:F2}, " +
-            $"victimFacingRequired=False.");
-    }
-
     private void DriveForcedCriticalFinisherFrontSlot(Vector3 frontSlot)
     {
         if (!AgentReadyForMovement())
@@ -926,27 +816,6 @@ public abstract partial class BundyAIBase
 
     private void BeginFinisher(PlayerControllerB victim)
     {
-        Vector3 bundyEntryVelocity = agent != null ? agent.velocity : Vector3.zero;
-        Vector3 trackedVictimEntryVelocity = _trackedTargetVelocity;
-        bool trackedVictimVelocityValid = _hasTrackedTargetSample && IsFinite(trackedVictimEntryVelocity);
-        float trackedVictimVelocitySampleAge = trackedVictimVelocityValid
-            ? Mathf.Max(0f, Time.time - _lastTrackedTargetSampleAt)
-            : -1f;
-        Vector3 controllerVictimEntryVelocity = victim?.thisController != null
-            ? victim.thisController.velocity
-            : Vector3.zero;
-        bool controllerVictimVelocityValid = victim?.thisController != null && IsFinite(controllerVictimEntryVelocity);
-        trackedVictimEntryVelocity.y = 0f;
-        controllerVictimEntryVelocity.y = 0f;
-        bool useControllerVelocity = controllerVictimVelocityValid &&
-            (!trackedVictimVelocityValid || controllerVictimEntryVelocity.sqrMagnitude >= trackedVictimEntryVelocity.sqrMagnitude);
-        Vector3 victimEntryVelocity = useControllerVelocity
-            ? controllerVictimEntryVelocity
-            : trackedVictimEntryVelocity;
-        string victimVelocitySource = useControllerVelocity
-            ? "controller"
-            : (trackedVictimVelocityValid ? "tracker" : "none");
-
         int bodyIndex = SelectFinisherBodyIndex(_lastFinisherBodyIndex);
         int entryIndex = SelectFinisherEntryIndex(bodyIndex);
         _lastFinisherBodyIndex = bodyIndex;
@@ -957,108 +826,42 @@ public abstract partial class BundyAIBase
         _activeFinisherBodyIndex = bodyIndex;
         _activeFinisherVictimPaired = false;
         _activeChainsawFinisherUsesInteractions = false;
-        _chainsawFinisherVictimFallbackLocal = false;
         _activePairedActionId = null;
 
+        // #1702 S11 D1: BeginTimedAction captures this finisher's server-clock start once; the
+        // snapshot, both begin RPCs, the local begin and every milestone below reuse it.
         BeginTimedAction(
             ActionKind.Finisher,
             victim,
             FinisherImpactFallbackSeconds,
             FinisherEndFallbackSeconds,
-            FinisherEndFallbackSeconds);
+            FinisherEndFallbackSeconds,
+            BundyFinisherTimeline.GrabFallbackSeconds);
 
         _grabbedTarget = victim;
         PreparePairedFinisherMovement(victim);
         bool victimReady = IsPairedFinisherVictimReady(victim, entryIndex, bodyIndex);
-        LogFinisherEntryBaseline(
-            victim,
-            bodyIndex,
-            victimReady,
-            bundyEntryVelocity,
-            victimEntryVelocity,
-            victimVelocitySource,
-            controllerVictimEntryVelocity,
-            controllerVictimVelocityValid,
-            trackedVictimEntryVelocity,
-            trackedVictimVelocityValid,
-            trackedVictimVelocitySampleAge);
         if (victimReady)
             SnapRootToPairedFinisherVictim(victim);
         _activeFinisherVictimPaired = TryBeginPairedFinisher(victim, entryIndex, bodyIndex);
-        bool attackerPlayableActive = BundyAttackerPlayableController.IsActive(this);
         if (_activeFinisherVictimPaired)
         {
             BeginPairedActionRootLock(transform.position, transform.rotation);
-            ConfigurePairedFinisherTiming(_activePairedActionId);
+            ConfigurePairedFinisherTiming(_activePairedActionId, bodyIndex);
         }
-        _actionGrabFallbackAt = Time.time + FinisherGrabFallbackSeconds;
         ShowFinisherProp(bodyIndex);
-        if (!attackerPlayableActive)
+        // #1702 S11 D2: a paired finisher's attacker belongs to the presentation begin (the
+        // ServerTime sampler, else its one trigger fallback). Only an unpaired finisher triggers here.
+        if (!_activeFinisherVictimPaired)
             PlayFinisherAnimation(entryIndex, bodyIndex);
-        else if (DebugLogs)
-            LogWarning($"BundyFinisherFlow animator trigger skipped; paired attacker playable is active for entryIndex={entryIndex}, bodyIndex={bodyIndex}.");
         if (DebugLogs)
         {
             LogInfo(
                 $"BundyFinisherFlow start: target={PlayerLabel(victim)}, selectedActionId='{_activePairedActionId ?? "<none>"}', " +
-                $"entryIndex={entryIndex}, bodyIndex={bodyIndex}, chance={FinisherChance:P0}, victimReady={victimReady}, " +
-                $"BeginPairedFinisherReturned={_activeFinisherVictimPaired}, pairedAttackerActiveAfterBegin={attackerPlayableActive}, " +
-                $"animator={FormatAnimatorIdentity(creatureAnimator)}, catalog={FormatPairedActionCatalogSummary(_activePairedActionId)}, " +
-                $"attackerPlayable={BundyAttackerPlayableController.GetDebugState(this)}.");
+                $"entryIndex={entryIndex}, bodyIndex={bodyIndex}, victimReady={victimReady}, " +
+                $"BeginPairedFinisherReturned={_activeFinisherVictimPaired}, " +
+                $"animator={FormatAnimatorIdentity(creatureAnimator)}.");
         }
-    }
-
-    private void LogFinisherEntryBaseline(
-        PlayerControllerB victim,
-        int bodyIndex,
-        bool victimReady,
-        Vector3 bundyVelocity,
-        Vector3 victimVelocity,
-        string victimVelocitySource,
-        Vector3 controllerVictimVelocity,
-        bool controllerVictimVelocityValid,
-        Vector3 trackedVictimVelocity,
-        bool trackedVictimVelocityValid,
-        float trackedVictimVelocitySampleAge)
-    {
-        if (!IsLivingPlayer(victim))
-        {
-            WriteInfoLine("BundyFinisherBaseline: victim=<invalid>; entry metrics unavailable.");
-            return;
-        }
-
-        bundyVelocity.y = 0f;
-        victimVelocity.y = 0f;
-
-        Vector3 toVictim = victim.transform.position - transform.position;
-        toVictim.y = 0f;
-        float closingRate = toVictim.sqrMagnitude > 0.0001f
-            ? Vector3.Dot(bundyVelocity - victimVelocity, toVictim.normalized)
-            : 0f;
-
-        BundyVictimClipId clipId = GetChainsawFinisherVictimClipId(bodyIndex);
-        Quaternion pairedRotation = GetPairedVictimRotation(victim, clipId);
-        float victimYawOffset = BundyPlugin.ModConfig?.ChainsawFinisherVictimYawOffset?.Value ?? 180f;
-        Quaternion desiredVictimRotation = pairedRotation * Quaternion.Euler(0f, victimYawOffset, 0f);
-        float signedYawDelta = Mathf.DeltaAngle(
-            victim.transform.eulerAngles.y,
-            desiredVictimRotation.eulerAngles.y);
-
-        bool snapResolved = TryMeasurePendingFinisherRootSnap(victim, out Vector3 pendingSnapDelta);
-        float requestedSnapDistance = snapResolved ? pendingSnapDelta.magnitude : -1f;
-        float appliedSnapDistance = snapResolved
-            ? Mathf.Min(requestedSnapDistance, Mathf.Max(0.1f, GetPairedFinisherMaxRootSnapDistance()))
-            : -1f;
-
-        WriteInfoLine(
-            $"BundyFinisherBaseline: target={PlayerLabel(victim)}, bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, " +
-            $"yawDeltaSigned={signedYawDelta:F1}deg, yawError={Mathf.Abs(signedYawDelta):F1}deg, " +
-            $"requestedRootSnap={requestedSnapDistance:F3}m, appliedRootSnap={appliedSnapDistance:F3}m, " +
-            $"snapEligible={victimReady}, victimPlanarSpeed={victimVelocity.magnitude:F3}m/s, " +
-            $"bundyPlanarSpeed={bundyVelocity.magnitude:F3}m/s, closingRate={closingRate:F3}m/s, " +
-            $"velocitySource={victimVelocitySource}, controllerPlanarSpeed={controllerVictimVelocity.magnitude:F3}m/s, " +
-            $"controllerVelocityValid={controllerVictimVelocityValid}, trackedPlanarSpeed={trackedVictimVelocity.magnitude:F3}m/s, " +
-            $"trackedVelocityValid={trackedVictimVelocityValid}, trackedSampleAge={trackedVictimVelocitySampleAge:F3}s.");
     }
 
     private bool TryMeasurePendingFinisherRootSnap(PlayerControllerB victim, out Vector3 delta)
@@ -1084,188 +887,9 @@ public abstract partial class BundyAIBase
         return IsFinite(delta);
     }
 
-    private IEnumerator LogBasicAttackFlowDiagnostics(PlayerControllerB victim, int attackIndex)
-    {
-        for (int i = 0; i <= 8; i++)
-        {
-            bool active = _actionKind == ActionKind.Attack && _activeAttackIndex == attackIndex;
-            Vector3 vPos = victim != null ? victim.transform.position : Vector3.zero;
-            float distance = victim != null ? Vector3.Distance(transform.position, victim.transform.position) : -1f;
-            LogInfo(
-                BundyLogCategory.Combat,
-                2,
-                $"BundyBasicAttackDiag t={i * 0.25f:F2}s attackIndex={attackIndex}, active={active}, " +
-                $"impactResolved={_actionImpactResolved}, recoverResolved={_actionRecoverResolved}, " +
-                $"animator={FormatAnimatorSnapshot(creatureAnimator)}, attackerRoot={FormatVector(transform.position)}, " +
-                $"victimRoot={FormatVector(vPos)}, victimDistance={distance:F2}m.");
-            yield return new WaitForSeconds(0.25f);
-        }
-    }
-
-    private void ArmBasicAttackVisualExit(int attackIndex)
-    {
-        ResetBasicAttackVisualExit();
-
-        if (!UsesBasicAttackVisualExit ||
-            BasicAttackCountsAsGrab(attackIndex) ||
-            BasicAttackIsOpeningThrow(attackIndex))
-            return;
-
-        float threshold = GetBasicAttackVisualExitNormalizedTime(attackIndex);
-        if (!IsValidBasicAttackVisualExitThreshold(threshold))
-            return;
-
-        _attackVisualExitArmed = true;
-        _attackVisualReturnStateHash = GetBasicAttackVisualReturnStateHash();
-
-        if (DebugLogs)
-        {
-            LogDiagnostic(
-                $"BundyAttackVisualExit armed: attackIndex={attackIndex}, threshold={threshold:F3}, " +
-                $"returnStateHash={_attackVisualReturnStateHash}, animator={FormatAnimatorSnapshot(creatureAnimator)}");
-        }
-    }
-
-    private void UpdateBasicAttackVisualExit()
-    {
-        if (!_attackVisualExitArmed ||
-            _attackVisualExitApplied ||
-            _actionKind != ActionKind.Attack ||
-            _activeAttackIndex < 0 ||
-            !UsesBasicAttackVisualExit ||
-            _activeAttackCountsAsGrab ||
-            _activeBasicVictimPaired ||
-            BasicAttackIsOpeningThrow(_activeAttackIndex))
-            return;
-
-        if (creatureAnimator == null || creatureAnimator.runtimeAnimatorController == null || creatureAnimator.layerCount <= 0)
-            return;
-
-        float threshold = GetBasicAttackVisualExitNormalizedTime(_activeAttackIndex);
-        if (!IsValidBasicAttackVisualExitThreshold(threshold))
-            return;
-
-        if (!_actionImpactResolved && Time.time < _attackActiveWindowEndAt)
-            return;
-
-        try
-        {
-            AnimatorStateInfo currentState = creatureAnimator.GetCurrentAnimatorStateInfo(0);
-            if (currentState.normalizedTime < threshold)
-                return;
-
-            AnimatorClipInfo[] currentClips = creatureAnimator.GetCurrentAnimatorClipInfo(0);
-            if (!TryGetBasicAttackClip(currentClips, out string attackClipName, out float attackClipWeight))
-                return;
-
-            string animatorBefore = FormatAnimatorSnapshot(creatureAnimator);
-            bool inTransitionBefore = creatureAnimator.IsInTransition(0);
-            float blendSeconds = Mathf.Max(0.01f, BasicAttackVisualExitBlendSeconds);
-            _attackVisualExitApplied = true;
-            creatureAnimator.CrossFade(_attackVisualReturnStateHash, blendSeconds, 0, 0f);
-            LogAttackSeamEvent("visual-exit-applied");
-            _attackSeamTailLogUntil = Mathf.Max(_attackSeamTailLogUntil, Time.time + 0.5f);
-
-            if (DebugLogs)
-            {
-                LogDiagnostic(
-                    $"BundyAttackVisualExit applied: attackIndex={_activeAttackIndex}, clip='{attackClipName}', " +
-                    $"clipWeight={attackClipWeight:F3}, normalizedTime={currentState.normalizedTime:F3}, " +
-                    $"threshold={threshold:F3}, blendSeconds={blendSeconds:F3}, " +
-                    $"returnStateHash={_attackVisualReturnStateHash}, inTransitionBefore={inTransitionBefore}, " +
-                    $"impactResolved={_actionImpactResolved}, hitConfirmed={_attackHitConfirmed}, " +
-                    $"activeWindowClosed={Time.time >= _attackActiveWindowEndAt}, animatorBefore={animatorBefore}");
-            }
-        }
-        catch (Exception e)
-        {
-            _attackVisualExitApplied = true;
-            LogWarning($"BundyAttackVisualExit exception: {e.GetType().Name}: {e.Message}");
-        }
-    }
-
-    private int GetBasicAttackVisualReturnStateHash()
-    {
-        if (creatureAnimator == null || creatureAnimator.runtimeAnimatorController == null || creatureAnimator.layerCount <= 0)
-            return BaseLayerIdleStateHash;
-
-        try
-        {
-            AnimatorClipInfo[] currentClips = creatureAnimator.GetCurrentAnimatorClipInfo(0);
-            if (TryGetBasicAttackClip(currentClips, out _, out _) || AnimatorClipsContain(currentClips, "Turn"))
-                return BaseLayerIdleStateHash;
-
-            AnimatorStateInfo currentState = creatureAnimator.GetCurrentAnimatorStateInfo(0);
-            return currentState.fullPathHash != 0 ? currentState.fullPathHash : BaseLayerIdleStateHash;
-        }
-        catch (Exception e)
-        {
-            if (DebugLogs)
-                LogDiagnostic($"BundyAttackVisualExit return-state capture exception: {e.GetType().Name}: {e.Message}");
-            return BaseLayerIdleStateHash;
-        }
-    }
-
-    private void ResetBasicAttackVisualExit()
-    {
-        _attackVisualExitArmed = false;
-        _attackVisualExitApplied = false;
-        _attackVisualReturnStateHash = BaseLayerIdleStateHash;
-    }
-
-    private static bool IsValidBasicAttackVisualExitThreshold(float threshold)
-    {
-        return !float.IsNaN(threshold) && !float.IsInfinity(threshold) && threshold > 0f && threshold < 1f;
-    }
-
-    private static bool TryGetBasicAttackClip(AnimatorClipInfo[] clipInfos, out string clipName, out float clipWeight)
-    {
-        clipName = string.Empty;
-        clipWeight = 0f;
-        if (clipInfos == null)
-            return false;
-
-        for (int i = 0; i < clipInfos.Length; i++)
-        {
-            AnimationClip clip = clipInfos[i].clip;
-            if (clip == null || !IsBasicAttackClipName(clip.name))
-                continue;
-
-            if (clipInfos[i].weight >= clipWeight)
-            {
-                clipName = clip.name;
-                clipWeight = clipInfos[i].weight;
-            }
-        }
-
-        return !string.IsNullOrEmpty(clipName);
-    }
-
-    private static bool IsBasicAttackClipName(string clipName)
-    {
-        return !string.IsNullOrEmpty(clipName) &&
-            (clipName.IndexOf("Chainsaw_Attack_", StringComparison.OrdinalIgnoreCase) >= 0 ||
-             clipName.IndexOf("Atk_Attack_", StringComparison.OrdinalIgnoreCase) >= 0);
-    }
-
-    private static bool AnimatorClipsContain(AnimatorClipInfo[] clipInfos, string value)
-    {
-        if (clipInfos == null || string.IsNullOrEmpty(value))
-            return false;
-
-        for (int i = 0; i < clipInfos.Length; i++)
-        {
-            AnimationClip clip = clipInfos[i].clip;
-            if (clip != null && clip.name.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0)
-                return true;
-        }
-
-        return false;
-    }
-
     private bool BeginPullStart(PlayerControllerB target)
     {
-        if (IsActionLocked())
+        if (IsActionLocked() || PortalSequenceActive)
             return false;
 
         // Freshly stalled saw dwells (idle loop audible, stall readable) before the pull.
@@ -1273,6 +897,7 @@ public abstract partial class BundyAIBase
             return false;
 
         BeginTimedAction(ActionKind.PullStart, target, 0f, PullStartFallbackSeconds, PullStartFallbackSeconds);
+        NotePortalPullStartBegan();
         _pullStartClipSeen = false;
         _pullStartRetimed = false;
         PlayPullStartAnimation();
@@ -1292,10 +917,148 @@ public abstract partial class BundyAIBase
         return true;
     }
 
+    // ---- Door saw ----------------------------------------------------------------------------------
+    // The opener's locked-door cuts (BundyDoorOpener, BundyDoorSawRules): the swing saw, one double swing held
+    // against a locked door that gates his route, and the hinge saw, the blade jammed into a hinged leaf's
+    // hinges and the leaf kicked off, both timed and completed by the opener. Owner and host only; clients see
+    // the attack through the networked attack trigger and the cut through the saw contact.
+    private const int DoorSawAttackIndex = 3;
+    private const int HingeSawAttackIndex = 4;
+    // The stand approaches' agent stop: the pursuit's StopDistance would park him short of the blade's reach
+    // or of a control's stand point.
+    private const float DoorSawApproachStopMetres = 0.1f;
+    private Vector3 _doorSawFacePoint;
+
+    private static int DoorSawAttack(BundyDoorSawKind kind) =>
+        kind == BundyDoorSawKind.Hinge ? HingeSawAttackIndex : DoorSawAttackIndex;
+
+    // A door saw's own clock: its first blade contact, and its end (the swing saw completes there; the hinge
+    // saw's action ends there, after its kick).
+    internal float DoorSawSeconds(BundyDoorSawKind kind) => GetBasicAttackRecoverDelay(DoorSawAttack(kind));
+    internal float DoorSawContactStartSeconds(BundyDoorSawKind kind) => GetBasicAttackImpactDelay(DoorSawAttack(kind));
+
+    // The blade's reach: half a contact radius inside the swing's contact sphere, the lunge standoff's
+    // own derivation without its live dial.
+    internal float DoorSawReachMetres => BasicAttackContactForwardOffset + BasicAttackContactRadius * 0.5f;
+
+    // The swing's contact center: in front of him at the blade's height.
+    internal Vector3 DoorSawContactCenter =>
+        transform.position + Vector3.up * BasicAttackContactVerticalOffset + transform.forward * BasicAttackContactForwardOffset;
+
+    internal bool IsDoorSawRunning => _actionKind == ActionKind.DoorSaw && !isEnemyDead;
+
+    // What ended a door saw the opener did not complete, for its log line.
+    internal string DoorSawInterruption =>
+        isEnemyDead ? "death" :
+        _rigCaptured ? "rig capture" :
+        _stunHoldActive ? "stun hold" :
+        _staggerKnockdownActive ? "knockdown" :
+        _actionKind == ActionKind.None ? "the action's fallback end" :
+        _actionKind.ToString();
+
+    internal bool IsFreeForDoorSaw()
+    {
+        return IsOwner && IsServer && !isEnemyDead && !_rigCaptured &&
+            !IsActionLocked() &&
+            _sprintPhase == SprintPhase.None &&
+            !_stunHoldActive && !_knockdownRootPinActive && !_pairedActionRootLockActive &&
+            !IsTurnClipRootLockActive() && !IsDropJumpActive() && !_possessedJumpActive && !PortalSequenceActive &&
+            !_lungeActive && !_finisherLungeActive && !_batterySiegeSwingPoseActive;
+    }
+
+    // The blade bar's end farthest from his root, where the cut follows the swing.
+    internal bool TryGetDoorSawBladeTip(out Vector3 tip)
+    {
+        tip = Vector3.zero;
+        if (_chainsawBladeHitbox == null || !_chainsawBladeHitbox.TryGetBladeSegment(out Vector3 start, out Vector3 end, out _))
+            return false;
+
+        Vector3 root = transform.position;
+        tip = (end - root).sqrMagnitude >= (start - root).sqrMagnitude ? end : start;
+        return true;
+    }
+
+    // Owner: walks him onto a stand point with the approach's close stop: the door saw's approach and the
+    // switch task's. Never while an action owns his body: the destination would release an agent the action
+    // stopped.
+    internal void DriveStandApproach(Vector3 standPoint)
+    {
+        if (IsActionLocked() || agent == null || !agent.enabled)
+            return;
+
+        agent.stoppingDistance = DoorSawApproachStopMetres;
+        IssueRawAgentDestination(standPoint);
+    }
+
+    // Owner and host: starts the saw against facePoint, the door at the blade's height. The hinge saw first sets
+    // his root onto its stand point, and the face point (the hinges) squares him to the door. An engine that is
+    // not running is pulled first: the pull start begins instead and the opener retries once he is free.
+    internal bool TryBeginDoorSaw(BundyDoorSawKind kind, Vector3 facePoint, Vector3 stand)
+    {
+        if (!IsFreeForDoorSaw())
+            return false;
+
+        if (!IsMovementLoopAudioWindowReady())
+        {
+            if (UsesPullStart)
+                BeginPullStart(GetCurrentHuntTarget());
+            return false;
+        }
+
+        float sawSeconds = DoorSawSeconds(kind);
+        float actionSeconds = sawSeconds + BundyDoorSawRules.ActionFallbackMarginSeconds;
+        if (kind == BundyDoorSawKind.Hinge)
+            WarpAgentTo(stand);
+        BeginTimedAction(ActionKind.DoorSaw, null, 0f, actionSeconds, actionSeconds);
+        _doorSawFacePoint = facePoint;
+        StopMovement();
+        SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
+        FaceActionPoint(facePoint);
+        PlayAttack(DoorSawAttack(kind));
+        // The engine already runs (its window was ready above): the window only grows to cover the saw, so
+        // the looping clip carries on without a restart.
+        _movementLoopAudioReadyUntil = Mathf.Max(_movementLoopAudioReadyUntil, Time.time + actionSeconds);
+        // The hinge saw's swell lasts while the blade is in the hinges.
+        if (UsesMovementLoopSwingModulation)
+            PulseChainsawSwellClientRpc(kind == BundyDoorSawKind.Hinge ? BundyDoorSawRules.HingeSawContactEndSeconds : sawSeconds);
+        PlayRandomVocal(BundyAudioCue.AttackVocal);
+        return true;
+    }
+
+    // Owner: ends the door saw. A running saw ends through the action exit, which ends the cut and hands
+    // the agent back; otherwise only the approach's close stop is handed back.
+    internal void EndDoorSaw(string reason)
+    {
+        if (IsDoorSawRunning)
+            CompleteAction(reason);
+        else
+            RestoreStopDistance();
+    }
+
+    // Owner: hands the pursuit's agent stop back after a stand approach (DriveStandApproach).
+    internal void RestoreStopDistance()
+    {
+        if (agent == null || !agent.enabled)
+            return;
+
+        if (_isAfterlifePossessed)
+        {
+            agent.stoppingDistance = 0.05f;
+            agent.autoBraking = false;
+            return;
+        }
+
+        agent.stoppingDistance = StopDistance;
+        agent.autoBraking = true;
+        agent.angularSpeed = AgentAngularSpeedDegrees;
+        if (!UsesManualTargetFacing)
+            agent.updateRotation = !ManualPursuitControlsAgentRotation;
+    }
+
     // ---- C4.3 pull-start completion synthesis --------------------------------------------------
     // Animation events are globally dead on Bundy clips (r40 rebake), so the action always ran the
-    // flat 3.25s PullStartFallbackSeconds regardless of the clip. Same normalized-time technique as
-    // the synthetic footsteps: once the Chainsaw_PullStart* clip is observed on layer 0, the action
+    // flat 3.25s PullStartFallbackSeconds regardless of the clip. Normalized-time synthesis instead:
+    // once the Chainsaw_PullStart* clip is observed on layer 0, the action
     // window is retimed to the REAL clip length, and completion fires when the state's normalized
     // time crosses the threshold (or the animator transitions out). The 3.25s fallback survives
     // only as the safety net for "trigger never landed". Owner-only (action state is owner
@@ -1316,14 +1079,13 @@ public abstract partial class BundyAIBase
             return; // fallback timer still guards the exit
         }
 
-        AnimatorClipInfo[] clipInfo = creatureAnimator.GetCurrentAnimatorClipInfo(0);
-        bool inPullStartClip = clipInfo != null && clipInfo.Length > 0 && clipInfo[0].clip != null &&
-            clipInfo[0].clip.name.IndexOf("PullStart", StringComparison.OrdinalIgnoreCase) >= 0;
+        string baseClip = GetBaseLayerClip();
+        bool inPullStartClip = baseClip.IndexOf("PullStart", StringComparison.OrdinalIgnoreCase) >= 0;
 
         if (inPullStartClip)
         {
             _pullStartClipSeen = true;
-            float clipLength = clipInfo[0].clip.length;
+            float clipLength = _baseLayerClipLength;
             if (!_pullStartRetimed && clipLength > 0.2f)
             {
                 _pullStartRetimed = true;
@@ -1370,7 +1132,7 @@ public abstract partial class BundyAIBase
 
     private void BeginSawStall(string reason)
     {
-        if (!UsesSawStallCycle || !UsesPullStart || _sawStalled)
+        if (!UsesSawStallCycle || !UsesPullStart || _sawStalled || _isAfterlifePossessed)
             return;
 
         _sawStalled = true;
@@ -1476,8 +1238,13 @@ public abstract partial class BundyAIBase
         PlayerControllerB target,
         float impactDelay,
         float recoverDelay,
-        float hardEndDelay)
+        float hardEndDelay,
+        double finisherGrabDelay = double.PositiveInfinity)
     {
+        // A stagger, stun hold, knockdown or pull start replaces the action without CompleteAction, so
+        // the replaced action's saw contact ends here.
+        EndSawContact("new action");
+
         if (kind != ActionKind.None)
             StopPursuitSearchIfActive();
 
@@ -1508,6 +1275,7 @@ public abstract partial class BundyAIBase
 
         _actionKind = kind;
         _actionTarget = target;
+        _activeActionSuppressDamage = false;
         _grabbedTarget = null;
         _actionGrabResolved = kind != ActionKind.Finisher;
         _actionImpactResolved = impactDelay <= 0f;
@@ -1517,10 +1285,23 @@ public abstract partial class BundyAIBase
         _chainsawWallImpactResolved = false;
         _finisherBloodVisualStarted = false;
         _finisherBloodVisualPlayedLocal = false;
-        _finisherBloodFallbackAt = float.PositiveInfinity;
-        _actionGrabFallbackAt = float.PositiveInfinity;
-        _actionImpactFallbackAt = impactDelay > 0f ? Time.time + impactDelay : float.PositiveInfinity;
-        _actionRecoverFallbackAt = recoverDelay > 0f ? Time.time + recoverDelay : Time.time + hardEndDelay;
+        if (kind == ActionKind.Finisher)
+        {
+            // #1702 S11 D1: a finisher's grab/blood/kill/recover are offsets from one server-clock
+            // start, never Time.time stamps; ConfigurePairedFinisherTiming swaps in the catalog's.
+            _finisherTimeline = BundyFinisherTimeline.Unpaired(
+                FinisherClockNow(),
+                impactDelay > 0f ? impactDelay : double.PositiveInfinity,
+                Mathf.Max(0.01f, recoverDelay > 0f ? recoverDelay : hardEndDelay),
+                finisherGrabDelay);
+            _actionImpactFallbackAt = float.PositiveInfinity;
+            _actionRecoverFallbackAt = float.PositiveInfinity;
+        }
+        else
+        {
+            _actionImpactFallbackAt = impactDelay > 0f ? Time.time + impactDelay : float.PositiveInfinity;
+            _actionRecoverFallbackAt = recoverDelay > 0f ? Time.time + recoverDelay : Time.time + hardEndDelay;
+        }
 
         bool keepMovementLoopThroughAttackWindup =
             kind == ActionKind.Attack &&
@@ -1529,17 +1310,9 @@ public abstract partial class BundyAIBase
 
         if (kind != ActionKind.None && !keepMovementLoopThroughAttackWindup && !UsesFiniteMovementLoopAudioWindow)
             SetMovementLoopAudioRequested(false);
-
-        // Movement authority (Job B1): an action owns the agent for its duration — DriveActionApproach
-        // and the paired root lock write it directly, by design. Recording the hold keeps
-        // [BundyMoveAuth] continuous instead of going silent for the length of every attack, which read
-        // the same as a dropped destination. The release is the next pursuit-layer line after
-        // ResumeMovementAfterAction.
-        if (kind != ActionKind.None)
-            RecordPursuitDestination(transform.position, $"action-override:{kind}", "action owns movement");
     }
 
-    private void ConfigurePairedFinisherTiming(string actionId)
+    private void ConfigurePairedFinisherTiming(string actionId, int bodyIndex)
     {
         if (string.IsNullOrEmpty(actionId) ||
             !BundyPairedActionCatalog.TryGet(actionId, out BundyPairedActionDefinition action) ||
@@ -1548,21 +1321,15 @@ public abstract partial class BundyAIBase
             return;
         }
 
-        float duration = action.duration > 0.1f ? action.duration : FinisherImpactFallbackSeconds;
-        float normalizedImpact = action.damageNormalizedTime > 0f
-            ? Mathf.Clamp01(action.damageNormalizedTime)
-            : Mathf.Clamp01((duration - PairedFinisherKillLeadSeconds) / Mathf.Max(0.01f, duration));
-        float killDelay = Mathf.Max(0.25f, duration * normalizedImpact);
-        float recoverDelay = Mathf.Max(killDelay + 0.05f, duration + PairedFinisherRecoverTailSeconds);
-        float bloodDelay = Mathf.Clamp(duration * 0.38f, 0.45f, Mathf.Max(0.45f, killDelay - 0.35f));
-
-        _actionImpactFallbackAt = Time.time + killDelay;
-        _actionRecoverFallbackAt = Time.time + recoverDelay;
-        _finisherBloodFallbackAt = Time.time + bloodDelay;
+        // Same start, catalog duration and variant kill time (bodyIndex is the one the finisher
+        // snapshot carries): the server's action and every client's presentation resolve the
+        // identical timeline (ResolveFinisherTimeline).
+        _finisherTimeline = BundyFinisherTimeline.FromCatalog(_finisherTimeline.Start, action.duration, bodyIndex);
 
         LogDiagnostic(
-            $"Paired finisher timing '{actionId}': duration={duration:F2}s, " +
-            $"damageNormalized={normalizedImpact:F3}, bloodDelay={bloodDelay:F2}s, killDelay={killDelay:F2}s, recoverDelay={recoverDelay:F2}s.");
+            $"Paired finisher timing '{actionId}': start={_finisherTimeline.Start:F3}, duration={_finisherTimeline.Duration:F2}s, " +
+            $"bloodDelay={_finisherTimeline.BloodDelay:F2}s, killDelay={_finisherTimeline.KillDelay:F2}s, " +
+            $"recoverDelay={_finisherTimeline.RecoverDelay:F2}s, grabDelay={_finisherTimeline.GrabDelay:F2}s.");
     }
 
     private void UpdateActionFallbacks()
@@ -1570,15 +1337,10 @@ public abstract partial class BundyAIBase
         if (_actionKind == ActionKind.None)
             return;
 
-        if (_actionKind == ActionKind.Finisher && !_actionGrabResolved && Time.time >= _actionGrabFallbackAt)
-            OnFinisherGrab();
-
-        if (_actionKind == ActionKind.Finisher &&
-            !_finisherBloodVisualStarted &&
-            Time.time >= _finisherBloodFallbackAt)
+        if (_actionKind == ActionKind.Finisher)
         {
-            PlayerControllerB victim = _activeFinisherVictim ?? _grabbedTarget ?? _actionTarget;
-            TryStartFinisherBlood(victim, "paired finisher blood fallback");
+            UpdateFinisherTimelineFallbacks();
+            return;
         }
 
         if (!_actionImpactResolved && Time.time >= _actionImpactFallbackAt)
@@ -1589,8 +1351,6 @@ public abstract partial class BundyAIBase
                 OnAttackImpact();
                 _dispatchingAttackImpactFallback = false;
             }
-            else if (_actionKind == ActionKind.Finisher)
-                OnFinisherImpact();
             else
                 _actionImpactResolved = true;
         }
@@ -1603,12 +1363,40 @@ public abstract partial class BundyAIBase
             case ActionKind.Attack:
                 OnAttackRecover();
                 break;
-            case ActionKind.Finisher:
-                OnFinisherEnd();
-                break;
             default:
                 CompleteAction("fallback end");
                 break;
+        }
+    }
+
+    // #1702 S11 D1: the owner's finisher milestones, against the server clock. Shipped finisher
+    // clips carry no AnimationEvents, so these are the live path, not a fallback.
+    private void UpdateFinisherTimelineFallbacks()
+    {
+        double now = FinisherClockNow();
+        if (!_actionGrabResolved && _finisherTimeline.IsDue(now, BundyFinisherMilestone.Grab))
+            OnFinisherGrab();
+
+        if (_actionKind == ActionKind.Finisher &&
+            !_finisherBloodVisualStarted &&
+            _finisherTimeline.IsDue(now, BundyFinisherMilestone.Blood))
+        {
+            PlayerControllerB victim = _activeFinisherVictim ?? _grabbedTarget ?? _actionTarget;
+            TryStartFinisherBlood(victim);
+        }
+
+        if (_actionKind == ActionKind.Finisher &&
+            !_actionImpactResolved &&
+            _finisherTimeline.IsDue(now, BundyFinisherMilestone.Kill))
+        {
+            OnFinisherImpact();
+        }
+
+        if (_actionKind == ActionKind.Finisher &&
+            !_actionRecoverResolved &&
+            _finisherTimeline.IsDue(now, BundyFinisherMilestone.Recover))
+        {
+            OnFinisherEnd();
         }
     }
 
@@ -1617,34 +1405,25 @@ public abstract partial class BundyAIBase
         return _actionKind != ActionKind.None;
     }
 
-    internal bool AllowsChainsawFootGrounding =>
-        !isEnemyDead && !IsActionLocked() && !_pairedActionRootLockActive && !_turnClipRootLockActive &&
-        !_dropJumpActive;
-
     private void CompleteAction(string reason)
     {
         ActionKind completedKind = _actionKind;
         bool startPostBasicAttackWalk =
             completedKind == ActionKind.Attack &&
-            PostBasicAttackWalkSeconds > 0f &&
-            !_activeBasicVictimPaired;
+            PostBasicAttackWalkSeconds > 0f;
         LogInfo($"Action complete: {completedKind}; reason={reason}.");
-        if (completedKind == ActionKind.Attack)
-        {
-            // Sampled before the state clears so attackIndex/phase are still live; the tail covers
-            // the post-cleanup re-face + maneuver roll (H3 window).
-            LogAttackSeamEvent($"action-cleanup({reason})");
-            _attackSeamTailLogUntil = Mathf.Max(_attackSeamTailLogUntil, Time.time + 0.5f);
-        }
         try
         {
-            if (completedKind == ActionKind.Attack)
-                ReleaseActivePairedBasicAttack(_activeBasicVictim ?? _grabbedTarget ?? _actionTarget, reason);
-            else if (completedKind == ActionKind.Finisher)
+            if (completedKind == ActionKind.Finisher)
+            {
                 ReleaseActivePairedFinisher(_activeFinisherVictim ?? _grabbedTarget ?? _actionTarget, reason);
+                // #1702 S11 D3: also when no release RPC went out (grab missed, victim gone), so a
+                // client still presenting this generation tears it down off the snapshot.
+                ReleaseFinisherSnapshotServer($"action cleanup: {reason}");
+            }
 
             BundyVictimInteractionsBridge.EndForBundy(this, $"Bundy action cleanup: {reason}");
-            BundyVictimPlayableController.EndForBundy(this, $"Bundy action cleanup: {reason}");
+            BundyVictimInteractionsBridge.ClearLocksHeldBy(this);
             // #321 (A1): last-resort restore. Covers every path that never reaches a release RPC —
             // victim despawn, enemy death mid-finisher, timeout cleanup — so an ignored collision
             // pair can never outlive the action that created it.
@@ -1658,7 +1437,6 @@ public abstract partial class BundyAIBase
             // Bundy killed mid-cut, timeout), and it hard-fades rather than ringing out because by
             // definition the picture stopped early.
             EndSawCuttingLocal($"Bundy action cleanup: {reason}", interrupted: true);
-            BundyAttackerPlayableController.EndActive(this, $"Bundy action cleanup: {reason}");
             ResetActionPropVisibility();
         }
         catch (Exception e)
@@ -1682,9 +1460,8 @@ public abstract partial class BundyAIBase
             _actionRecoverResolved = false;
             _activeAttackIndex = -1;
             _activeAttackCountsAsGrab = false;
-            ResetBasicAttackVisualExit();
+            _activeActionSuppressDamage = false;
             _activeBasicVictim = null;
-            _activeBasicVictimPaired = false;
             _sprintArrivalAttackActive = false; // #288: the sprint-attack stun immunity dies with the swing
             _dispatchingAttackImpactFallback = false;
             _attackActiveWindowStartAt = 0f;
@@ -1693,25 +1470,28 @@ public abstract partial class BundyAIBase
             _chainsawWallImpactResolved = false;
             _hasLastAttackContactPoint = false;
             ClearChainsawBladeHitboxWindow($"action cleanup: {reason}");
+            EndSawContact(reason);
             ClearBasicAttackContactLatch();
             _activeFinisherVictim = null;
             _activeFinisherEntryIndex = -1;
             _activeFinisherBodyIndex = -1;
             _activeFinisherVictimPaired = false;
             _activeChainsawFinisherUsesInteractions = false;
-            _chainsawFinisherVictimFallbackLocal = false;
             _finisherBloodVisualStarted = false;
             _finisherBloodVisualPlayedLocal = false;
-            _finisherBloodFallbackAt = float.PositiveInfinity;
             _activePairedActionId = null;
             ClearPairedActionRootLock();
             _nextAttackAllowedAt = completedKind == ActionKind.PullStart
                 ? Time.time
-                : Time.time + AttackCooldown;
+                : Time.time + (_isAfterlifePossessed ? BundyPossessionPolicy.PostActionAttackGraceSeconds : AttackCooldown);
             // Covers both completion paths: the OnPullStartDone anim event AND the 3.25s fallback
             // (the r40 ship rebake dropped ALL animation events, so the fallback is the live path).
             if (completedKind == ActionKind.PullStart)
                 EndSawStall(reason);
+            // The door saw is a deliberate stand at the door, not a stall: the movement watchdog's
+            // progress clock starts again here instead of counting the saw's seconds.
+            if (completedKind == ActionKind.DoorSaw)
+                ResetMovementProgressTracker();
             if (startPostBasicAttackWalk)
             {
                 _postBasicAttackWalkUntil = Time.time + PostBasicAttackWalkSeconds;
@@ -1719,7 +1499,7 @@ public abstract partial class BundyAIBase
                 ClearObservedVelocityIdleDemotionState();
                 LogInfo($"BundyPostAttackWalk started: duration={PostBasicAttackWalkSeconds:F2}s, reason={reason}.");
             }
-            if (completedKind == ActionKind.Finisher)
+            if (completedKind == ActionKind.Finisher && !_rigCaptured)
                 QueueVocal(BundyAudioCue.FinisherVocal, DialogueAfterEventDelaySeconds, "finisher complete");
 
             if (completedKind == ActionKind.Stagger)
@@ -1728,13 +1508,14 @@ public abstract partial class BundyAIBase
                 _staggerKnockdownActive = false;
             }
             ReleaseStaggerAgentStop();
+            EndStunHold(reason);
             // #288: THE action-exit seam is also the one place every suppression source is
             // guaranteed to have been cleared, so republish here instead of leaving a frame of stale
             // "still paired" on every remote.
             MaintainReactionSuppressionMirror();
 
             // Job B1: the ONE action-exit seam. Every action — timed action, basic attack, lunge,
-            // finisher, finisher-lunge miss/timeout, emote, movement context, pull start, stagger and
+            // finisher, forced-critical approach expiry, emote, pull start, stagger and
             // the generic fallback end — funnels through CompleteAction, and this finally block runs
             // even when the cleanup above throws. ResumeMovementAfterAction now releases the agent
             // unconditionally, so nothing leaves here still holding it.
@@ -1745,8 +1526,11 @@ public abstract partial class BundyAIBase
             // and putting the agent at 7.65 m/s under a held root is how the movement-authority
             // watchdog gets tripped. Any OTHER action ending here means something entered from
             // AnyState and already took the Base Layer off the gait.
-            OnActionCompletedForSprint(completedKind);
+            if (!_isAfterlifePossessed)
+                OnActionCompletedForSprint(completedKind);
             ResumeMovementAfterAction();
+            if (_isAfterlifePossessed)
+                PublishPossessionHudStateServer(force: true);
         }
     }
 
@@ -1827,14 +1611,11 @@ public abstract partial class BundyAIBase
                 out Vector3 bladePoint,
                 out float bladeDistance,
                 out Bounds bladeBounds,
-                out Vector3 bladeStart,
-                out Vector3 bladeEnd);
+                out _,
+                out _);
 
             if (sampledBlade)
             {
-                LogBladeAimDiagnostic(bladeContact, bladePoint, bladeDistance, bladeBounds, bladeStart, bladeEnd);
-                LogChainsawGripDriftDiagnostic();
-
                 if (ShouldLog(BundyLogCategory.Combat, 2))
                 {
                     LogDiagnostic(
@@ -1845,6 +1626,8 @@ public abstract partial class BundyAIBase
                         $"boundsCenter={FormatVector(bladeBounds.center)}, boundsSize={FormatVector(bladeBounds.size)}.");
                 }
 
+                _sawBladeContactVictim = bladeContact;
+                _sawBladeContactPoint = bladePoint;
                 return bladeContact;
             }
 
@@ -1893,6 +1676,8 @@ public abstract partial class BundyAIBase
                 }
             }
 
+            _sawBladeContactVictim = sawContact;
+            _sawBladeContactPoint = sawContactPoint;
             return sawContact;
         }
         else if (propTx != null)
@@ -1922,136 +1707,6 @@ public abstract partial class BundyAIBase
         }
 
         return closest;
-    }
-
-    private void LogBladeAimDiagnostic(
-        PlayerControllerB bladeContact,
-        Vector3 bladePoint,
-        float bladeDistance,
-        Bounds bladeBounds,
-        Vector3 bladeStart,
-        Vector3 bladeEnd)
-    {
-        if (!DebugLogs || Time.time < _nextBladeAimDiagnosticAt)
-            return;
-
-        _nextBladeAimDiagnosticAt = Time.time + 0.15f;
-
-        PlayerControllerB target = bladeContact ?? _activeBasicVictim ?? _actionTarget ?? GetCurrentHuntTarget();
-        Vector3 targetPoint;
-        if (!TryGetBasicAttackPropAimPoint(out targetPoint))
-            targetPoint = target != null ? target.transform.position + Vector3.up * 1.1f : bladeBounds.center;
-
-        Vector3 segment = bladeEnd - bladeStart;
-        float bladeLength = segment.magnitude;
-        Vector3 bladeMid = (bladeStart + bladeEnd) * 0.5f;
-        Vector3 toTarget = targetPoint - bladeMid;
-        float signedAimDot = 0f;
-        float bestAimDot = 0f;
-        float aimAngle = 180f;
-        float closestT = 0f;
-        if (bladeLength > 0.0001f && toTarget.sqrMagnitude > 0.0004f)
-        {
-            Vector3 segmentDir = segment / bladeLength;
-            Vector3 targetDir = toTarget.normalized;
-            signedAimDot = Mathf.Clamp(Vector3.Dot(segmentDir, targetDir), -1f, 1f);
-            bestAimDot = Mathf.Abs(signedAimDot);
-            aimAngle = Mathf.Acos(bestAimDot) * Mathf.Rad2Deg;
-            closestT = Mathf.Clamp01(Vector3.Dot(targetPoint - bladeStart, segment) / Mathf.Max(0.0001f, segment.sqrMagnitude));
-        }
-
-        float rootDistance = target != null ? Vector3.Distance(transform.position, target.transform.position) : -1f;
-        string rootDistanceText = rootDistance >= 0f ? $"{rootDistance:F2}m" : "<n/a>";
-        float contactRadius = _chainsawBladeHitbox != null
-            ? Mathf.Max(0.01f, _chainsawBladeHitbox.radius + _chainsawBladeHitbox.padding)
-            : BasicAttackContactRadius;
-
-        LogDiagnostic(
-            $"BundyBladeAim attackIndex={_activeAttackIndex}, target={(target != null ? PlayerLabel(target) : "<none>")}, " +
-            $"hit={(bladeContact != null ? PlayerLabel(bladeContact) : "<none>")}, rootDistance={rootDistanceText}, " +
-            $"bladeDistance={bladeDistance:F2}m, contactRadius={contactRadius:F2}, signedAimDot={signedAimDot:F3}, " +
-            $"bestAimDot={bestAimDot:F3}, aimAngle={aimAngle:F1}, closestT={closestT:F2}, " +
-            $"start={FormatVector(bladeStart)}, end={FormatVector(bladeEnd)}, contactPoint={FormatVector(bladePoint)}, " +
-            $"targetPoint={FormatVector(targetPoint)}, boundsSize={FormatVector(bladeBounds.size)}");
-    }
-
-    private void LogChainsawGripDriftDiagnostic()
-    {
-        if (!DebugLogs || Time.time < _nextChainsawGripDriftDiagnosticAt)
-            return;
-
-        _nextChainsawGripDriftDiagnosticAt = Time.time + 0.15f;
-
-        Transform prop = GetRuntimeChainsawProp();
-        bool hasHands = TryGetAnimatorHandBones(out Transform leftHand, out Transform rightHand);
-        if (prop == null || !hasHands)
-        {
-            LogDiagnostic(
-                $"BundyChainsawProp mode=ai-diagnostic-only, source=AIBase, missingSetup prop={(prop != null)}, " +
-                $"animator={(creatureAnimator != null)}, leftHand={(leftHand != null)}, rightHand={(rightHand != null)}");
-            return;
-        }
-
-        Transform rightTarget = FindChildRecursive(prop, "BundyChainsaw_RightHandIKTarget");
-
-        Vector3 leftGripWorld = leftHand.position;
-        Vector3 rightGripWorld = rightTarget != null ? rightTarget.position : rightHand.position;
-        float rightError = rightTarget != null ? Vector3.Distance(rightGripWorld, rightHand.position) : -1f;
-        string leftErrorText = "<n/a>";
-        string rightErrorText = rightError >= 0f ? $"{rightError:F3}m" : "<n/a>";
-        string rightTargetText = rightTarget != null ? FormatVector(rightTarget.position) : "<none>";
-
-        string clipName = "<none>";
-        float normalizedTime = 0f;
-        float clipWeight = 0f;
-        if (creatureAnimator != null && creatureAnimator.runtimeAnimatorController != null && creatureAnimator.layerCount > 0)
-        {
-            TryGetBasicAttackClip(creatureAnimator.GetCurrentAnimatorClipInfo(0), out clipName, out clipWeight);
-            normalizedTime = creatureAnimator.GetCurrentAnimatorStateInfo(0).normalizedTime;
-        }
-
-        LogDiagnostic(
-            $"BundyChainsawProp mode=ai-diagnostic-only, source=AIBase, clip='{clipName}', norm={normalizedTime:F3}, " +
-            $"weight={clipWeight:F2}, leftError={leftErrorText}, rightError={rightErrorText}, " +
-            $"handSeparation={Vector3.Distance(leftHand.position, rightHand.position):F3}m, " +
-            $"leftHand={FormatVector(leftHand.position)}, rightHand={FormatVector(rightHand.position)}, " +
-            $"leftGripWorld={FormatVector(leftGripWorld)}, rightGripWorld={FormatVector(rightGripWorld)}, " +
-            $"rightTarget={rightTargetText}, propPos={FormatVector(prop.position)}, propEuler={FormatVector(prop.eulerAngles)}");
-    }
-
-    private bool TryGetAnimatorHandBones(out Transform leftHand, out Transform rightHand)
-    {
-        leftHand = null;
-        rightHand = null;
-
-        Animator animator = creatureAnimator;
-        if (animator == null)
-            return false;
-
-        if (animator.avatar != null && animator.avatar.isHuman)
-        {
-            leftHand = animator.GetBoneTransform(HumanBodyBones.LeftHand);
-            rightHand = animator.GetBoneTransform(HumanBodyBones.RightHand);
-        }
-
-        // Prefer the live 68-bone chainsaw armature. The CC5 head graft retains
-        // a hidden full CC_Base hierarchy for facial skinning; choosing those
-        // similarly named hands reports metre-scale nonsense and does not
-        // describe the body that the Animator actually drives.
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        if (leftHand == null && canonicalArmature != null)
-            leftHand = FindChildRecursive(canonicalArmature, "hand_l");
-        if (rightHand == null && canonicalArmature != null)
-            rightHand = FindChildRecursive(canonicalArmature, "hand_r");
-
-        if (leftHand == null)
-            leftHand = FindChildRecursive(animator.transform, "mixamorig:LeftHand") ??
-                FindChildRecursive(animator.transform, "CC_Base_L_Hand");
-        if (rightHand == null)
-            rightHand = FindChildRecursive(animator.transform, "mixamorig:RightHand") ??
-                FindChildRecursive(animator.transform, "CC_Base_R_Hand");
-
-        return leftHand != null && rightHand != null;
     }
 
     private bool TryLatchPhysicalBasicAttackContact(string source)
@@ -2152,8 +1807,10 @@ public abstract partial class BundyAIBase
         if (prop == null)
             return null;
 
+        // The saw effects' particle renderers under the prop are not the saw: they stay out of its bounds.
         if (_runtimeChainsawRendererCache == null || _runtimeChainsawRendererCache.Length == 0)
-            _runtimeChainsawRendererCache = prop.GetComponentsInChildren<Renderer>(true);
+            _runtimeChainsawRendererCache = Array.FindAll(
+                prop.GetComponentsInChildren<Renderer>(true), renderer => !(renderer is ParticleSystemRenderer));
 
         return _runtimeChainsawRendererCache;
     }

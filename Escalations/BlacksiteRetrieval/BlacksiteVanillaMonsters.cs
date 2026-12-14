@@ -6,6 +6,7 @@ using HarmonyLib;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -60,6 +61,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // Scratch, so it never clears or refills Scratch or Soldiers. Main thread only.
         private static readonly List<EnemyAI> HandoffLeases = new List<EnemyAI>();
         private static readonly List<BlacksiteSoldierAI> HandoffCandidates = new List<BlacksiteSoldierAI>();
+        // Y4NGZMonsters#346: NotifySoldierHeld's leases to release, so none ends inside the walk over Pursuits.
+        private static readonly List<EnemyAI> HeldLeases = new List<EnemyAI>();
         private static readonly HashSet<BlacksiteSoldierAI> Participants = new HashSet<BlacksiteSoldierAI>();
         internal static void Register(BlacksiteSoldierAI soldier) => Participants.Add(soldier);
         internal static void Unregister(BlacksiteSoldierAI soldier)
@@ -67,6 +70,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             Participants.Remove(soldier);
             Scratch.Clear(); foreach (var pair in Captures) if (pair.Value.Soldier == soldier) Scratch.Add(pair.Key);
             foreach (var enemy in Scratch) EndCapture(enemy, Authority());
+            BlacksiteMonsterPrey.ForgetSoldier(soldier);
         }
         private static float _nextScan;
         internal static T Read<T>(object instance, string name)
@@ -109,6 +113,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // #1283 S7a: an un-configured member is a rider stowed aboard the inbound aircraft, not a participant.
         internal static bool Living(BlacksiteSoldierAI soldier) => soldier != null && soldier.isActiveAndEnabled
             && soldier.HasReplicatedIdentity && !soldier.isEnemyDead && !soldier.ReplicatedDead && !soldier.HasBoardedShip;
+        /// <summary>
+        /// Y4NGZMonsters#346: a soldier a modded predator may take (<see cref="BlacksiteMonsterPrey"/>): living,
+        /// not boarded by the replicated pose flag either (<see cref="Living"/> reads the host-local boarding),
+        /// spawned and held by nobody, vanilla capture or predator hold. Every peer; the host's answer is the truth.
+        /// </summary>
+        internal static bool IsPredatorPrey(BlacksiteSoldierAI soldier) => Living(soldier) && !soldier.ReplicatedBoarded
+            && !soldier.PredatorHeld && !VictimCaptured(soldier) && soldier.NetworkObject != null && soldier.NetworkObject.IsSpawned;
+        /// <summary>Y4NGZMonsters#346: refills <paramref name="buffer"/> with every <see cref="IsPredatorPrey"/> participant, without allocating.</summary>
+        internal static int CollectPredatorPrey(List<EnemyAI> buffer)
+        {
+            buffer.Clear();
+            foreach (var soldier in Participants) if (IsPredatorPrey(soldier)) buffer.Add(soldier);
+            return buffer.Count;
+        }
         private static bool Active(EnemyAI enemy) => enemy != null && enemy.isActiveAndEnabled && !enemy.isEnemyDead && enemy.ventAnimationFinished;
         // #1219 B1: a thin name for BlacksiteWorld.Same, kept because the native fixtures call it.
         private static bool SameWorld(EnemyAI enemy, BlacksiteSoldierAI soldier) => BlacksiteWorld.Same(enemy, soldier);
@@ -184,7 +202,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static bool HasNativePlayerCapture(EnemyAI enemy) => enemy.inSpecialAnimationWithPlayer != null
             || (enemy is CentipedeAI flea && flea.clingingToPlayer != null);
         internal static bool IsCapturing(EnemyAI enemy) => enemy != null && Captures.ContainsKey(enemy);
+        // Y4NGZMonsters#346: on the host a modded predator's hold is a capture too, so no contact, capture,
+        // acquisition, handoff or rescue takes a held member, and BlacksiteMonsterPrey refuses one this names.
+        // A client reads only its capture records: its replicated hold can trail the host's vanilla events (an
+        // RPC leaves at once, a NetworkVariable delta on the tick), so ApplyEvent never drops an authoritative grab for it.
         internal static bool VictimCaptured(BlacksiteSoldierAI soldier)
+            => (soldier != null && soldier.PredatorHeld && Authority()) || HasCaptureRecord(soldier);
+        // A vanilla capture record on this peer names the member: the host's, or a client's mirror in event order.
+        internal static bool HasCaptureRecord(BlacksiteSoldierAI soldier)
         {
             foreach (var capture in Captures.Values) if (capture.Soldier == soldier) return true;
             return false;
@@ -346,6 +371,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         internal static void Reset()
         {
+            // Y4NGZMonsters#346: every predator hold ends with the round, beside the vanilla captures.
+            BlacksiteMonsterPrey.ReleaseHoldsServer();
+            // #1702 S9: after the holds end, so every Masked kill pose ends with them; then its host state goes.
+            MaskedVsSoldiers.Reset();
             Scratch.Clear(); Scratch.AddRange(Captures.Keys);
             foreach (var enemy in Scratch) EndCapture(enemy, broadcast: Authority());
             Scratch.Clear(); Scratch.AddRange(Pursuits.Keys);
@@ -362,16 +391,28 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static void UpdateRuntime()
         {
             if (!Authority()) return;
-            TickCaptures();
+            using (new MoonContractTimingScope("Blacksite.Monsters.Captures"))
+            {
+                TickCaptures();
+                // #1702 S9: Masked grabs kill and convert here, before the safety net below catches a lost captor.
+                MaskedVsSoldiers.TickServer();
+                // Y4NGZMonsters#346: the predator holds' safety net, on the same host frame cadence.
+                BlacksiteMonsterPrey.TickHoldsServer();
+            }
             if (Time.time < _nextScan) return;
             _nextScan = Time.time + .2f;
-            CollectSoldiers();
+            using (new MoonContractTimingScope("Blacksite.Monsters.CollectSoldiers"))
+                CollectSoldiers();
+            long pursuitsStart = MoonContractTimingScope.Timestamp();
             Scratch.Clear(); Scratch.AddRange(Pursuits.Keys);
             foreach (var enemy in Scratch)
             {
+                using var timing = new MoonContractTimingScope("Blacksite.Monsters.PursuitTarget");
                 if (!OwnsStrategy(enemy) && !Pursuits.ContainsKey(enemy)) continue;
                 if (!Pursuits.TryGetValue(enemy, out var state)) continue;
                 if (Captures.ContainsKey(enemy)) continue;
+                // Y4NGZMonsters#346: no lease is renewed on a member a modded predator holds (NotifySoldierHeld released them).
+                if (state.Soldier.PredatorHeld) { Release(enemy); continue; }
                 if (BetterPlayer(enemy, state.Soldier) != null) { Release(enemy); continue; }
                 // #1096 (WP5): the lease follows the machine shutting. Nothing else here would drop
                 // it - Active() is still true for a closed Jester, Living()/SameWorld() are about
@@ -394,13 +435,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     // long as the lease lives rather than for one immediate-attacker window.
                     ReactToAcquisition(enemy, state.Soldier, out _);
                 }
-                TickPursuit(enemy, state, .2f);
+                using (new MoonContractTimingScope("Blacksite.Monsters.TickPursuit"))
+                    TickPursuit(enemy, state, .2f);
             }
+            MoonContractTimingScope.Record("Blacksite.Monsters.Pursuits", pursuitsStart);
             _crankingJesterKnown = false;
             var enemies = RoundManager.Instance.SpawnedEnemies;
             if (enemies == null) return;
+            long acquireStart = MoonContractTimingScope.Timestamp();
             foreach (var enemy in enemies)
             {
+                using var timing = new MoonContractTimingScope("Blacksite.Monsters.AcquireTarget");
                 // #1293 R5: the leased classes are the capability table's LeasedMotor rows.
                 if (!BlacksiteMonsterCapabilities.For(enemy).LeasedMotor || !Active(enemy) || enemy.stunNormalizedTimer >= 0f || Captures.ContainsKey(enemy)) continue;
                 if (enemy is JesterAI jester)
@@ -437,16 +482,22 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 if (enemy is ButlerEnemyAI passiveButler && passiveButler.currentBehaviourStateIndex != 2
                     && Read<float>(passiveButler, "berserkModeTimer") <= 0f && NearbyPeople(enemy) != 1) continue;
                 BlacksiteSoldierAI best = null; float distance = float.MaxValue;
+                long soldiersStart = MoonContractTimingScope.Timestamp();
                 foreach (var soldier in Soldiers)
                 {
                     if (!Living(soldier) || VictimCaptured(soldier) || !SameWorld(enemy, soldier)) continue;
-                    bool sees = enemy is CentipedeAI flea && flea.clingingToCeiling
+                    // #1702 S9: a Masked takes a member only by its own state-0 player sight rule, with free hands.
+                    bool sees = enemy is MaskedPlayerEnemy masked ? MaskedVsSoldiers.MayAcquire(masked, soldier)
+                        : enemy is CentipedeAI flea && flea.clingingToCeiling
                         ? UnderFlea(flea, soldier) : Sees(enemy, soldier, enemy is ForestGiantAI ? 40f : 20f);
                     float candidate = (enemy.transform.position - soldier.transform.position).sqrMagnitude;
                     if (sees && candidate < distance && BetterPlayer(enemy, soldier) == null) { best = soldier; distance = candidate; }
                 }
+                MoonContractTimingScope.Record("Blacksite.Monsters.SoldierCandidates", soldiersStart);
                 if (best != null) Acquire(enemy, best);
             }
+            MoonContractTimingScope.Record("Blacksite.Monsters.Acquire", acquireStart);
+            using var cleanupTiming = new MoonContractTimingScope("Blacksite.Monsters.Cleanup");
             // Bounded cleanup also covers despawned actors that never received another collision.
             Scratch.Clear(); foreach (var enemy in NextHit.Keys) if (enemy == null || !enemy.isActiveAndEnabled || enemy.isEnemyDead) Scratch.Add(enemy);
             foreach (var enemy in Scratch) NextHit.Remove(enemy);
@@ -457,7 +508,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         internal static void ForceAggro(EnemyAI enemy, BlacksiteSoldierAI soldier)
         {
-            if (!Authority() || !BlacksiteMonsterCapabilities.For(enemy).LeasedMotor || !Active(enemy) || !Living(soldier) || !SameWorld(enemy, soldier)) return;
+            if (!Authority() || !BlacksiteMonsterCapabilities.For(enemy).LeasedMotor || !Active(enemy) || !Living(soldier)
+                || soldier.PredatorHeld || !SameWorld(enemy, soldier)) return;
             if (enemy is MouthDogAI dog) { dog.DetectNoise(soldier.transform.position, 1f, 0, 0); return; }
             // #1096 (WP5): only an OPEN Jester may take a lease, on the LIVE index exactly as in
             // UpdateRuntime. Nothing can hurt a closed one into chasing, and forcing it to would put a
@@ -475,7 +527,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         private static void Acquire(EnemyAI enemy, BlacksiteSoldierAI soldier)
         {
-            if (Captures.ContainsKey(enemy)) return;
+            // Y4NGZMonsters#346: a member a modded predator holds is taken by no lease, whichever path asks.
+            if (Captures.ContainsKey(enemy) || soldier.PredatorHeld) return;
+            // #1702 S9: every path to a Masked lease (this scan, ForceAggro) needs its sight rule and free hands.
+            if (enemy is MaskedPlayerEnemy masked && !MaskedVsSoldiers.MayAcquire(masked, soldier)) return;
             var state = new Pursuit { Soldier = soldier, LastSeen = soldier.transform.position, SeenAt = Time.time,
                 Expires = Time.time + 3f };
             Pursuits[enemy] = state;
@@ -496,6 +551,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // transpiler gates the interval that would switch it back to 1, so parking it here is
             // what leaves the lease's destination standing. Release() already restores state 0.
             else if (enemy is CadaverBloomAI) SetState(enemy, 0);
+            // #1702 S9: the Masked parks in state 0 for the same reason: there its Update only sets agent.speed
+            // (MaskedPlayerEnemy.cs:1337-1358), where state 1 stops it to stare and state 2 re-targets the ship on entry.
+            else if (enemy is MaskedPlayerEnemy) SetState(enemy, 0);
             Publish(enemy, soldier, Event.Acquire);
             soldier.NoteAdapterAcquireServer(enemy, Vector3.Distance(enemy.transform.position, soldier.transform.position)); // #1262 P4: every acquisition faces the member at its hunter, registry or lease alike.
             var intent = ReactToAcquisition(enemy, soldier, out string reason);
@@ -557,7 +615,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 if (HasNativePlayerCapture(enemy)) return;
                 var player = Living(state.Soldier) ? BetterPlayer(enemy, state.Soldier) : null;
                 if (player != null) { enemy.targetPlayer = player; if (enemy is ForestGiantAI giant) giant.chasingPlayer = player; }
-                if (state.ClaimedOwner && enemy.NetworkObject != null && enemy.NetworkObject.IsSpawned && NetworkManager.Singleton != null)
+                // #1702 S9: never for a Masked - vanilla never moves one off the server, and battery precedence reads host intervals.
+                if (state.ClaimedOwner && !(enemy is MaskedPlayerEnemy) && enemy.NetworkObject != null && enemy.NetworkObject.IsSpawned && NetworkManager.Singleton != null)
                 {
                     ulong owner = player != null ? player.actualClientId : state.PreviousOwner;
                     if (NetworkManager.Singleton.ConnectedClients.ContainsKey(owner) && enemy.NetworkObject.OwnerClientId != owner) enemy.ChangeOwnershipOfEnemy(owner);
@@ -616,6 +675,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     + (bite ? "bite clock reset for the new victim." : "native combat clocks retained."));
             }
             HandoffLeases.Clear(); HandoffCandidates.Clear();
+        }
+        /// <summary>
+        /// Y4NGZMonsters#346 (host): a modded predator took this member (BlacksiteMonsterPrey.TryBeginCapture).
+        /// Every pursuit lease naming him is released now, as nothing renews, forces or takes one on him while held.
+        /// </summary>
+        internal static void NotifySoldierHeld(BlacksiteSoldierAI held)
+        {
+            if (!Authority() || held == null) return;
+            HeldLeases.Clear(); foreach (var pair in Pursuits) if (pair.Value.Soldier == held) HeldLeases.Add(pair.Key);
+            foreach (var enemy in HeldLeases) Release(enemy);
+            HeldLeases.Clear();
         }
         // The first acquire's housekeeping, on every peer (the host's Acquire, a client's first Acquire
         // event): native searches stop, and a Thumper enters the chase its own state-1 entry opens.

@@ -64,8 +64,6 @@ public abstract partial class BundyAIBase
     private float _lastLandedHitAt = float.NegativeInfinity;
     private bool _sprintPendingFromTaunt;
     private bool _sprintForcedByDebug;
-    private bool _sprintIntroTravelLogged;
-    private Vector3 _sprintIntroStartPosition;
     private int _hasSprintingParameter = -1;
     private bool _warnedSprintingParameterMissing;
     private string _sprintEntryReason = string.Empty;
@@ -122,7 +120,6 @@ public abstract partial class BundyAIBase
     // 1.75x animator scale is applied. Measured, not assumed: BundyClipExportProof,
     // artifacts/bundy/bundy_clip_export_proof.md.
     private const float SprintIntroSeconds = 29f / 30f;
-    private const float SprintIntroAuthoredMetres = 3.69f;
 
     /// <summary>
     /// Issue #207. The ground speed the sprint's clip is authored for RIGHT NOW.
@@ -286,7 +283,8 @@ public abstract partial class BundyAIBase
         if (!UsesOverheadSprint || !IsOwner || isEnemyDead || _sprintPhase != SprintPhase.None)
             return false;
 
-        if (IsActionLocked() || IsDropJumpActive() || IsTurnClipRootLockActive() || _lungeActive)
+        if (IsActionLocked() || IsDropJumpActive() || IsTurnClipRootLockActive() || _lungeActive ||
+            !BundyPortalPolicy.AttackAllowed(PortalStage, _portalPullStartOwed))
             return false;
 
         if (!RoundReady() || !AgentReadyForMovement())
@@ -350,8 +348,6 @@ public abstract partial class BundyAIBase
         _sprintPhase = SprintPhase.Running;
         _sprintStartedAt = Time.time;
         _sprintEntryReason = reason;
-        _sprintIntroTravelLogged = false;
-        _sprintIntroStartPosition = transform.position;
         SetSprintingAnimatorFlag(true);
         LogInfo(
             BundyLogCategory.Anim,
@@ -396,32 +392,6 @@ public abstract partial class BundyAIBase
         _nextSprintAllowedAt = Time.time + Mathf.Max(0f, SprintCooldownSeconds);
         SetSprintingAnimatorFlag(false);
         LogInfo(BundyLogCategory.Anim, 1, $"[BundySprint] ABANDONED in {previous}: {reason}.");
-    }
-
-    /// <summary>
-    /// Issue #207's acceptance is a NUMBER — the intro should put 3.69 m of ground under him, the
-    /// travel the export proof measured off the clip's own root curve — so it is measured rather than
-    /// eyeballed off a video. One line per sprint, sampled on the same per-frame cadence the ramp
-    /// runs at: a DoAIInterval sample would notice the ramp finishing up to 0.2 s late, and at
-    /// 7.65 m/s that is 1.5 m of error on a 3.69 m measurement.
-    /// </summary>
-    private void UpdateSprintIntroTravelSample()
-    {
-        if (_sprintPhase == SprintPhase.None || _sprintIntroTravelLogged)
-            return;
-
-        if (GetSprintIntroRampProgress() < 1f)
-            return;
-
-        _sprintIntroTravelLogged = true;
-        Vector3 travelled = transform.position - _sprintIntroStartPosition;
-        travelled.y = 0f;
-        LogInfo(
-            BundyLogCategory.Anim,
-            1,
-            $"[BundySprint] intro ramp complete after {Time.time - _sprintStartedAt:F2}s: " +
-            $"{travelled.magnitude:F2}m of ground against the clip's authored {SprintIntroAuthoredMetres:F2}m " +
-            $"(ramp={(SprintIntroSpeedRampEnabled ? "on" : "off")}).");
     }
 
     private void FinishSprintWindDown()

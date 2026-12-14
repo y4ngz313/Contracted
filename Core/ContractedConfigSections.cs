@@ -1,7 +1,7 @@
 namespace Y4NGZCompany.Core
 {
     /// <summary>
-    /// The one table of Contracted's player-facing config section names (#694).
+    /// The one table of Contracted's player-facing config section names.
     /// Sections are plain nouns with no numeric ordering prefixes; risk-tier
     /// variation lives inside tier-table values, not in per-tier sections.
     /// </summary>
@@ -9,13 +9,13 @@ namespace Y4NGZCompany.Core
     {
         public const string Contracts = "Contracts";
         public const string Quota = "Quota";
-        // #1197/#1343: client-local Locate pity timer and first-sight accent.
+        internal const string Hud = "HUD";
+        // Client-local objective hints: the Locate pity timer, the first-sight outline and the Locate-completion glint.
         public const string ObjectiveHints = "Objective Hints";
         public const string ContractHudAudio = "Contract HUD Audio";
 
         public const string BlackoutAudit = "Blackout Audit";
         public const string Survey = "Survey";
-        public const string Defuse = "Defuse";
         public const string ContainmentBreach = "Containment Breach";
         public const string ShadowRaid = "Shadow Raid";
         public const string Payload = "Payload";
@@ -23,7 +23,7 @@ namespace Y4NGZCompany.Core
         public const string PestControl = "Pest Control";
         public const string WasteDisposal = "Waste Disposal";
 
-        // #803: the Lategame Upgrades-backed directives. Each gets its own plain section so its
+        // The Lategame Upgrades-backed directives. Each gets its own plain section so its
         // selection controls sit where every other contract's do.
         public const string DataRetrieval = "Data Retrieval";
         public const string Extermination = "Extermination";
@@ -33,8 +33,6 @@ namespace Y4NGZCompany.Core
 
         public const string Escalations = "Escalations";
         public const string TheStranger = "The Stranger";
-
-        public const string CompanyStashLoot = "Company Stash Loot";
         public const string Diagnostics = "Diagnostics";
     }
 }

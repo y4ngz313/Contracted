@@ -8,12 +8,9 @@ namespace Y4NGZCompany.Escalations.Bundy.AI
         internal const string DoAttack = "DoAttack";
         internal const string AttackIndex = "AttackIndex";
         internal const string DoFinisher = "DoFinisher";
-        internal const string FinisherEntry = "FinisherEntry";
         internal const string FinisherBody = "FinisherBody";
         internal const string DoEmote = "DoEmote";
         internal const string EmoteIndex = "EmoteIndex";
-        internal const string DoContextual = "DoContextual";
-        internal const string ContextType = "ContextType";
         internal const string PullStart = "PullStart";
         internal const string DoStagger = "DoStagger";
         internal const string StaggerType = "StaggerType";

@@ -54,9 +54,6 @@ namespace Y4NGZCompany.Contracts._Shared
             /// <summary>Monsters killed and attributed to this player: "> 2 hostiles killed."</summary>
             public const string CombatKills = "combat.kills";
 
-            /// <summary>The Defuse wire/keypad summary line, clean or with mistakes.</summary>
-            public const string DefuseInputs = "defuse.inputs";
-
             /// <summary>Time spent driving the Payload cart on a successful delivery.</summary>
             public const string PayloadPilot = "payload.pilot";
 
@@ -85,10 +82,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
             /// <summary>
             /// #1201: prefix for a crew award's share - XP every player in the round received for
-            /// the same occurrence (<c>crew.subobjective.&lt;kind&gt;</c>). It decorates no line;
-            /// the report hides it from both its lines and its remainder while the shift total
-            /// still counts it. Additive: an older Company stores the key and ignores it, and the
-            /// amount then reads as part of its remainder.
+            /// the same occurrence (<c>crew.subobjective.&lt;kind&gt;</c>). It decorates no line,
+            /// and the report's Notes never list it (Upgrades#671). Additive: an older Company
+            /// stores the key and ignores it, and the amount then reads as part of its remainder.
             /// </summary>
             public const string CrewWidePrefix = "crew.";
         }
@@ -149,25 +145,6 @@ namespace Y4NGZCompany.Contracts._Shared
                    && byKey.TryGetValue(lineKey.Trim(), out int amount)
                 ? amount
                 : 0;
-        }
-
-        /// <summary>
-        /// #1201: the XP recorded for one player under <see cref="LineKeys.CrewWidePrefix"/> keys,
-        /// i.e. the crew awards the report hides.
-        /// </summary>
-        internal static int CrewWideAmountFor(int playerIndex)
-        {
-            if (playerIndex < 0 || !AmountsByPlayerIndex.TryGetValue(playerIndex, out Dictionary<string, int> byKey))
-                return 0;
-
-            long total = 0;
-            foreach (KeyValuePair<string, int> pair in byKey)
-            {
-                if (pair.Key.StartsWith(LineKeys.CrewWidePrefix, StringComparison.OrdinalIgnoreCase))
-                    total += pair.Value;
-            }
-
-            return total > int.MaxValue ? int.MaxValue : (int)total;
         }
 
         /// <summary>

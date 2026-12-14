@@ -6,10 +6,9 @@ namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
     /// Hop distances over the generated dungeon's tile graph, so a contract can reason in
-    /// "rooms away" instead of metres through walls (#765). Built on demand from
+    /// "rooms away" instead of metres through walls. Built on demand from
     /// <c>Dungeon.AllTiles</c> and thrown away with the round; one BFS per start tile.
-    /// <see cref="Contracts.BlackoutAudit.BlackoutTileGraph"/> is the zone-shaped
-    /// sibling this was lifted from.
+    /// Contracts that group by zone, such as <see cref="Contracts.BlackoutAudit.BlackoutTileGraph"/>, build on it.
     /// </summary>
     internal sealed class FacilityTileGraph
     {
@@ -52,8 +51,14 @@ namespace Y4NGZCompany.Contracts._Shared
             if (dungeon?.AllTiles == null || dungeon.AllTiles.Count == 0)
                 return null;
 
-            var tiles = new List<Tile>(dungeon.AllTiles.Count);
-            foreach (Tile tile in dungeon.AllTiles)
+            return TryBuild(dungeon.AllTiles);
+        }
+
+        /// <summary>Graph over the tiles that have a placement; null when none do.</summary>
+        internal static FacilityTileGraph TryBuild(IReadOnlyCollection<Tile> allTiles)
+        {
+            var tiles = new List<Tile>(allTiles.Count);
+            foreach (Tile tile in allTiles)
             {
                 if (tile != null && tile.Placement != null)
                     tiles.Add(tile);

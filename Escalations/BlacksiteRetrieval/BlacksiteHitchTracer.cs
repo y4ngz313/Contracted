@@ -49,6 +49,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     /// <c>[UAT][Hitch] t=&lt;time&gt; frame=&lt;n&gt; ms=&lt;x&gt; scope=unattributed largest=&lt;name|none&gt; &lt;y&gt;ms</c>.
     /// #1305: every 10 s of closed frames it also prints one <c>[UAT][Cost]</c> line
     /// (<see cref="BlacksiteHitchLedger.FlushCost"/>) with the live soldiers' census.
+    /// #1433 S2: while it runs it also holds the host's [UAT] lines and writes them under a
+    /// per-frame budget, except its own Hitch and Cost lines, which it writes at once.
     ///
     /// Zero cost when off: a scope that is not also a profiler marker is one static bool read.
     /// The profiler markers (the one-shot landing, touchdown and deployment frames) are always
@@ -58,6 +60,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     internal sealed class BlacksiteHitchTracer : MonoBehaviour
     {
         private static readonly BlacksiteHitchLedger Ledger = new BlacksiteHitchLedger(Stopwatch.Frequency);
+        // #1433 S2: the [UAT] lines Log hands over while the tracer runs, written by Update under
+        // the per-frame budget. The delegates and the budget are built once, never per frame.
+        private static readonly BlacksiteUatSink Sink = new BlacksiteUatSink(BlacksiteHitchLedger.UatBufferCapacity);
+        private static readonly Action<string> WriteUatLine = line => ContractsBootstrap.Log?.LogInfo(line);
+        private static readonly Func<long> UatClock = Stopwatch.GetTimestamp;
+        private static readonly long UatFlushBudgetTicks =
+            (long)(BlacksiteHitchLedger.UatFlushBudgetMilliseconds * Stopwatch.Frequency / 1000d);
         private static readonly ProfilerMarker[] Markers = CreateMarkers();
         private static BlacksiteHitchTracer _instance;
         private static bool _active;
@@ -91,8 +100,19 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <summary>#1305: one physics query in the cost window; a static bool read when off.</summary>
         internal static void CountPhysicsQuery() { if (_active) Ledger.CountPhysicsQuery(); }
 
-        /// <summary>#1305: one built [UAT] line in the cost window; a static bool read when off.</summary>
+        /// <summary>#1305, #1433 S2: one produced [UAT] line (built, or skipped at its source while muted) in the cost window; a static bool read when off.</summary>
         internal static void CountUatLine() { if (_active) Ledger.CountUatLine(); }
+
+        /// <summary>
+        /// #1433 S2: holds one [UAT] line for the next flush while the tracer runs and answers
+        /// true; answers false when it does not run, and the caller writes the line itself.
+        /// </summary>
+        internal static bool TryHold(string area, float time, string message)
+        {
+            if (!_active) return false;
+            Sink.Add(area, time, message);
+            return true;
+        }
 
         /// <summary>Called by the escalation runtime on every server round frame, behind its round
         /// gate. It is both the tracer's start and its heartbeat.</summary>
@@ -116,21 +136,32 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         private static void Retire()
         {
-            _instance = null;
-            _active = false;
-            Ledger.Reset();
+            // #1433 S2: every held line is written before the tracer goes inactive, so none is lost
+            // and the sink is empty whenever the tracer does not run. A throwing log listener still
+            // retires the tracer, so it can never stay active with a buffer nothing flushes.
+            try { Sink.FlushAll(WriteUatLine, Time.time); }
+            finally
+            {
+                _instance = null;
+                _active = false;
+                Ledger.Reset();
+            }
         }
 
         private void Update()
         {
             if (!BlacksiteDiagnostics.Enabled || !BlacksiteHitchLedger.StillInRound(_heartbeatFrame, Time.frameCount))
             { UnityEngine.Object.Destroy(gameObject); Retire(); return; }
+            // #1433 S2: the previous frame's held [UAT] lines, before this Update's Hitch and Cost
+            // lines print; the write is charged to that still-open frame, which CloseFrame closes.
+            using (Scope(BlacksiteHitchScope.UatSink))
+                Sink.Flush(WriteUatLine, UatClock, UatFlushBudgetTicks, BlacksiteHitchLedger.UatFlushMaxLines, Time.time);
             long now = Stopwatch.GetTimestamp();
             if (_frameStart != 0)
             {
                 double frameMilliseconds = (now - _frameStart) * 1000d / Stopwatch.Frequency;
                 string line = Ledger.CloseFrame(Time.frameCount - 1, frameMilliseconds);
-                if (line != null) BlacksiteDiagnostics.Log("Hitch", line);
+                if (line != null) BlacksiteDiagnostics.LogNow("Hitch", line);
                 if (Ledger.CostWindowDue) FlushCost();
             }
             else Ledger.Reset();
@@ -145,7 +176,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             CensusSoldiers.Clear();
             bool helmetShadowsOff = ContractsBootstrap.BlacksiteHelmetLightShadows != null
                 && !ContractsBootstrap.BlacksiteHelmetLightShadows.Value;
-            BlacksiteDiagnostics.Log("Cost", Ledger.FlushCost(BlacksiteDiagnostics.OutputMuted, helmetShadowsOff));
+            BlacksiteDiagnostics.LogNow("Cost", Ledger.FlushCost(BlacksiteDiagnostics.OutputMuted, helmetShadowsOff));
         }
 
         private void OnDestroy()

@@ -5,14 +5,15 @@ using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compatibility;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
     /// #1198. The Wesley's Moons trials as a side-objective source: which trial this round holds,
     /// the host's step and completion reads, the host's ticket watch, and every peer's sight targets.
     ///
-    /// The trial is found by a bounded scene search from the moment the round goes live
-    /// (<see cref="MaxTrialSearches"/> searches, <see cref="TrialSearchIntervalSeconds"/> apart):
+    /// The trial is identified from a per-round marker registry from the moment the round goes live
+    /// (<see cref="MaxTrialSearches"/> attempts, <see cref="TrialSearchIntervalSeconds"/> apart):
     /// the live <c>TrialObject</c> markers name it, and Roart, which has none, is found by its scene
     /// and a <c>GameObject.Find</c> of its ritual root. Probes are resolved once per trial against
     /// <see cref="SideObjectiveTrialTable"/> and cached; a poll is field and component reads only.
@@ -28,6 +29,8 @@ namespace Y4NGZCompany.Contracts._Shared
         private const float TrialSearchIntervalSeconds = 2.5f;
         private const int MaxTicketSearches = 10;
         private const float TicketSearchIntervalSeconds = 1.5f;
+        /// <summary>#1684: the source token in progression event ids.</summary>
+        private const string CreditSource = ContractProgressionEventIds.SideObjectiveSourceTrial;
 
         /// <summary>One resolved probe and its host latch.</summary>
         private sealed class Slot
@@ -49,6 +52,7 @@ namespace Y4NGZCompany.Contracts._Shared
         private static float _nextSearchAt;
         private static readonly Dictionary<string, Transform> Anchors = new Dictionary<string, Transform>(StringComparer.Ordinal);
         private static readonly List<Component> TrialObjects = new List<Component>(32);
+        private static readonly List<Component> ItemScratch = new List<Component>(64);
         private static readonly List<string> TrialObjectNames = new List<string>(32);
         private static readonly Dictionary<string, Transform> SearchAnchors = new Dictionary<string, Transform>(StringComparer.Ordinal);
 
@@ -69,6 +73,11 @@ namespace Y4NGZCompany.Contracts._Shared
         private static bool _ticketTaken;
         private static int _ticketSearches;
         private static float _nextTicketSearchAt;
+        /// <summary>#1684: the first player seen holding the ticket, for the claim credit.</summary>
+        private static ulong _ticketHolder = ContractProgressionEventIds.UnknownPlayerClientId;
+
+        /// <summary>#1684: which steps, and whether the completion and the claim, were credited.</summary>
+        private static readonly SideObjectiveCreditLedger Credits = new SideObjectiveCreditLedger();
 
         private static string _targetsKey;
         private static Transform _targetsIdentity;
@@ -86,6 +95,7 @@ namespace Y4NGZCompany.Contracts._Shared
             SearchAnchors.Clear();
             TrialObjects.Clear();
             TrialObjectNames.Clear();
+            WesleysTrialsCompat.ResetRunState();
             _carryStepSlots = null;
             _carryStepValues = null;
             _carryCompletionSlots = null;
@@ -95,6 +105,8 @@ namespace Y4NGZCompany.Contracts._Shared
             _ticketTaken = false;
             _ticketSearches = 0;
             _nextTicketSearchAt = 0f;
+            _ticketHolder = ContractProgressionEventIds.UnknownPlayerClientId;
+            Credits.Reset();
             _targetsKey = null;
             _targetsIdentity = null;
         }
@@ -107,13 +119,17 @@ namespace Y4NGZCompany.Contracts._Shared
                 return SideObjectiveSnapshot.None;
 
             if (!_probesResolved)
+            {
+                using var timing = new MoonContractTimingScope("SideObjective.Trial.ResolveProbes");
                 ResolveProbes(definition);
+            }
             if (_disabled)
                 return SideObjectiveSnapshot.None;
 
             bool completed = false;
             try
             {
+                using var timing = new MoonContractTimingScope("SideObjective.Trial.ReadProbes");
                 for (int i = 0; i < _stepSlots.Length; i++)
                     _stepValues[i] = Read(_stepSlots[i], _stepValues[i]);
 
@@ -134,6 +150,8 @@ namespace Y4NGZCompany.Contracts._Shared
 
             SideObjectiveTrialProgress progress = SideObjectiveTrialRules.Tally(definition, _stepValues, _degraded);
             bool ticketTaken = completed && definition.TicketItemName != null && IsTicketTaken(definition, now);
+            bool rewardClaimed = SideObjectiveTrialRules.RewardClaimed(definition, completed, ticketTaken);
+            PublishCredits(definition, progress, completed, rewardClaimed);
             return new SideObjectiveSnapshot(
                 SideObjectiveSource.WesleyTrial,
                 definition.Key,
@@ -141,8 +159,60 @@ namespace Y4NGZCompany.Contracts._Shared
                 progress.Count,
                 progress.Required,
                 completed,
-                SideObjectiveTrialRules.RewardClaimed(definition, completed, ticketTaken),
+                rewardClaimed,
                 revealed: false);
+        }
+
+        /// <summary>
+        /// #1684, host-only (from <see cref="PollHost"/>): publishes the trial's steps, completion and
+        /// reward claim, each once per round, through the ledger the interior uses. Only while this
+        /// trial is the objective the host publishes (<see cref="SideObjectiveNetwork.Current"/>, the
+        /// last poll's selection): a trial behind an interior objective is neither counted on the
+        /// report nor credited, and steps a later takeover finds already reached are credited then.
+        /// Steps and the completion are polled state with no actor, so they go to the crew; the claim
+        /// goes to the first player seen holding the ticket, else the crew. The ledger never credits
+        /// the claim before the completion. The title is the moon's name without its catalogue
+        /// number (<c>Crowd</c>).
+        /// </summary>
+        private static void PublishCredits(
+            SideObjectiveTrialDefinition definition, SideObjectiveTrialProgress progress, bool completed, bool rewardClaimed)
+        {
+            SideObjectiveSnapshot current = SideObjectiveNetwork.Current;
+            if (current.Source != SideObjectiveSource.WesleyTrial
+                || !string.Equals(current.Entry, definition.Key, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            Credits.Begin(SideObjectiveSource.WesleyTrial, definition.Key, definition.Key);
+            string title = null;
+            while (Credits.TryTakeStep(progress.Count, progress.Required, out int step))
+            {
+                title = title ?? CreditTitle();
+                ContractProgressionEvents.PublishSideObjectiveStepCompleted(
+                    CreditSource, definition.Key, title, step, ContractProgressionEventIds.UnknownPlayerClientId);
+            }
+
+            if (completed && Credits.TryTakeCompletion())
+            {
+                title = title ?? CreditTitle();
+                ContractProgressionEvents.PublishSideObjectiveCompleted(
+                    CreditSource, definition.Key, title, progress.Required, ContractProgressionEventIds.UnknownPlayerClientId);
+            }
+
+            if (rewardClaimed && Credits.TryTakeClaim())
+            {
+                ContractProgressionEvents.PublishSideObjectiveRewardClaimed(
+                    CreditSource, definition.Key, title ?? CreditTitle(), _ticketHolder);
+            }
+        }
+
+        private static string CreditTitle()
+        {
+            StartOfRound start = StartOfRound.Instance;
+            return start != null && start.currentLevel != null
+                ? MoonContractCatalogueFormatter.NumberlessMoonName(start.currentLevel.PlanetName)
+                : string.Empty;
         }
 
         /// <summary>
@@ -182,6 +252,7 @@ namespace Y4NGZCompany.Contracts._Shared
             int added = 0;
             for (int i = 0; i < definition.SightTargets.Length; i++)
             {
+                using var timing = new MoonContractTimingScope("SideObjective.Trial.Target");
                 SideObjectiveTrialTarget target = definition.SightTargets[i];
                 Transform transform = Locate(target.Anchor, target.Path);
                 if (transform == null)
@@ -191,6 +262,64 @@ namespace Y4NGZCompany.Contracts._Shared
             }
 
             ContractsBootstrap.Log?.LogDebug($"[MoonContracts.Side] Sight targets for trial '{definition.Key}': {added} of {definition.SightTargets.Length} prop(s).");
+        }
+
+        /// <summary>
+        /// #1614. Every peer, on the card's reveal edge: the object to pin for the published trial, the one
+        /// nearest to <paramref name="near"/> among the live objects of the current step's probes (from the
+        /// published count), else among the trial's sight targets, and the point to mark on it. Reads only
+        /// the trial the round's bounded search already cached, while its identity object lives: it runs
+        /// from the HUD, outside the contract runtime's frame budget (#1433 S3), so it never starts a
+        /// search. False when no live trial matching the published one is cached, or none of those objects
+        /// is live.
+        /// </summary>
+        internal static bool TryResolvePinSubject(Vector3 near, out Transform subject, out Vector3 point)
+        {
+            subject = null;
+            point = default;
+            SideObjectiveSnapshot current = SideObjectiveNetwork.Current;
+            if (current.Source != SideObjectiveSource.WesleyTrial || !current.HasObjective)
+                return false;
+
+            SideObjectiveTrialDefinition definition = _definition;
+            if (definition == null || _identity == null || !string.Equals(definition.Key, current.Entry, StringComparison.Ordinal))
+                return false;
+
+            float bestSqrDistance = float.MaxValue;
+            int step = SideObjectiveTrialTable.CurrentStep(definition, current.Count, current.Required);
+            if (step >= 0)
+            {
+                SideObjectiveTrialProbe[] probes = definition.Steps[step].Probes;
+                for (int i = 0; i < probes.Length; i++)
+                    Nearest(Locate(probes[i].Anchor, probes[i].Path), near, ref subject, ref bestSqrDistance);
+            }
+
+            if (subject == null)
+            {
+                for (int i = 0; i < definition.SightTargets.Length; i++)
+                {
+                    SideObjectiveTrialTarget target = definition.SightTargets[i];
+                    Nearest(Locate(target.Anchor, target.Path), near, ref subject, ref bestSqrDistance);
+                }
+            }
+
+            if (subject == null)
+                return false;
+            point = SideObjectiveScanPins.SubjectPoint(subject);
+            return true;
+        }
+
+        /// <summary>Keeps <paramref name="candidate"/> when it is live and nearer than the best so far.</summary>
+        private static void Nearest(Transform candidate, Vector3 near, ref Transform best, ref float bestSqrDistance)
+        {
+            if (candidate == null || !candidate.gameObject.activeInHierarchy)
+                return;
+            float sqrDistance = (candidate.position - near).sqrMagnitude;
+            if (sqrDistance < bestSqrDistance)
+            {
+                bestSqrDistance = sqrDistance;
+                best = candidate;
+            }
         }
 
         /// <summary>
@@ -233,12 +362,14 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static void Search()
         {
+            using var timing = new MoonContractTimingScope("SideObjective.Trial.Search");
             RoundManager round = RoundManager.Instance;
             string sceneName = round != null && round.currentLevel != null ? round.currentLevel.sceneName : null;
 
             // Built aside and committed only when a trial is identified, so a re-search that finds
             // nothing leaves the current trial, its anchors and its latches alone.
-            WesleysTrialsCompat.FindTrialObjects(TrialObjects);
+            using (new MoonContractTimingScope("SideObjective.Trial.ObjectSearch"))
+                WesleysTrialsCompat.FindTrialObjects(TrialObjects, allowFallbackRefresh: _searches > 1);
             TrialObjectNames.Clear();
             SearchAnchors.Clear();
             for (int i = 0; i < TrialObjects.Count; i++)
@@ -336,6 +467,7 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             if (string.IsNullOrEmpty(path) || SearchAnchors.ContainsKey(path))
                 return;
+            using var timing = new MoonContractTimingScope("SideObjective.Trial.SceneAnchorSearch");
             GameObject found = GameObject.Find(path);
             SearchAnchors[path] = found != null ? found.transform : null;
         }
@@ -591,8 +723,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>
         /// Host-only: the trial ticket has been picked up, or found and gone since (fed to Release's
-        /// ticket machine). Bounded: at most <see cref="MaxTicketSearches"/> scene searches, only after
-        /// the completion, for a ticket this round spawned on the moon.
+        /// ticket machine). Bounded: at most <see cref="MaxTicketSearches"/> spawned-item searches, only after
+        /// the completion, for a ticket this round spawned on the moon. Remembers the player holding
+        /// it when the take is first read (#1684).
         /// </summary>
         private static bool IsTicketTaken(SideObjectiveTrialDefinition definition, float now)
         {
@@ -623,23 +756,28 @@ namespace Y4NGZCompany.Contracts._Shared
                 _ticketFound = true;
             }
 
+            if (_ticket.isHeld && _ticket.playerHeldBy != null && !ContractProgressionEventIds.IsAttributable(_ticketHolder))
+                _ticketHolder = ContractProgressionEvents.ResolveClientId(_ticket.playerHeldBy);
             _ticketTaken = _ticket.isHeld || _ticket.hasBeenHeld;
             return _ticketTaken;
         }
 
         private static GrabbableObject FindTicket(string itemName)
         {
-            GrabbableObject[] items = UnityEngine.Object.FindObjectsOfType<GrabbableObject>();
-            for (int i = 0; i < items.Length; i++)
+            using var timing = new MoonContractTimingScope("SideObjective.Trial.TicketSearch");
+            SpawnedNetworkSearch.FindAll(typeof(GrabbableObject), ItemScratch);
+            GrabbableObject ticket = null;
+            for (int i = 0; i < ItemScratch.Count && ticket == null; i++)
             {
-                GrabbableObject item = items[i];
+                GrabbableObject item = (GrabbableObject)ItemScratch[i];
                 if (item == null || item.itemProperties == null || item.isInShipRoom || item.scrapPersistedThroughRounds)
                     continue;
                 if (string.Equals(item.itemProperties.itemName, itemName, StringComparison.OrdinalIgnoreCase))
-                    return item;
+                    ticket = item;
             }
 
-            return null;
+            ItemScratch.Clear();
+            return ticket;
         }
 
         private static void LogOnce(string key, string message)

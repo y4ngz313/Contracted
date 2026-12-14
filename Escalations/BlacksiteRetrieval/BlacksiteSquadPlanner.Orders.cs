@@ -68,13 +68,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                             // the ship's, because a crate that never reached the ground is loaded
                             // on the deck and a carrier walked to the rendezvous point instead
                             // would put the round's objective on the moon. CargoDeliveryPoint
-                            // answers CargoLoadingPosition for every other case. #1233 S3: in every
-                            // world; from inside the route crosses on the way (#1305 G2).
-                            point = _manifest.CargoDeliveryPoint(r);
+                            // answers CargoLoadingPosition for every other case. #1233 S3: a prop's in
+                            // every world, the route crossing on the way (#1305 G2). #1305 K1 (R30): a
+                            // cart's carrier goes along its leg; a crossing leg is a plain crossing order.
+                            var cart = r.Kind == BlacksiteObjectiveKind.Payload ? Resolve(r.ObjectId)?.GetComponent<PayloadCartController>() : null;
+                            PayloadCartLeg leg = cart != null ? _manifest.CartLeg(r, cart) : default;
+                            if (cart != null && !leg.Exists) return SupportOrSearchOrder(soldier, out follow);
+                            point = cart != null ? leg.OrderGoal : _manifest.CargoDeliveryPoint(r);
                             kind = BlacksiteSquadOrderKind.Extract;
                             // TryStageOrLoad releases the cargo within CargoLoadReachDistance of this
                             // point, and only for a carrier that is outside.
-                            approach = new BlacksiteApproachProfile(CargoLoadStopDistance, CargoLoadReachDistance, point, requiresFacing: false);
+                            if (!leg.Crosses) approach = new BlacksiteApproachProfile(CargoLoadStopDistance, CargoLoadReachDistance, point, requiresFacing: false);
                         }
                         else if (soldier.isOutside != objectiveOutside)
                         { point = CrossingFor(soldier); kind = soldier.isOutside ? BlacksiteSquadOrderKind.Infiltrate : BlacksiteSquadOrderKind.Extract; }
@@ -551,7 +555,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // he ends on the deck), not a holder or the escort. The incumbent keeps it, else the nearest to the lever.
             internal BlacksiteSoldierAI LeverPuller()
             {
-                var ship = _manifest.Ship; BlacksiteSoldierAI nearest = null;
+                var ship = _manifest.Ship;
+                if (ship == null) return null;
+                BlacksiteSoldierAI nearest = null;
                 float best = float.PositiveInfinity; Vector3? lever = null;
                 foreach (var s in _manifest._members)
                 {

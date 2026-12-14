@@ -1,4 +1,3 @@
-using System;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
@@ -26,8 +25,7 @@ namespace Y4NGZCompany.Escalations.Bundy;
 /// ---------------
 /// `BundyChainsawHandIK.LateUpdate()` carries no `[DefaultExecutionOrder]`, so it sits at 0 and the
 /// relative order would otherwise be undefined. The positive order below makes this component
-/// provably last, and <see cref="LogOrderingAssertionOnce"/> asserts it from the actual attribute
-/// values on the first tick instead of assuming it.
+/// provably last.
 ///
 /// The trade-off that choice makes: running last means the right hand was solved against the
 /// PRE-rumble saw pose, so the front grip lags the vibration by one frame. At the amplitudes this
@@ -57,11 +55,8 @@ public sealed class BundyChainsawRumble : MonoBehaviour
     public Vector3 bladeAxis = DefaultBladeAxis;
 
     private AudioSource _loop;
-    private bool _loopResolved;
     private float _phase;
     private float _revEnvelope;
-    private bool _loggedOrdering;
-    private bool _loggedFirstTick;
 
     // Baseline tracking. See ResolveAuthoredRotation for why this is not a plain `localRotation *=`.
     private Quaternion _authoredLocalRotation = Quaternion.identity;
@@ -99,8 +94,6 @@ public sealed class BundyChainsawRumble : MonoBehaviour
         if (prop == null)
             prop = transform;
 
-        LogOrderingAssertionOnce();
-
         float dt = Mathf.Max(0f, Time.deltaTime);
         float target = ResolveTargetAmplitudeDegrees();
 
@@ -137,15 +130,6 @@ public sealed class BundyChainsawRumble : MonoBehaviour
         prop.localRotation = written;
         _lastWritten = written;
         _wroteOffsetLastFrame = true;
-
-        if (!_loggedFirstTick && BundyLogGate.Allows(BundyLogCategory.Anim, 2))
-        {
-            _loggedFirstTick = true;
-            LogRumbleInfo(
-                $"[BundyChainsawRumble] first vibration tick: freq={FrequencyHz:F1}Hz, " +
-                $"amplitude={AmplitudeDegrees:F2}deg, envelope={_revEnvelope:F3}deg, " +
-                $"axis={bladeAxis}, prop='{prop.name}', loopSource={(_loop != null)}.");
-        }
     }
 
     /// <summary>
@@ -228,46 +212,6 @@ public sealed class BundyChainsawRumble : MonoBehaviour
         Transform t = prop != null ? prop.Find(LoopAudioObjectName) : null;
         if (t != null)
             _loop = t.GetComponent<AudioSource>();
-
-        if (_loop != null && !_loopResolved)
-        {
-            _loopResolved = true;
-            if (BundyLogGate.Allows(BundyLogCategory.Anim, 2))
-                LogRumbleInfo($"[BundyChainsawRumble] bound to engine loop source '{LoopAudioObjectName}'.");
-        }
-    }
-
-    /// <summary>
-    /// Asserts the ordering from the real attribute values rather than trusting that the positive
-    /// number above did what it says. Logged once, as a warning when it is WRONG so it cannot be lost
-    /// in verbose output.
-    /// </summary>
-    private void LogOrderingAssertionOnce()
-    {
-        if (_loggedOrdering)
-            return;
-
-        _loggedOrdering = true;
-
-        int mine = ReadExecutionOrder(typeof(BundyChainsawRumble));
-        int solver = ReadExecutionOrder(typeof(BundyChainsawHandIK));
-        bool ok = mine > solver;
-
-        string message =
-            $"[BundyChainsawRumble] execution order: rumble={mine}, BundyChainsawHandIK={solver}, " +
-            $"runsAfterSolver={ok}.";
-
-        if (!ok)
-            LogRumbleWarning(message + " EXPECTED the rumble to run AFTER the hand solver; the front " +
-                             "grip will be solved against the vibrated pose and the arm will shake.");
-        else if (BundyLogGate.Allows(BundyLogCategory.Anim, 2))
-            LogRumbleInfo(message);
-    }
-
-    private static int ReadExecutionOrder(Type type)
-    {
-        var attribute = (DefaultExecutionOrder)Attribute.GetCustomAttribute(type, typeof(DefaultExecutionOrder));
-        return attribute != null ? attribute.order : 0;
     }
 
     private static float DampingAlpha(float deltaTime, float timeConstant)
@@ -277,23 +221,13 @@ public sealed class BundyChainsawRumble : MonoBehaviour
         return 1f - Mathf.Exp(-deltaTime / Mathf.Max(0.0001f, timeConstant));
     }
 
-    // #716 F3: these lines used to go straight to Unity's Debug, so they bypassed BepInEx's Bundy
-    // logger (and its source name) even though every call site already consults BundyLogGate. The
-    // "[BundyChainsawRumble]" prefix inside the messages is left alone; a later pass unifies prefixes.
+    // Every call site consults BundyLogGate before logging through BepInEx's Bundy logger.
     private static void LogRumbleInfo(string message)
     {
         if (BundyPlugin.Log != null)
             BundyPlugin.Log.LogInfo(message);
         else
             Debug.Log(message);
-    }
-
-    private static void LogRumbleWarning(string message)
-    {
-        if (BundyPlugin.Log != null)
-            BundyPlugin.Log.LogWarning(message);
-        else
-            Debug.LogWarning(message);
     }
 
     private void OnDisable()

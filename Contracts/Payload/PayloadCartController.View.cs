@@ -2,6 +2,7 @@ using GameNetcodeStuff;
 using TMPro;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using Y4NGZCore.Bindings;
 
 namespace Y4NGZCompany.Contracts.Payload
 {
@@ -10,8 +11,9 @@ namespace Y4NGZCompany.Contracts.Payload
         private TextMeshProUGUI[] _viewTipLines;
         private string[] _savedViewTips;
         private string _viewTipText;
-        private bool _viewTipDirty = true;
-        private bool _viewTipController;
+        private string _viewTipToken;
+        private string _sprintTipToken;
+        private bool _viewTipApplied;
         private GrabbableObject _viewTipItem;
         private bool _viewTipPlayerDead;
 
@@ -27,7 +29,8 @@ namespace Y4NGZCompany.Contracts.Payload
 
         internal void ToggleLocalView()
         {
-            if (!CanContinueLocalPush(LocalPlayer()))
+            // The third-person camera waits for the same settle as the arms (ApplyLocalPushLate).
+            if (!CanContinueLocalPush(LocalPlayer()) || _pushSettleLateUpdates > 0)
                 return;
 
             if (_thirdPersonView.IsApplied)
@@ -40,29 +43,56 @@ namespace Y4NGZCompany.Contracts.Payload
                 SaveAndExtendGrabDistance(_localPushPlayer);
                 _thirdPersonView.Enable(_localPushPlayer);
             }
-            _viewTipDirty = true;
             RefreshViewControlTip();
         }
 
-        private void OnViewActionChange(object changed, InputActionChange change)
+        // The base game's Switch item mode action, which the cart's view switch takes over while pushing.
+        private static InputAction s_viewToggleAction;
+        private static string ViewToggleToken => BindingLabel.Token(s_viewToggleAction ??= BindingLabel.Vanilla("ItemSecondaryUse"));
+
+        // Optional reflection seam into Y4NGZUI.Y4ngzPromptOverlay so the third-person toggle prompt
+        // stays visible on the themed HUD rail even when empty hands hide raw HUDManager.controlTipLines.
+        private const string ViewPromptOverlayKey = "payload_view_toggle";
+        private static bool s_promptOverlayResolved;
+        private static System.Reflection.MethodInfo s_setPostPlayerMenuPrompt;
+        private static System.Reflection.MethodInfo s_clearPostPlayerMenuPrompt;
+
+        private static void EnsurePromptOverlayResolved()
         {
-            if (change == InputActionChange.BoundControlsChanged)
-                _viewTipDirty = true;
+            if (s_promptOverlayResolved)
+                return;
+            s_promptOverlayResolved = true;
+            try
+            {
+                System.Type t = System.Type.GetType("Y4NGZUI.Y4ngzPromptOverlay, Y4NGZUI", throwOnError: false);
+                if (t == null)
+                    return;
+                const System.Reflection.BindingFlags flags =
+                    System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Static;
+                s_setPostPlayerMenuPrompt = t.GetMethod("SetPostPlayerMenuPrompt", flags, null, new[] { typeof(string), typeof(string) }, null);
+                s_clearPostPlayerMenuPrompt = t.GetMethod("ClearPostPlayerMenuPrompt", flags, null, new[] { typeof(string) }, null);
+            }
+            catch { }
         }
 
-        private static string ViewToggleBindingDisplay()
+        private static void PublishViewPromptOverlay(string text)
         {
-            InputAction action = InputSystem.actions?.FindAction("ItemSecondaryUse", false);
-            if (action == null)
-                return "Unbound";
-            bool controller = StartOfRound.Instance != null && StartOfRound.Instance.localPlayerUsingController;
-            // Same keyboard/controller binding slots as vanilla's control-tip display; the
-            // effective binding includes any player override, unlike a literal Q label.
-            int index = controller ? 1 : 0;
-            if (index >= action.bindings.Count)
-                return "Unbound";
-            string display = action.GetBindingDisplayString(index);
-            return string.IsNullOrEmpty(display) ? "Unbound" : display;
+            EnsurePromptOverlayResolved();
+            if (s_setPostPlayerMenuPrompt == null)
+                return;
+            try { s_setPostPlayerMenuPrompt.Invoke(null, new object[] { ViewPromptOverlayKey, text }); }
+            catch { }
+        }
+
+        private static void ClearViewPromptOverlay()
+        {
+            EnsurePromptOverlayResolved();
+            if (s_clearPostPlayerMenuPrompt == null)
+                return;
+            try { s_clearPostPlayerMenuPrompt.Invoke(null, new object[] { ViewPromptOverlayKey }); }
+            catch { }
         }
 
         private void RefreshViewControlTip()
@@ -81,27 +111,32 @@ namespace Y4NGZCompany.Contracts.Payload
                     for (int i = 0; i < lines.Length; i++)
                         _savedViewTips[i] = lines[i] != null ? lines[i].text : string.Empty;
                 }
-                _viewTipDirty = true;
             }
             if (lines == null || lines.Length == 0)
                 return;
             DiscardStaleItemTips();
 
             // Preserve fresh item tips written while pushing as well as the original snapshot.
-            // Write the vanilla source, not a second overlay: VanillaControlTipMirror and the
-            // optional Y4NGZUI overlay already mirror these lines.
+            // Write the vanilla source, not a second overlay. Under Y4NGZUI's Vanilla/Stock column,
+            // stock lines stay in place and display as authored; Y4NGZUI-owned themed rows read them
+            // only while raw control tips are visible.
             for (int i = 0; i < lines.Length; i++)
             {
                 if (lines[i] != null && _viewTipText != null
                     && lines[i].text != (i == 0 ? _viewTipText : string.Empty))
                     _savedViewTips[i] = lines[i].text;
             }
-            bool controller = StartOfRound.Instance != null && StartOfRound.Instance.localPlayerUsingController;
-            if (_viewTipDirty || controller != _viewTipController)
+            bool applied = _thirdPersonView.IsApplied;
+            string token = ViewToggleToken;
+            string sprint = BindingLabel.Token(s_sprintAction ??= BindingLabel.Vanilla("Sprint"));
+            if (_viewTipText == null || applied != _viewTipApplied || !ReferenceEquals(token, _viewTipToken)
+                || !ReferenceEquals(sprint, _sprintTipToken))
             {
-                _viewTipText = $"{(_thirdPersonView.IsApplied ? "First" : "Third")} person : [{ViewToggleBindingDisplay()}]";
-                _viewTipController = controller;
-                _viewTipDirty = false;
+                _viewTipApplied = applied;
+                _viewTipToken = token;
+                _sprintTipToken = sprint;
+                _viewTipText = string.Concat(applied ? "First" : "Third", " person : ", token);
+                if (!string.IsNullOrEmpty(sprint)) _viewTipText += "   Sprint : " + sprint;
             }
             for (int i = 0; i < lines.Length; i++)
             {
@@ -109,6 +144,7 @@ namespace Y4NGZCompany.Contracts.Payload
                 if (lines[i] != null && lines[i].text != text)
                     lines[i].text = text;
             }
+            PublishViewPromptOverlay(_viewTipText);
         }
 
         private void DiscardStaleItemTips()
@@ -144,7 +180,7 @@ namespace Y4NGZCompany.Contracts.Payload
             _viewTipText = null;
             _viewTipItem = null;
             _viewTipPlayerDead = false;
-            _viewTipDirty = true;
+            ClearViewPromptOverlay();
         }
     }
 }

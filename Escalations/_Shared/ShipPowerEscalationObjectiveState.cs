@@ -1,6 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
-using GameNetcodeStuff;
 using Y4NGZCore.Modules.ShipSystems;
 
 using Y4NGZCompany.Bootstrap;
@@ -19,9 +17,16 @@ namespace Y4NGZCompany.Escalations._Shared
         private static bool _restoreInProgress;
         private static bool _apparatusRecovered;
         private static bool _restored;
+        private static float _nextCarryCheck;
 
         internal static bool IsActive => _active;
-        internal static string ActiveTitle => "POWER FAILURE";
+
+        /// <summary>
+        /// #1614: true from the update that resolves an emergency until the next one starts or the
+        /// round resets. The card's FAULT section reads the completed rows through it, so it can hold
+        /// its completion row after a fault it drew. Local on every peer, like the rest of this state.
+        /// </summary>
+        internal static bool RestoredThisRun => _restored;
 
         internal static void ResetRunState()
         {
@@ -46,12 +51,20 @@ namespace Y4NGZCompany.Escalations._Shared
                 {
                     _active = true;
                     _apparatusRecovered = false;
+                    _nextCarryCheck = 0f;
                     _restored = false;
                     ContractsBootstrap.Log?.LogInfo("[MoonContracts.ShipPower] Ship power emergency escalation activated.");
                 }
 
                 _restoreInProgress = true;
-                _apparatusRecovered = _apparatusRecovered || IsAnyPlayerHoldingRestoreItem();
+                // A part can be dropped, destroyed or lost with its carrier. Poll the
+                // crew at most four times a second and keep power edges immediate.
+                float now = UnityEngine.Time.unscaledTime;
+                if (now >= _nextCarryCheck)
+                {
+                    _nextCarryCheck = now + .25f;
+                    _apparatusRecovered = ShipSystemsServices.IsAnyPlayerHoldingRestoreItem;
+                }
                 _restored = false;
                 return;
             }
@@ -65,63 +78,42 @@ namespace Y4NGZCompany.Escalations._Shared
             }
         }
 
-        internal static List<MoonContractObjective> GetActiveObjectives()
+        /// <summary>The card keeps both restored rows during its completion hold.</summary>
+        internal static void ReadObjectives(List<MoonContractObjective> objectives)
         {
-            if (!_active)
-                return new List<MoonContractObjective>();
+            objectives.Clear();
+            if (!_active && !_restored)
+                return;
 
-            var objectives = new List<MoonContractObjective>
-            {
-                // Explicit key: the recovery text comes from the Upgrades API and can vary
-                // without a state change, so the identity is pinned here (#520).
-                new MoonContractObjective(
-                    GetRestoreRecoveryObjectiveText(),
-                    _apparatusRecovered || _restored ? 1 : 0,
-                    1,
-                    key: "shippower.recover")
-            };
+            // Explicit key: the recovery text comes from the Upgrades API and can vary
+            // without a state change, so the identity is pinned here (#520).
+            objectives.Add(new MoonContractObjective(
+                RestoreRecoveryObjectiveText,
+                _apparatusRecovered || _restored ? 1 : 0,
+                1,
+                key: SideObjectiveLocalPolicy.ShipPowerRecoverKey));
 
             if (_apparatusRecovered || _restored)
             {
                 objectives.Add(new MoonContractObjective(
-                    "Install the battery at the exterior socket",
+                    SideObjectiveLocalPolicy.ShipPowerInstallText,
                     _restored ? 1 : 0,
                     1,
                     key: "shippower.install"));
             }
-
-            return objectives;
         }
 
         /// <summary>
-        /// The owner's wording for the recovery step, or this escalation's own when the owner
-        /// has none — unchanged behaviour, one read instead of a reflected call.
+        /// The owner's current wording for the recovery step, or this escalation's own when the
+        /// owner has none. Read live so the card follows a mode change without an activation edge.
         /// </summary>
-        private static string GetRestoreRecoveryObjectiveText()
+        internal static string RestoreRecoveryObjectiveText
         {
-            string text = ShipSystemsServices.RestoreRecoveryObjectiveText;
-            return string.IsNullOrWhiteSpace(text) ? "Recover the apparatus" : text;
-        }
-
-        /// <summary>
-        /// Whether anyone is carrying the part that restores power. The local fallback below is
-        /// kept deliberately: it is what answers when no ship-power provider is registered, and
-        /// the apparatus is a vanilla object this side can see for itself.
-        /// </summary>
-        private static bool IsAnyPlayerHoldingRestoreItem()
-        {
-            if (ShipSystemsServices.HasPowerStatus)
-                return ShipSystemsServices.IsAnyPlayerHoldingRestoreItem;
-
-            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-            if (players == null)
-                return false;
-
-            return players.Any(player =>
-                player != null &&
-                player.isPlayerControlled &&
-                !player.isPlayerDead &&
-                player.currentlyHeldObjectServer is LungProp);
+            get
+            {
+                string text = ShipSystemsServices.RestoreRecoveryObjectiveText;
+                return string.IsNullOrWhiteSpace(text) ? SideObjectiveLocalPolicy.ShipPowerRecoverFallbackText : text;
+            }
         }
     }
 }

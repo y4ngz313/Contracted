@@ -9,6 +9,8 @@ using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Escalations.BlacksiteRetrieval;
+using Y4NGZCore.Bindings;
+using Y4NGZCore.Players;
 namespace Y4NGZCompany.Contracts.Payload
 {
     /// <summary>Server-authoritative cart motion and contract state; clients own input and presentation.</summary>
@@ -75,8 +77,11 @@ namespace Y4NGZCompany.Contracts.Payload
         // the camera swap, input clamps, steering and speed changes stay on the pushing client.
         private readonly RemotePushPresentation _remotePush = new RemotePushPresentation();
         private PayloadHandleInteractable _handleInteractable;
+        // #1702: the visual child's only writer, cached at spawn for the owner hop lift's resets.
+        private PayloadCartVisualJuice _visualJuice;
         private bool _localPushActive;
         private PlayerControllerB _localPushPlayer;
+        private bool _localBodyClaimed;
         private float _savedMovementSpeed;
         private bool _movementSpeedSaved;
         private Animator _pushBodyAnimator;
@@ -91,6 +96,9 @@ namespace Y4NGZCompany.Contracts.Payload
         // #1071 follow-up: the latched side of the pelvis-fit gate's hysteresis band.
         private bool _pushPelvisFitWalking;
         private float _attachTime;
+        // The local push's third LateUpdate captures and first writes the arms (ApplyLocalPushLate).
+        private const int PushSettleLateUpdates = 3;
+        private int _pushSettleLateUpdates;
         private PayloadPushBodyRig _pushBodyRig;
         private Transform _leftGripAnchor;
         private Transform _rightGripAnchor;
@@ -122,11 +130,6 @@ namespace Y4NGZCompany.Contracts.Payload
         // be pinned headlessly (PayloadCartMotionChecks).
         private PayloadKillZoneWatchdogState _killZone;
         private string _killZoneLedgeLoggedId;
-
-        // Vanilla "Interact" action, resolved once (#716 E7). The release poll used the raw eKey, which
-        // ignores a rebound interact key and every non-keyboard binding.
-        private static InputAction s_interactAction;
-        private static bool s_interactActionResolved;
 
         private const float GripHalfWidth = 0.25f;
         private const float PushLeanDegrees = 8f;
@@ -163,9 +166,18 @@ namespace Y4NGZCompany.Contracts.Payload
         private const float VisualScale = 1.15f;
 
         // #1305 H1: the cart's half of the one magnet rule (MagnetRule). Server-only: the magnet the
-        // cart is rising onto, and the root pose that puts its MagnetPoint on that magnet's dock.
+        // cart is docking onto, and the simulation deadline before a magnet may pull it again after a
+        // stalled dock (MagnetDockRetrySeconds).
+        private const float MagnetDockRetrySeconds = 2f;
+        private readonly NetworkVariable<bool> _magnetPulling = new NetworkVariable<bool>(false);
         private IMagnetHost _magnetAttachHost;
-        private Vector3 _magnetAttachRoot;
+        private float _magnetDockRetryAt;
+        private float _pullStalledFor;
+        private float _bestPullDistance = float.PositiveInfinity;
+        private bool _blockedCuePlayed;
+        private bool _rewardIssued;
+        private bool _rewardWarning;
+        private IMagnetHost _fieldHost;
         private bool _deliveryStarted;
         private bool _caskUnsealed;
 
@@ -174,6 +186,8 @@ namespace Y4NGZCompany.Contracts.Payload
         public bool IsOutside => _outside.Value;
         public bool IsDelivered => _delivered.Value;
         public bool IsFailed => _failed.Value;
+        internal bool IsMagnetPulling => _magnetPulling.Value || _magnetAttachHost != null;
+        internal bool SuppressRollingAudio => IsMagnetPulling || IsOnBlacksiteCable || (IsServer && !_motionGrounded);
         /// <summary>One-way, replicated: a player has taken the handle at least once this round (#880).</summary>
         public bool IsLocated => _located.Value;
         internal static PayloadCartController LocalAttachedCart { get; private set; }
@@ -213,7 +227,8 @@ namespace Y4NGZCompany.Contracts.Payload
             if (GetComponent<PayloadCartAudio>() == null)
                 gameObject.AddComponent<PayloadCartAudio>();
             PayloadCartAudio.EnsureAudioLoads(this);
-            GetComponent<PayloadCartVisualJuice>()?.RefreshVisualRoot();
+            _visualJuice = GetComponent<PayloadCartVisualJuice>();
+            if (_visualJuice != null) _visualJuice.RefreshVisualRoot();
             ResolveMarkers();
             BuildHandleInteractable();
             PayloadCartHitbox.Ensure(this);
@@ -230,8 +245,8 @@ namespace Y4NGZCompany.Contracts.Payload
         /// Replay the current NetworkVariable values through the same handlers a change would use, so a
         /// client that spawns the cart late (mid-round join, or a scene/visibility re-spawn) still gets the
         /// failure/delivery objective state and the remote push presentation for whoever is already
-        /// pushing. OnValueChanged only fires on subsequent writes, never for the state that arrived with
-        /// the spawn payload. On the host this runs against the defaults and is a no-op.
+        /// pushing. OnValueChanged only fires on subsequent writes, never for the state that arrived
+        /// with the spawn payload. On the host this runs against the defaults and is a no-op.
         /// </summary>
         private void ApplyInitialReplicatedState()
         {
@@ -259,10 +274,13 @@ namespace Y4NGZCompany.Contracts.Payload
             // despawns it mid-haul - and the coupling has suspended his agent's own position
             // updates. Releasing here is what hands them back; without it the member is left with
             // a body no owner moves for the rest of the round.
-            if (IsServer && IsNpcAttached) ReleaseNpcPusherServer("unsupported");
+            if (IsServer && IsNpcAttached) ReleaseNpcPusherServer(BlacksiteReleaseCause.HolderLost);
             if (_localPushActive)
                 EndLocalPush();
+            // #1702: a despawned cart keeps no cosmetic hop lift.
+            if (_visualJuice != null) _visualJuice.ResetOwnerLift();
             _remotePush.Stop("cart despawned");
+            RestoreOrForgetPocket("dropped: cart despawned");
             _rejectedKillZoneColliders.Clear();
             PayloadContract.UnregisterCart(this);
             base.OnNetworkDespawn();
@@ -272,6 +290,8 @@ namespace Y4NGZCompany.Contracts.Payload
         {
             if (_localPushActive)
                 EndLocalPush();
+            _remotePush.Stop("cart disabled");
+            RestoreOrForgetPocket("dropped: cart disabled");
         }
 
         private void Update()
@@ -294,16 +314,17 @@ namespace Y4NGZCompany.Contracts.Payload
             // to a dead cart.
             if (_failed.Value || PayloadContract.IsFailed)
             {
-                DetachServer();
+                DetachServer("payload failed");
                 return;
             }
 
             // Drop the attachment if the pusher became invalid (dead / left / gone).
-            PlayerControllerB pusher = FindPlayer(_attachedClientId.Value);
+            PlayerControllerB pusher = PlayerLookup.ByActualClientId(_attachedClientId.Value);
             StartOfRound round = StartOfRound.Instance;
             if (pusher == null || pusher.isPlayerDead || !pusher.isPlayerControlled || (round != null && round.shipIsLeaving))
             {
-                DetachServer();
+                DetachServer(pusher == null ? "pusher gone" : pusher.isPlayerDead ? "pusher dead"
+                    : !pusher.isPlayerControlled ? "pusher not controlled" : "ship leaving");
                 return;
             }
 
@@ -312,6 +333,13 @@ namespace Y4NGZCompany.Contracts.Payload
                 _serverPilotSeconds[_attachedClientId.Value] = existingPilotSeconds + pilotDelta;
             else
                 _serverPilotSeconds[_attachedClientId.Value] = pilotDelta;
+
+            // A5->B2: release an AFK pusher after 30 s of zero drive input so they cannot hog the handle.
+            if (_lastActiveDriveInputAt > 0f && Time.unscaledTime - _lastActiveDriveInputAt >= IdlePusherTimeoutSeconds)
+            {
+                DetachServer("pusher idle timeout");
+                return;
+            }
 
             UpdatePlayerDriveServer(pusher);
         }
@@ -504,7 +532,7 @@ namespace Y4NGZCompany.Contracts.Payload
                 }
             }
 
-            EntranceTeleport[] entrances = FindObjectsOfType<EntranceTeleport>();
+            EntranceTeleport[] entrances = Y4NGZCore.Moons.RoundEntranceCache.GetOrScan();
             for (int i = 0; i < entrances.Length; i++)
             {
                 EntranceTeleport entrance = entrances[i];
@@ -540,9 +568,9 @@ namespace Y4NGZCompany.Contracts.Payload
 
             _killZoneFailed = true;
             _deliveryStarted = true;
-            ReleaseNpcPusherServer();
+            ReleaseNpcPusherServer(BlacksiteReleaseCause.HolderLost);
             if (IsAttached)
-                DetachServer();
+                DetachServer("payload failed");
 
             // Notify locally FIRST so the host log keeps the precise reason; the NetworkVariable write
             // below re-enters OnFailedChanged on this peer, and PayloadContract.NotifyFailed is idempotent
@@ -560,6 +588,9 @@ namespace Y4NGZCompany.Contracts.Payload
             // Runs only on peers where a REMOTE player is attached; a no-op on the pusher's own machine
             // and whenever nobody is attached (#441).
             _remotePush.LateApply(this);
+            // A release with busy hands leaves the pocket waiting; it resolves once they are free.
+            if (!_localPushActive)
+                ResolvePocket();
         }
 
         private void ApplyLocalPushLate()
@@ -585,9 +616,11 @@ namespace Y4NGZCompany.Contracts.Payload
             }
 
             UpdateLocalCartInput(local);
+            UpdateLocalCartHop(local);
+            _localHeldItem.Refresh(local);
             // #1305 H6: vanilla LateUpdate glued the visor to the camera before the handle move and yaw clamp
             // below; carry that pose relative to the camera through them (no second lerp). A visor another
-            // writer parked away from the camera (Bundy's death cam) is left alone.
+            // writer parked away from the camera is left alone.
             Transform visor = local.localVisor, visorTarget = local.localVisorTargetPoint;
             bool visorGlued = visor != null && visorTarget != null
                 && (visor.position - visorTarget.position).sqrMagnitude < 1e-4f;
@@ -596,6 +629,11 @@ namespace Y4NGZCompany.Contracts.Payload
             PayloadPushPatches.ApplyPayloadSteering(local);
             if (visorGlued)
                 visor.SetPositionAndRotation(visorTarget.position, visorTarget.rotation * visorLag);
+            // The body claim stops the weapon's presentation at the grab, and its camera pin releases and
+            // measures the arms chain two LateUpdates later: the arms are captured, and the arms, reach root
+            // and camera first written, on the third LateUpdate of the push.
+            if (_pushSettleLateUpdates > 0 && --_pushSettleLateUpdates == 0)
+                _pushViewArms.Take(local);
             _thirdPersonView.LateApply(local);
             RefreshViewControlTip();
             ApplyPushPoseLate(local);
@@ -604,14 +642,14 @@ namespace Y4NGZCompany.Contracts.Payload
             local.movementSpeed = 0f;
         }
 
-        /// <summary>Server-only spawn configuration (mirrors DefuseBombController.ConfigureServer).</summary>
+        /// <summary>Server-only spawn configuration.</summary>
         internal void ConfigureServer(int cargoValue)
         {
             if (!IsServer)
                 return;
 
             _attachedClientId.Value = NoPlayer;
-            _outside.Value = false;
+            _outside.Value = false; _npcLeg = default; _npcLegPublished = false;
             _delivered.Value = false;
             _failed.Value = false;
             _located.Value = false;
@@ -624,16 +662,20 @@ namespace Y4NGZCompany.Contracts.Payload
             ResetCartMotion();
             _deliveryStarted = false;
             _magnetAttachHost = null;
+            _magnetDockRetryAt = 0f;
+            _magnetPulling.Value = false;
+            _rewardIssued = _rewardWarning = _blockedCuePlayed = false;
+            ClearFieldPull();
             ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload] Cart configured (cargoValue={_cargoValue.Value}).");
         }
 
         /// <summary>
-        /// Server: mark the cart delivered and publish its pilots' times. RiseOntoMagnetServer calls it once
+        /// Server: mark the cart delivered and publish its pilots' times. DockOntoMagnetServer calls it once
         /// the cart docks on the player ship's magnet.
         /// </summary>
-        internal void BeginDeliveryServer()
+        private void BeginDeliveryServer()
         {
-            if (!IsServer || _delivered.Value || PayloadContract.IsFailed)
+            if (!IsServer || IsDelivered || IsFailed || PayloadContract.IsFailed || !_rewardIssued)
                 return;
 
             _delivered.Value = true;
@@ -649,7 +691,7 @@ namespace Y4NGZCompany.Contracts.Payload
                 if (seconds <= 0f)
                     continue;
 
-                PlayerControllerB player = FindPlayer(contribution.Key);
+                PlayerControllerB player = PlayerLookup.ByActualClientId(contribution.Key);
                 MoonContractRoundStats.RecordPayloadPilotSeconds(player, seconds);
                 PublishPayloadPilotTimeClientRpc(contribution.Key, NetworkObjectId, seconds);
             }
@@ -658,6 +700,12 @@ namespace Y4NGZCompany.Contracts.Payload
         [ClientRpc]
         private void PublishPayloadPilotTimeClientRpc(ulong playerClientId, ulong cartNetworkId, float seconds)
         {
+            // A5-F6: record pilot time on clients too so end-of-round reports show "piloted the cart".
+            if (!IsServer)
+            {
+                PlayerControllerB player = PlayerLookup.ByActualClientId(playerClientId);
+                MoonContractRoundStats.RecordPayloadPilotSeconds(player, seconds);
+            }
             ContractProgressionEvents.PublishPayloadPilotSeconds(playerClientId, cartNetworkId, seconds);
         }
 
@@ -673,9 +721,18 @@ namespace Y4NGZCompany.Contracts.Payload
                 return;
 
             if (!IsAttached)
+            {
+                if (IsNpcAttached || IsOnBlacksiteCable || IsMagnetPulling)
+                {
+                    PayloadCartAudio.PlayHandleRefuseAt(_handleGrab != null ? _handleGrab.position : transform.position);
+                    return;
+                }
                 RequestAttachServerRpc();
+            }
             else if (_attachedClientId.Value == local.actualClientId)
                 RequestDetachServerRpc();
+            else
+                PayloadCartAudio.PlayHandleRefuseAt(_handleGrab != null ? _handleGrab.position : transform.position);
         }
 
         [ServerRpc(RequireOwnership = false)]
@@ -685,7 +742,7 @@ namespace Y4NGZCompany.Contracts.Payload
                 return;
 
             ulong sender = rpcParams.Receive.SenderClientId;
-            PlayerControllerB player = FindPlayer(sender);
+            PlayerControllerB player = PlayerLookup.ByActualClientId(sender);
             if (player == null)
                 return;
 
@@ -694,12 +751,13 @@ namespace Y4NGZCompany.Contracts.Payload
                 return;
 
             // #874 Q4: a cart on the Blacksite cable is mid-air; nobody takes its handle (no ride).
-            // #1305 H1: a cart rising onto either ship's magnet is the ship's; a docked one may be taken back.
+            // A cart docking onto either ship's magnet is the ship's; a docked one may be taken back.
             if (IsOnBlacksiteCable || _magnetAttachHost != null) return;
             if (_blacksiteMagnetOwner.Value != ulong.MaxValue) ReleaseBlacksiteMagnetServer();
             if (_deliveryStarted || !CanGrabMotionServer())
                 return;
             ResetDriveInput();
+            _lastActiveDriveInputAt = Time.unscaledTime;
             _attachedClientId.Value = sender;
             if (!_located.Value)
                 _located.Value = true;
@@ -712,7 +770,7 @@ namespace Y4NGZCompany.Contracts.Payload
             if (!IsServer || _attachedClientId.Value != rpcParams.Receive.SenderClientId)
                 return;
 
-            DetachServer();
+            DetachServer("pusher let go");
         }
 
         /// <summary>Asks the server to detach the local pusher; the server's sender check decides.</summary>
@@ -746,6 +804,13 @@ namespace Y4NGZCompany.Contracts.Payload
             PayloadCartAudio.PlayShovelClangAt(position, volume, pitch);
         }
 
+        // NEW-09b: replicate cart landing jolts to all clients so drops/hops sound consistent for everyone.
+        [ClientRpc]
+        private void PlayPayloadJoltClientRpc(Vector3 position, float intensity)
+        {
+            PayloadCartAudio.PlayJoltAt(position, intensity);
+        }
+
         [ClientRpc]
         private void PlayPayloadMagnetEngageClientRpc(Vector3 position)
         {
@@ -759,17 +824,28 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         [ClientRpc]
+        private void PlayPayloadMagnetConnectClientRpc(Vector3 position)
+        {
+            PayloadCartAudio.PlayMagnetConnectAt(position);
+        }
+
+        [ClientRpc]
         private void PlayPayloadRunawayClientRpc(Vector3 position)
         {
             PayloadCartAudio.PlayRunawayAt(position, 0.95f, 1f);
         }
 
-        /// <summary>Server: release the cart back to the props container at its current world pose.</summary>
-        private void DetachServer()
+        /// <summary>
+        /// Server: release the cart back to the props container at its current world pose. With
+        /// diagnostics on, a release of a held cart names its <paramref name="reason"/> once.
+        /// </summary>
+        private void DetachServer(string reason)
         {
             if (!IsServer)
                 return;
 
+            if (IsAttached && BlacksiteDiagnostics.Enabled)
+                ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload] Release: {reason} (client={_attachedClientId.Value}).");
             _attachedClientId.Value = NoPlayer;
             ResetDriveInput();
 
@@ -783,30 +859,72 @@ namespace Y4NGZCompany.Contracts.Payload
 
         /// <summary>
         /// #1305 H1 (R20): the cart's half of the one magnet rule, run from FixedUpdate after the haul
-        /// and before the motor. True when the attach starts; FixedUpdate then runs the rise.
+        /// and before the motor. True when the dock starts; FixedUpdate then runs it.
         /// For the nearer powered magnet whose field holds the cart's MagnetPoint: within
-        /// <see cref="MagnetRule.DockRadius"/> of the dock, horizontally, the attach starts, held or
+        /// <see cref="MagnetRule.DockRadius"/> of the dock, horizontally, the dock starts, held or
         /// not; otherwise an unheld cart is pulled toward the dock (StepCartMotion rolls it) and a held
-        /// one is left to its holder. Outside every field nothing happens and nothing is logged.
+        /// one is left to its holder. Outside every field, and for <see cref="MagnetDockRetrySeconds"/>
+        /// after a stalled dock, nothing happens and nothing is logged.
         /// </summary>
         private bool TickShipMagnetServer()
         {
+            if (Time.fixedTime < _magnetDockRetryAt) return false;
+            _magnetDockRetryAt = 0f;
             if (!IsOutside || _blacksiteMagnetOwner.Value != ulong.MaxValue) return false;
             Vector3 plate = MagnetPoint.position;
             IMagnetHost host = NearerPoweredMagnet(PlayerShipMagnetHost.Instance, plate, null);
             BlacksiteRetrievalMissionController mission = BlacksiteHardDriveObjectiveService.ActiveMission;
             BlacksiteShipController ship = mission != null ? mission.GetComponent<BlacksiteShipController>() : null;
             if (ship != null) host = NearerPoweredMagnet(ship, plate, host);
-            if (host == null) return false;
+            if (host == null)
+            {
+                _blockedCuePlayed = false;
+                return false;
+            }
             Pose dock = host.DockPose;
             Vector3 toDock = Vector3.ProjectOnPlane(dock.position - plate, Vector3.up);
-            if (toDock.sqrMagnitude <= MagnetRule.DockRadius * MagnetRule.DockRadius)
+            float flat = toDock.magnitude;
+            if (flat <= MagnetRule.DockRadius)
             {
                 BeginMagnetAttachServer(host, dock);
                 return true;
             }
-            if (!IsAttached && !IsNpcAttached) _magnetPull = toDock.normalized * MagnetRule.PullSpeed;
+            if (IsAttached || IsNpcAttached) return false;
+            if (host != _fieldHost)
+            {
+                ClearFieldPull();
+                _fieldHost = host;
+            }
+            if (flat < _bestPullDistance - MagnetDockProgressMetres)
+            {
+                _bestPullDistance = flat;
+                _pullStalledFor = 0f;
+            }
+            else if ((_pullStalledFor += Time.fixedDeltaTime) >= MagnetDockStallSeconds)
+            {
+                PauseBlockedMagnet(host);
+                return false;
+            }
+            _magnetPull = toDock / flat;
+            _magnetPullRemaining = flat - MagnetRule.DockRadius;
             return false;
+        }
+
+        private void ClearFieldPull()
+        {
+            _fieldHost = null;
+            _magnetPullSpeed = _magnetPullRemaining = _pullStalledFor = 0f;
+            _bestPullDistance = float.PositiveInfinity;
+        }
+
+        private void PauseBlockedMagnet(IMagnetHost host)
+        {
+            ClearFieldPull();
+            _magnetDockRetryAt = Time.fixedTime + MagnetDockRetrySeconds;
+            if (host is BlacksiteShipController || _blockedCuePlayed) return;
+            _blockedCuePlayed = true;
+            PlayPayloadMagnetClangClientRpc(transform.position, .45f, .82f);
+            ShowPayloadTipClientRpc("Magnet blocked", "Clear the path or move the cart. Retrying in 2 seconds.", true);
         }
 
         private static IMagnetHost NearerPoweredMagnet(IMagnetHost candidate, Vector3 plate, IMagnetHost best)
@@ -817,50 +935,67 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         /// <summary>
-        /// #1305 H1: the attach starts on the ground. The holder lets go and the cart squares to the
-        /// fixed dock pose: xz and rotation are set without a sweep, which can move the root by more
-        /// than DockRadius when the plate faces away; from then on it only rises. A Blacksite hull
-        /// claims the cart now, so its NPC, player and manifest guards hold for the rise.
+        /// The dock starts where the cart stands. The holder lets go and the swept dock
+        /// (<see cref="BeginMagnetDock"/>) takes the cart from rest onto the magnet. A Blacksite hull
+        /// claims the cart now, so its NPC, player and manifest guards hold for the dock.
         /// </summary>
         private void BeginMagnetAttachServer(IMagnetHost host, Pose dock)
         {
-            if (IsAttached) DetachServer();
-            if (IsNpcAttached) ReleaseNpcPusherServer();
-            Quaternion plateFromRoot = Quaternion.Inverse(transform.rotation) * MagnetPoint.rotation;
-            Vector3 plateOffset = transform.InverseTransformPoint(MagnetPoint.position);
-            Quaternion rotation = dock.rotation * Quaternion.Inverse(plateFromRoot);
-            _magnetAttachRoot = dock.position - rotation * plateOffset;
-            transform.SetPositionAndRotation(new Vector3(_magnetAttachRoot.x, transform.position.y, _magnetAttachRoot.z), rotation);
+            if (IsAttached) DetachServer("magnet dock");
+            if (IsNpcAttached) ReleaseNpcPusherServer(BlacksiteReleaseCause.Delivered);
             ResetCartMotion();
+            BeginMagnetDock(dock);
             _magnetAttachHost = host;
+            _magnetPulling.Value = true;
             if (host is BlacksiteShipController ship)
             {
                 _blacksiteMagnetOwner.Value = ship.NetworkObjectId; _blacksiteMagnetSeated = false;
                 BlacksiteDiagnostics.Log("Cargo", $"magnet attaching payload cart object={NetworkObjectId} at {transform.position}.");
             }
             else ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload.Magnet] Cart attaching to the ship magnet at {transform.position}.");
-            PlayPayloadMagnetEngageClientRpc(transform.position);
+            if (!_blockedCuePlayed && !_rewardWarning) PlayPayloadMagnetEngageClientRpc(transform.position);
         }
 
         /// <summary>
-        /// #1305 H1: straight up at <see cref="MagnetRule.AttachSpeed"/> with no sweep, the only
-        /// off-ground motion the magnet makes. A lever turned off mid-rise drops the cart where it is.
+        /// One step of the swept dock (<see cref="StepMagnetDock"/>). A lever turned off
+        /// mid-dock drops the cart where it is; so does a stalled dock, after which the magnet waits
+        /// <see cref="MagnetDockRetrySeconds"/> before it pulls again. A docked cart plays the connect
+        /// one-shot on every peer; a Blacksite hull then seats it and the player ship delivers it.
         /// </summary>
-        private void RiseOntoMagnetServer()
+        private void DockOntoMagnetServer()
         {
             IMagnetHost host = _magnetAttachHost;
-            if (!host.LeverOn)
+            if (RoundIsOver() || IsFailed || PayloadContract.IsFailed || host.MagnetPoint == null || !host.LeverOn)
             {
-                if (host is BlacksiteShipController) ReleaseBlacksiteMagnetServer();
-                else { _magnetAttachHost = null; ResetCartMotion(); }
+                ReleaseMagnetDockServer();
                 return;
             }
-            Vector3 position = transform.position;
-            position.y = Mathf.MoveTowards(position.y, _magnetAttachRoot.y, MagnetRule.AttachSpeed * Time.fixedDeltaTime);
-            transform.position = position;
-            if (position.y != _magnetAttachRoot.y) return;
+            MagnetDockStep step = StepMagnetDock(Time.fixedDeltaTime);
+            if (step == MagnetDockStep.Stalled)
+            {
+                if (BlacksiteDiagnostics.Enabled)
+                    ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload.Magnet] Dock aborted: no progress for {MagnetDockStallSeconds}s against "
+                        + $"'{(_motionBlocker != null ? _motionBlocker.name : "unknown")}', the plate {Vector3.Distance(MagnetPoint.position, _magnetDockPlate):0.00}m and "
+                        + $"{Quaternion.Angle(transform.rotation, _magnetDockRotation):0.0}deg short; the magnet retries in {MagnetDockRetrySeconds}s.");
+                ReleaseMagnetDockServer();
+                PauseBlockedMagnet(host);
+                return;
+            }
+            if (step == MagnetDockStep.Moving) return;
+            if (!(host is BlacksiteShipController) && !TryIssueCargoServer(transform.position + Vector3.up * .3f))
+            {
+                ReleaseMagnetDockServer();
+                _magnetDockRetryAt = Time.fixedTime + MagnetDockRetrySeconds;
+                if (!_rewardWarning)
+                {
+                    _rewardWarning = true;
+                    ShowPayloadTipClientRpc("Cargo delayed", "Cargo unavailable. The magnet will retry.", true);
+                }
+                return;
+            }
             _magnetAttachHost = null;
-            PlayPayloadMagnetClangClientRpc(MagnetPoint.position, 1f, .78f);
+            _magnetPulling.Value = false;
+            PlayPayloadMagnetConnectClientRpc(transform.position);
             if (host is BlacksiteShipController ship)
             {
                 // The manifest loads the record when it sees IsOnBlacksiteMagnet.
@@ -869,53 +1004,73 @@ namespace Y4NGZCompany.Contracts.Payload
                 return;
             }
             ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload.Magnet] Cart docked on the ship magnet at {transform.position}.");
-            // #1305 H1: a cart that failed mid-rise stays docked; only a live one delivers.
+            // A cart that failed mid-dock stays docked; only a live one delivers.
             if (IsFailed || PayloadContract.IsFailed) return;
             _deliveryStarted = true;
             BeginDeliveryServer();
-            SpawnCargoRewardServer(position + Vector3.up * 0.3f);
+        }
+
+        /// <summary>Lets a docking cart go where it is; a Blacksite hull also gives up its claim.</summary>
+        private void ReleaseMagnetDockServer()
+        {
+            _magnetPulling.Value = false;
+            if (_magnetAttachHost is BlacksiteShipController) ReleaseBlacksiteMagnetServer();
+            else { _magnetAttachHost = null; ResetCartMotion(); }
         }
 
         /// <summary>Server: reveal the sealed cargo as sellable scrap worth the cargo value.</summary>
-        private void SpawnCargoRewardServer(Vector3 position)
+        private bool TryIssueCargoServer(Vector3 position)
         {
-            Item rewardItem = ResolveRewardItem();
-            if (rewardItem == null || rewardItem.spawnPrefab == null)
+            if (!IsServer || IsFailed || IsDelivered || PayloadContract.IsFailed) return false;
+            if (_rewardIssued) return true;
+            _rewardIssued = SpawnCargoRewardServer(position);
+            return _rewardIssued;
+        }
+
+        private bool SpawnCargoRewardServer(Vector3 position)
+        {
+            bool published = false;
+            if (!ContractScrapValueSync.Ready || RoundManager.Instance == null) return false;
+            Item reward = ResolveRewardItem();
+            if (reward == null) return false;
+
+            GameObject spawned = null;
+            NetworkObject net = null;
+            try
             {
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts.Payload] No vanilla scrap item available for the cargo reward.");
-                return;
+                var parent = StartOfRound.Instance?.propsContainer;
+                spawned = Instantiate(reward.spawnPrefab, position, Quaternion.identity, parent);
+                if (spawned == null) return false;
+                if (!spawned.activeSelf) spawned.SetActive(true);
+                net = spawned.GetComponent<NetworkObject>();
+                var item = spawned.GetComponent<GrabbableObject>();
+                if (net == null || item == null) return false;
+                item.itemProperties = reward;
+                item.isInFactory = item.isHeld = false;
+                item.fallTime = 0f;
+                item.hasHitGround = item.reachedFloorTarget = true;
+                if (!net.IsSpawned) net.Spawn();
+                if (!net.IsSpawned) return false;
+                if (parent != null) net.TrySetParent(parent);
+                published = PayloadCartMotionMath.CanFinishDelivery(IsDelivered, IsFailed || PayloadContract.IsFailed,
+                    net.IsSpawned, ContractScrapValueSync.PublishServer(item, Mathf.Max(1, _cargoValue.Value), true));
+                if (published)
+                    ShowPayloadTipClientRpc("Cargo reward dropped", $"Sealed salvage (${Mathf.Max(1, _cargoValue.Value)}) dropped beneath the ship magnet.", false);
+                return published;
             }
-
-            GameObject spawned = Instantiate(rewardItem.spawnPrefab, position, Quaternion.identity, StartOfRound.Instance?.propsContainer);
-            if (spawned == null)
-                return;
-            if (!spawned.activeSelf)
-                spawned.SetActive(true);
-
-            GrabbableObject grabbable = spawned.GetComponent<GrabbableObject>();
-            if (grabbable != null)
+            catch (System.Exception e)
             {
-                grabbable.itemProperties = rewardItem;
-                grabbable.isInFactory = false;
-                grabbable.fallTime = 0f;
-                grabbable.hasHitGround = true;
-                grabbable.reachedFloorTarget = true;
-                grabbable.isHeld = false;
-                int value = Mathf.Max(1, _cargoValue.Value);
-                grabbable.SetScrapValue(value);
-                if (RoundManager.Instance != null)
-                    RoundManager.Instance.totalScrapValueInLevel += value;
+                if (!_rewardWarning) ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Payload] Cargo creation failed: {e.Message}");
+                return published;
             }
-
-            NetworkObject netObj = spawned.GetComponent<NetworkObject>();
-            if (netObj != null && !netObj.IsSpawned)
+            finally
             {
-                netObj.Spawn();
-                if (StartOfRound.Instance?.propsContainer != null)
-                    netObj.TrySetParent(StartOfRound.Instance.propsContainer);
+                if (!published && spawned != null)
+                {
+                    if (net != null && net.IsSpawned) net.Despawn(destroy: true);
+                    else Destroy(spawned);
+                }
             }
-
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Payload] Cargo delivered; spawned reward value={_cargoValue.Value}.");
         }
 
         private static Item ResolveRewardItem()
@@ -928,7 +1083,9 @@ namespace Y4NGZCompany.Contracts.Payload
             for (int i = 0; i < items.Count; i++)
             {
                 Item item = items[i];
-                if (item == null || !item.isScrap || item.spawnPrefab == null)
+                if (item == null || !item.isScrap || item.spawnPrefab == null
+                    || item.spawnPrefab.GetComponent<NetworkObject>() == null
+                    || item.spawnPrefab.GetComponent<GrabbableObject>() == null)
                     continue;
                 if (item.itemName != null && item.itemName.IndexOf("Gold", System.StringComparison.OrdinalIgnoreCase) >= 0)
                     return item;
@@ -955,6 +1112,11 @@ namespace Y4NGZCompany.Contracts.Payload
             // Observers mirror the same third-person push pose onto the remote pusher's body (#441).
             // A direct A -> B handoff stops A and starts B; NoPlayer stops whatever was running.
             UpdateRemotePushPresentation(current, localId);
+            if (previous != current)
+            {
+                Vector3 latchPos = _handleGrab != null ? _handleGrab.position : transform.position;
+                PayloadCartAudio.PlayHandleLatchAt(latchPos, grabbed: current != NoPlayer);
+            }
 
             _handleInteractable?.RefreshState();
         }
@@ -1004,6 +1166,7 @@ namespace Y4NGZCompany.Contracts.Payload
                 // waiting on a server-only NotifyDelivered call they never see. Idempotent on the host.
                 PayloadContract.NotifyDelivered(this);
                 UnsealCask();
+                PayloadCartAudio.PlayDeliveryAt(transform.position);
             }
             _handleInteractable?.RefreshState();
         }
@@ -1048,9 +1211,18 @@ namespace Y4NGZCompany.Contracts.Payload
 
             _localPushActive = true;
             _localPushPlayer = player;
+            // Yield the held-weapon pose before pocketing the item and capturing the animator or either arm rig.
+            _localBodyClaimed = PayloadArmoryBodyClaim.TryClaim(player);
+            PocketHeldItem(player);
+            _localHeldItem.Refresh(player);
+            _pushSettleLateUpdates = PushSettleLateUpdates;
             _attachTime = Time.time;
+            // #1422: a jump already under way at the grab is not a hop request.
+            _localPusherWasJumping = player.isJumping;
+            // #1702: and no hop lift from an earlier hold carries into this one.
+            ClearOwnerHopPrediction();
+            if (_visualJuice != null) _visualJuice.ResetOwnerLift();
             LocalAttachedCart = this;
-            InputSystem.onActionChange += OnViewActionChange;
             PayloadPushPatches.EnsureApplied();
             PayloadPushPatches.ResetRuntimeState();
             if (!_movementSpeedSaved)
@@ -1064,7 +1236,6 @@ namespace Y4NGZCompany.Contracts.Payload
             RefreshViewControlTip();
             ShowPayloadControlsTipOnce();
             ContractsBootstrap.Log?.LogInfo("[MoonContracts.Payload] Local push started (first-person).");
-            _pushViewArms.Take(player);
         }
 
         private void LogSlopeAttachDiagnostics(PlayerControllerB player)
@@ -1093,10 +1264,15 @@ namespace Y4NGZCompany.Contracts.Payload
         private void EndLocalPush()
         {
             bool wasActive = _localPushActive;
+            // First: TryGetLocalPushView reads it, so First Person View owns the view again from here.
             _localPushActive = false;
+            _localSprintIntent = _sprintToggled = false;
+            _nextDriveSendAt = 0f;
+            // #1702: the owner's hop lift stops with the hold (release, delivery, failure) and
+            // eases back onto the replicated root.
+            ClearOwnerHopPrediction();
             if (LocalAttachedCart == this)
                 LocalAttachedCart = null;
-            InputSystem.onActionChange -= OnViewActionChange;
             PayloadPushPatches.ResetRuntimeState();
             _thirdPersonView.Disable();
             _pushViewArms.Release();
@@ -1107,12 +1283,20 @@ namespace Y4NGZCompany.Contracts.Payload
             if (local != null && _movementSpeedSaved)
                 local.movementSpeed = _savedMovementSpeed;
             RestoreGrabDistance(local);
+            _localHeldItem.Release();
+            ResolvePocket();
             _movementSpeedSaved = false;
             _localPushPlayer = null;
             _releaseKeyDecisionLogged = false;
 
             if (wasActive)
                 ContractsBootstrap.Log?.LogInfo("[MoonContracts.Payload] Local push ended.");
+
+            if (_localBodyClaimed)
+            {
+                _localBodyClaimed = false;
+                PayloadArmoryBodyClaim.Release(local);
+            }
         }
 
         private void SaveAndExtendGrabDistance(PlayerControllerB player)
@@ -1140,62 +1324,37 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         /// <summary>
-        /// True on the frame the player pressed their bound interact control. Uses the vanilla "Interact"
-        /// action so a rebound key or a controller works (#716 E7); falls back to the raw E key only when
-        /// the action asset is unavailable.
+        /// True on the frame the player pressed the key bound to the base game's Interact action; false while that
+        /// action is missing.
         /// </summary>
         private static bool WasInteractPressedThisFrame()
         {
-            if (!s_interactActionResolved)
-            {
-                InputActionAsset actions = null;
-                try
-                {
-                    IngamePlayerSettings settings = IngamePlayerSettings.Instance;
-                    PlayerInput input = settings != null ? settings.playerInput : null;
-                    actions = input != null ? input.actions : null;
-                    s_interactAction = actions != null ? actions.FindAction("Interact", false) : null;
-                }
-                catch
-                {
-                    s_interactAction = null;
-                }
-
-                // Only latch once the settings object exists, so an early poll cannot pin the fallback
-                // for the rest of the session.
-                s_interactActionResolved = actions != null;
-                if (s_interactActionResolved && s_interactAction == null)
-                {
-                    ContractsBootstrap.Log?.LogWarning(
-                        "[MoonContracts.Payload.Controls] Vanilla 'Interact' action not resolvable; falling back to Keyboard.current.eKey for payload release.");
-                }
-            }
-
-            if (s_interactAction != null)
-                return s_interactAction.WasPressedThisFrame();
-
-            return Keyboard.current != null && Keyboard.current.eKey.wasPressedThisFrame;
+            InputAction interact = InteractPrompt.Action;
+            return interact != null && interact.WasPressedThisFrame();
         }
 
         private bool ShouldDetachFromReleaseKey(PlayerControllerB local)
         {
             InteractTrigger hover = local != null ? local.hoveringOverTrigger : null;
             bool hoveringInteractable = hover != null && hover.gameObject != null && hover.gameObject.activeInHierarchy && hover.interactable;
+            // A trigger refused for the two-handed pocket never reaches vanilla, so the press releases.
+            bool refused = hoveringInteractable && RefusesTrigger(hover, local.thisPlayerBody);
+            bool releases = PayloadPushPocketRule.ReleasesOnInteract(hoveringInteractable, refused);
             string hoverName = hover != null ? hover.name : "none";
             string hoverTip = hover != null ? hover.hoverTip : string.Empty;
-            string action = hoveringInteractable ? "let vanilla interact" : "release payload";
+            string action = releases ? "release payload" : "let vanilla interact";
             // Debug, not Info (#716 F5): this fires on every interact press while pushing.
             ContractsBootstrap.Log?.LogDebug(
                 $"[MoonContracts.Payload.Controls] Interact release poll: hover={hoverName}, interactable={hoveringInteractable}, " +
-                $"tip='{hoverTip}', action={action}.");
+                $"refusedForTwoHandedPocket={refused}, tip='{hoverTip}', action={action}.");
 
-            if (hoveringInteractable)
+            if (!releases)
                 return false;
 
             if (!_releaseKeyDecisionLogged)
             {
                 _releaseKeyDecisionLogged = true;
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts.Payload.Controls] No hovered interactable; treating E as payload release.");
+                ContractsBootstrap.Log?.LogInfo("[MoonContracts.Payload.Controls] No usable hovered interactable; treating Interact as payload release.");
             }
             return true;
         }
@@ -1224,7 +1383,7 @@ namespace Y4NGZCompany.Contracts.Payload
             _smoothedHorizontalSpeed = 0f;
             _smoothedForwardSpeed = 0f;
             _pushPelvisFitWalking = false;
-            _pushBodyRig = PayloadPushBodyRig.Resolve(player, PushLeanDegrees);
+            _pushBodyRig = PayloadPushBodyRig.Resolve(player, PushLeanDegrees, verboseLog: BlacksiteDiagnostics.Enabled);
             ContractsBootstrap.Log?.LogInfo(
                 "[MoonContracts.Payload] Procedural push active: vanilla playerBodyAnimator controller left untouched; " +
                 $"baked push clip/controller ignored, savedAnimatorSpeed={_savedBodyAnimatorSpeed:0.###}, " +
@@ -1268,7 +1427,7 @@ namespace Y4NGZCompany.Contracts.Payload
             bool walking = UpdatePushAnimatorSpeed(player);
             if (_pushBodyRig == null || !_pushBodyRig.IsFor(player))
             {
-                _pushBodyRig = PayloadPushBodyRig.Resolve(player, PushLeanDegrees);
+                _pushBodyRig = PayloadPushBodyRig.Resolve(player, PushLeanDegrees, verboseLog: BlacksiteDiagnostics.Enabled);
                 // #1071 follow-up: a rebuilt rig starts from the standing solve, like the observer path.
                 _pushPelvisFitWalking = false;
             }
@@ -1383,8 +1542,13 @@ namespace Y4NGZCompany.Contracts.Payload
             if (s_payloadControlsTipShown)
                 return;
 
+            // A5-F8: latch only when HUDManager is actually ready to display the tip.
+            HUDManager hud = HUDManager.Instance;
+            if (hud == null)
+                return;
+
             s_payloadControlsTipShown = true;
-            HUDManager.Instance?.DisplayTip("Payload controls", $"W and S push and pull, A and D steer, the mouse looks around. [{ViewToggleBindingDisplay()}] switches first/third person.", false);
+            hud.DisplayTip("Payload controls", $"{BindingLabel.Token(MoveAction)} push, pull and steer the cart, the mouse looks around. {ViewToggleToken} switches first/third person.", false);
         }
 
         /// <summary>
@@ -1395,6 +1559,7 @@ namespace Y4NGZCompany.Contracts.Payload
         {
             s_payloadControlsTipShown = false;
             LocalAttachedCart?.EndLocalPush();
+            ForgetWaitingPocket();
         }
 
         [ClientRpc]
@@ -1440,12 +1605,27 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         /// <summary>
+        /// True while <paramref name="player"/> is this machine's pusher, from <see cref="BeginLocalPush"/>
+        /// until the first statement of <see cref="EndLocalPush"/>; <paramref name="firstPerson"/> is the
+        /// cart's view. Reference and field reads only, for camera owners outside the cart that ask per frame.
+        /// </summary>
+        internal static bool TryGetLocalPushView(PlayerControllerB player, out bool firstPerson)
+        {
+            PayloadCartController cart = LocalAttachedCart;
+            bool pushing = !ReferenceEquals(cart, null) && cart._localPushActive
+                && !ReferenceEquals(player, null) && ReferenceEquals(player, cart._localPushPlayer);
+            firstPerson = pushing && !cart._thirdPersonView.IsApplied;
+            return pushing;
+        }
+
+        /// <summary>
         /// Observer-side push presentation for a REMOTE pusher (#441). Same presentation code as the local
         /// push — the grip anchors under HandleGrab, <see cref="PayloadPushBodyRig"/>'s two-arm IK and spine lean —
         /// but driven purely off what this machine observes: the replicated cart transform (NetworkTransform,
         /// #434) and the remote player's replicated body pose. It never touches input, steering, movement
         /// speed, the camera or any NetworkVariable, so it cannot desync anything; the worst case is a body
-        /// pose that lags the cart by the interpolation window. No prediction is applied.
+        /// pose that lags the cart by the interpolation window. No prediction is applied. It also hides the
+        /// item in the pusher's hand on this machine until the presentation stops.
         /// </summary>
         private sealed class RemotePushPresentation
         {
@@ -1453,6 +1633,9 @@ namespace Y4NGZCompany.Contracts.Payload
 
             private ulong _clientId = NoPlayer;
             private PlayerControllerB _player;
+            private bool _bodyClaimed;
+            private readonly HeldItemHider _heldItem = new HeldItemHider();
+            private bool _presentationStarted;
             private PayloadPushBodyRig _rig;
             // #1071: the observer's mirror of the pusher's locomotion state. Resolved with the rig and
             // restored when the presentation stops, so an observer never leaves a remote body walking.
@@ -1507,17 +1690,25 @@ namespace Y4NGZCompany.Contracts.Payload
                 // need no restore, but the rig also drops the pelvis from a cached original local position
                 // (#1305), so release that before the rig reference goes.
                 _rig?.ReleaseReachShift();
+                _heldItem.Release();
                 if (_bodyAnimator != null)
                 {
                     PayloadPushLocomotion.Clear(_bodyAnimator, _bodyAnimatorHasLocomotion, _bodySecondary);
                     _bodyAnimator.speed = _savedBodyAnimatorSpeed;
                 }
 
+                PlayerControllerB player = _player;
                 // Begin and LateApply's rig rebuild re-initialise the rest before anything reads it.
                 _clientId = NoPlayer;
                 _player = null;
                 _rig = null;
                 _bodyAnimator = null;
+                _presentationStarted = false;
+                if (_bodyClaimed)
+                {
+                    _bodyClaimed = false;
+                    PayloadArmoryBodyClaim.Release(player);
+                }
             }
 
             internal void LateApply(PayloadCartController cart)
@@ -1527,6 +1718,8 @@ namespace Y4NGZCompany.Contracts.Payload
 
                 if (!TryResolvePlayer())
                     return;
+
+                _heldItem.Refresh(_player);
 
                 cart.EnsureGripAnchors();
                 if (_rig == null || !_rig.IsFor(_player))
@@ -1555,18 +1748,20 @@ namespace Y4NGZCompany.Contracts.Payload
             }
 
             /// <summary>
-            /// Resolve (and keep validating) the target body. A missing PlayerControllerB is treated as
-            /// "not ready yet" — a client that spawns the cart mid-push may not have the player list
-            /// populated on the same frame — while a resolved but dead/uncontrolled/disconnected player
-            /// tears the presentation down. The server drops the attachment for those cases too, but this
-            /// peer must not pose a corpse in the frames before that write lands.
+            /// Resolve (and keep validating) the target body. Missing players and players whose spawn
+            /// state is not ready yet keep the attachment armed until the first presentation starts.
+            /// After that, death/lost control/disconnect tears it down immediately, without waiting
+            /// for the server's attachment clear or posing a corpse in the intervening frames.
             /// </summary>
             private bool TryResolvePlayer()
             {
                 if (_player == null || _player.actualClientId != _clientId)
                 {
-                    _player = FindPlayer(_clientId);
-                    _rig = null;
+                    // A replaced/destroyed player must release the old body before binding the new one.
+                    ulong clientId = _clientId;
+                    Reset();
+                    _clientId = clientId;
+                    _player = PlayerLookup.ByActualClientId(_clientId);
                     if (_player == null)
                     {
                         if (!_resolveWarned && Time.time - _beginTime > PendingResolveWarnSeconds)
@@ -1591,9 +1786,16 @@ namespace Y4NGZCompany.Contracts.Payload
 
                 if (_player.isPlayerDead || !_player.isPlayerControlled || _player.disconnectedMidGame)
                 {
-                    Stop($"target invalid (dead={_player.isPlayerDead}, controlled={_player.isPlayerControlled}, " +
-                        $"disconnected={_player.disconnectedMidGame})");
+                    if (_presentationStarted)
+                        Stop($"target invalid (dead={_player.isPlayerDead}, controlled={_player.isPlayerControlled}, " +
+                            $"disconnected={_player.disconnectedMidGame})");
                     return false;
+                }
+
+                if (!_presentationStarted)
+                {
+                    _presentationStarted = true;
+                    _bodyClaimed = PayloadArmoryBodyClaim.TryClaim(_player);
                 }
 
                 return true;
@@ -1706,20 +1908,6 @@ namespace Y4NGZCompany.Contracts.Payload
             if (GameNetworkManager.Instance != null && GameNetworkManager.Instance.localPlayerController != null)
                 return GameNetworkManager.Instance.localPlayerController;
             return StartOfRound.Instance != null ? StartOfRound.Instance.localPlayerController : null;
-        }
-
-        private static PlayerControllerB FindPlayer(ulong clientId)
-        {
-            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-            if (players == null)
-                return null;
-            for (int i = 0; i < players.Length; i++)
-            {
-                PlayerControllerB player = players[i];
-                if (player != null && player.actualClientId == clientId)
-                    return player;
-            }
-            return null;
         }
 
         private void ResolveMarkers()

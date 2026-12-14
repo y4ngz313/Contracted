@@ -123,6 +123,10 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal const string RecoveredText = "Reward recovered";
 
+        /// <summary>#1684. The trial header payload when no level is loaded; otherwise a trial's header
+        /// is the moon it is on (<see cref="TrialHeaderTitle"/>).</summary>
+        internal const string TrialHeader = "TRIAL";
+
         /// <summary>The host reads the live source at most this often (4 a second).</summary>
         internal const float HostPollIntervalSeconds = 0.25f;
 
@@ -148,6 +152,19 @@ namespace Y4NGZCompany.Contracts._Shared
                 return SideObjectivePhase.ClaimReward;
             return SideObjectivePhase.Progress;
         }
+
+        /// <summary>#1684. The header payload for a Wesley's Moons trial: the moon it is on, by its
+        /// catalogue spelling (<c>328 Crowd</c> reads <c>Crowd</c>), or <see cref="TrialHeader"/>
+        /// with no level. Every peer resolves it from its own current level.</summary>
+        internal static string TrialHeaderTitle(string planetName)
+        {
+            string moon = MoonContractCatalogueFormatter.NumberlessMoonName(planetName);
+            return moon.Length > 0 ? moon : TrialHeader;
+        }
+
+        /// <summary>#1614. The alpha a section's row is drawn at: a reveal that has not started types
+        /// one slot at a time, so a pending row stays invisible until its turn.</summary>
+        internal static float RowAlpha(bool revealPending, float sectionAlpha) => revealPending ? 0f : sectionAlpha;
 
         /// <summary>The one row for <paramref name="phase"/>; default for <see cref="SideObjectivePhase.Hidden"/>.</summary>
         internal static MoonContractObjective BuildRow(SideObjectivePhase phase, in SideObjectiveSnapshot snapshot, SideObjectiveCopy copy)
@@ -439,8 +456,10 @@ namespace Y4NGZCompany.Contracts._Shared
         internal MoonContractObjective Row { get; private set; }
         internal int Revision { get; private set; }
 
-        /// <summary>Applies a snapshot; true when a visible value or objective identity changes.</summary>
-        internal bool Apply(in SideObjectiveSnapshot snapshot)
+        /// <summary>Applies a snapshot; true when a visible value or objective identity changes.
+        /// <paramref name="planetName"/> is this peer's current level (<c>PlanetName</c>, null with no
+        /// level), which names a trial's header; an interior's header is its own scope.</summary>
+        internal bool Apply(in SideObjectiveSnapshot snapshot, string planetName)
         {
             SideObjectivePhase phase = SideObjectivePolicy.SelectPhase(snapshot);
             string title = string.Empty;
@@ -454,7 +473,7 @@ namespace Y4NGZCompany.Contracts._Shared
                     ? (trial != null ? trial.Copy : SideObjectiveTrialTable.Fallback)
                     : SideObjectiveCopyTable.Lookup(snapshot.Scope, snapshot.Entry);
                 title = snapshot.Source == SideObjectiveSource.WesleyTrial
-                    ? (trial != null ? "TRIAL" : string.Empty)
+                    ? SideObjectivePolicy.TrialHeaderTitle(planetName)
                     : SideObjectiveCopyTable.DisplayName(snapshot.Scope);
                 row = SideObjectivePolicy.BuildRow(phase, snapshot, copy, trial);
             }
@@ -476,10 +495,10 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal bool Reset()
         {
-            return Apply(SideObjectiveSnapshot.None);
+            return Apply(SideObjectiveSnapshot.None, null);
         }
 
-        private static bool SameRow(in MoonContractObjective a, in MoonContractObjective b)
+        internal static bool SameRow(in MoonContractObjective a, in MoonContractObjective b)
         {
             return string.Equals(a.Text, b.Text, StringComparison.Ordinal)
                 && a.Complete == b.Complete

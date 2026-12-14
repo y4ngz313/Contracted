@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
@@ -22,9 +23,26 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static bool Enabled =>
             ContractsBootstrap.ShadowRaidDebugEnabled != null && ContractsBootstrap.ShadowRaidDebugEnabled.Value;
 
-        /// <summary>#1305: drop built [UAT] lines at the sink, except [UAT][Cost].</summary>
+        /// <summary>
+        /// #1305, #1433 S2: mute the [UAT] output for a log I/O A/B. Producers ask
+        /// <see cref="AllowLine"/> and skip building their line; <see cref="Log"/> drops the lines
+        /// of callers that do not ask. [UAT][Cost] still prints, and every line still counts.
+        /// </summary>
         internal static bool OutputMuted =>
             ContractsBootstrap.BlacksiteUatOutputMuted != null && ContractsBootstrap.BlacksiteUatOutputMuted.Value;
+
+        /// <summary>
+        /// #1433 S2: whether a [UAT] line may be built now. Ask it immediately BEFORE building the
+        /// message, after every other condition that decides the line is due (rate limiter,
+        /// change gate, window). While output is muted the line is counted here for the
+        /// [UAT][Cost] census and nothing is built.
+        /// </summary>
+        internal static bool AllowLine()
+        {
+            if (!Enabled) return false;
+            if (OutputMuted) { BlacksiteHitchTracer.CountUatLine(); return false; }
+            return true;
+        }
 
         internal static void Reset()
         {
@@ -58,8 +76,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             float now = Time.time;
             DetailCapture.Open(diagnosticKey, reason, now, out bool firstOpen, out string capEvent);
             if (firstOpen)
-                Log("Capture", $"open member={memberIndex}, id={diagnosticKey}, reason={reason}, seconds={DetailCapture.ConfiguredSeconds:0.0}");
-            else if (capEvent != null)
+            {
+                if (AllowLine())
+                    Log("Capture", $"open member={memberIndex}, id={diagnosticKey}, reason={reason}, seconds={DetailCapture.ConfiguredSeconds:0.0}");
+            }
+            else if (capEvent != null && AllowLine())
                 Log("Capture", $"open member={memberIndex}, id={diagnosticKey}, reason={reason}, seconds={DetailCapture.ConfiguredSeconds:0.0}, cap={capEvent}");
         }
 
@@ -70,16 +91,29 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// </summary>
         internal static void CloseExpiredDetailWindow(int diagnosticKey, int memberIndex)
         {
-            if (DetailCapture.TryCloseExpired(diagnosticKey, Time.time, out float duration))
+            if (DetailCapture.TryCloseExpired(diagnosticKey, Time.time, out float duration) && AllowLine())
                 Log("Capture", $"close member={memberIndex}, id={diagnosticKey}, seconds={duration:0.0}");
         }
 
-        internal static void Log(string area, string message)
+        // #1433 S2: a forwarder small enough for Mono to inline; the regression fixtures patch Log.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static void Log(string area, string message) => Write(area, message, hold: true);
+
+        /// <summary>
+        /// #1433 S2: <see cref="Log"/>, but the line is never held: it is written at once. The hitch
+        /// tracer's own [UAT][Hitch] and [UAT][Cost] lines use it because they are the measure Lawson
+        /// reads; under a sustained backlog (console attached, one line per frame) the sink's
+        /// drop-oldest could delay or drop a held Cost line.
+        /// </summary>
+        internal static void LogNow(string area, string message) => Write(area, message, hold: false);
+
+        private static void Write(string area, string message, bool hold)
         {
             if (!Enabled || string.IsNullOrWhiteSpace(message))
                 return;
 
             // #1305: counted before the mute so the cost line's line rate holds in both A/B runs.
+            // #1433 S2: a caller that asked AllowLine never gets here muted; this is the rest.
             BlacksiteHitchTracer.CountUatLine();
             if (OutputMuted && !string.Equals(area, "Cost", StringComparison.Ordinal))
                 return;
@@ -90,9 +124,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // one-second reconstruction error. Time.time is the same clock every Blacksite deadline
             // is written against, so a scored log needs no reconstruction at all. Main thread only:
             // every caller is a MonoBehaviour tick or a server-authoritative mission step.
+            // #1433 S2: t= is the time the line was produced. While the hitch tracer runs (host,
+            // in round) Log holds the line and the tracer writes it under its per-frame budget;
+            // otherwise (clients, between rounds), or from LogNow, the line is written now, with the
+            // same text, and the write is charged to the UatSink scope while the tracer runs.
+            string resolvedArea = area ?? "General";
+            float now = Time.time;
+            if (hold && BlacksiteHitchTracer.TryHold(resolvedArea, now, message))
+                return;
             using (BlacksiteHitchTracer.Scope(BlacksiteHitchScope.UatSink))
-                ContractsBootstrap.Log?.LogInfo(
-                    $"[MoonContracts.Blacksite][UAT][{area ?? "General"}] t={Time.time:0.00} {message}");
+                ContractsBootstrap.Log?.LogInfo(BlacksiteUatSink.Format(resolvedArea, now, message));
         }
 
         internal static void LogRateLimited(

@@ -4,19 +4,14 @@ using System.Collections.Generic;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     /// <summary>
-    /// #1016 S2: ONE implementation of "a FIFO with a headway, a capacity and a stale window",
-    /// replacing two.
+    /// ONE implementation of "a FIFO with a headway, a capacity and a stale window", behind
+    /// <c>BlacksitePassageQueue</c> and <c>BlacksiteEntranceColumn</c>. Every behaviour the
+    /// fixtures pin is named against the fixture line that pins it.
     ///
-    /// <c>BlacksitePassageQueue</c> (104 lines) and <c>BlacksiteEntranceColumn</c> (240 lines) each
-    /// carry their own ordered list, their own <c>IndexOf</c>, their own <c>Prune</c> and their own
-    /// copy of the same <c>private const float StaleSeconds = 2f</c>. Every behaviour they pin is
-    /// reproduced here, named against the fixture line that pins it.
-    ///
-    /// #1293 R4: a lane times only presence (the stale heartbeat) and spacing (the headway). The
-    /// held ceiling (<c>claim ceiling</c>), the paused-holder freeze and the wait bound
-    /// (<c>wait expired after</c>) are deleted, and the
-    /// constructor has no parameter for any of them: a holder leaves on its own event, the stale
-    /// heartbeat or the progress ledger's answer, and a waiter moves when the holder in front does.
+    /// A lane times only presence (the stale heartbeat) and spacing (the headway). It has no held
+    /// ceiling, no paused-holder freeze and no wait bound, and the constructor has no parameter
+    /// for any of them: a holder leaves on its own event, the stale heartbeat or the progress
+    /// ledger's answer, and a waiter moves when the holder in front does.
     ///
     /// <list type="bullet">
     /// <item><b>Headway.</b> Nobody is admitted inside <see cref="HeadwaySeconds"/> of the last
@@ -34,8 +29,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     /// at <c>…/TierTwoThreeRegression/Program.cs:506</c>.</item>
     /// </list>
     ///
-    /// <b>#1016 S2 review batch 1, decision 5:</b> <c>BlacksiteWorldLadderColumn</c> is NOT one of
-    /// the types this replaces. Its two refusal strings ("column full at N of M spans", the lead
+    /// <c>BlacksiteWorldLadderColumn</c> is NOT one of the types behind a lane. Its two refusal
+    /// strings ("column full at N of M spans", the lead
     /// climber's distance) and its geometry members (<c>Report</c>, <c>SpaceFree</c>,
     /// <c>CanRetreat</c>, <c>TryLead</c>, <c>TryLeadAhead</c>, <c>SpanOccupants</c>) need a
     /// per-occupant up/height the lane does not store, and the lane's capacity-before-rule ordering
@@ -65,8 +60,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1016 S2 review batch 1, item 9: the queue-position refusal, precomputed. A five-member
-        /// standing queue at 60 Hz produced 19 KB/s of garbage from this string alone. The ceiling
+        /// The queue-position refusal, precomputed. A five-member
+        /// standing queue at 60 Hz would allocate 19 KB/s from this string alone. The ceiling
         /// is <c>BlacksiteEntranceColumn.ColumnCeiling</c> doubled, which is more places than a
         /// six-member squad can occupy; anything deeper shares the last string.
         /// </summary>
@@ -89,7 +84,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly float _headwaySeconds;
         private readonly Func<ulong, float, string> _admissionRule;
 
-        // Precomputed refusal text (item 9). None of these vary at run time: a lane's capacity and
+        // Precomputed refusal text. None of these vary at run time: a lane's capacity and
         // headway are fixed at construction, and _holders.Count equals _capacity exactly when the
         // capacity refusal fires.
         private readonly string _capacityRefusal;
@@ -101,7 +96,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly List<ulong> _scratch = new List<ulong>();
 
         /// <summary>
-        /// #1016 S2 review batch 1, item 9: the last (action, reason) recorded for each member, so a
+        /// The last (action, reason) recorded for each member, so a
         /// standing queue that re-asks every think records one event rather than one per think. The
         /// blackboard's change gate still applies on top; this keeps the list from growing between
         /// drains in the first place.
@@ -118,7 +113,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private int _nextLeaseId = 1;
 
         /// <summary>
-        /// #1016 S2 review batch 1, item 10: the last clock any entry point saw.
+        /// The last clock any entry point saw.
         /// <c>Release(member)</c> has no clock of its own - no facade signature does - and its event
         /// still has to carry a truthful <c>heldFor=</c>, so it measures against this. Updated by
         /// <see cref="Request"/>, <see cref="Advance"/>, <see cref="Serve"/>, <see cref="Sweep"/>
@@ -127,11 +122,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private float _lastNow;
 
         /// <summary>
-        /// The broker's one reusable event list, attached after construction so note B's
-        /// constructor signature is exactly as designed and a fixture can still build a bare lane.
+        /// The broker's one reusable event list, attached after construction so a fixture can
+        /// still build a bare lane.
         /// </summary>
         private List<BlacksiteBrokerEvent> _events;
-        private Action _onEventDropped;
         private int _eventCap = int.MaxValue;
 
         internal BlacksiteResourceLane(
@@ -172,12 +166,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         internal string LastActionReason { get; private set; }
 
-        /// <summary>Attach the broker's shared event list, its cap and its overflow counter.</summary>
-        internal void AttachEvents(List<BlacksiteBrokerEvent> sink, int cap, Action onDropped)
+        /// <summary>Attach the broker's shared event list and its cap.</summary>
+        internal void AttachEvents(List<BlacksiteBrokerEvent> sink, int cap)
         {
             _events = sink;
             _eventCap = cap > 0 ? cap : int.MaxValue;
-            _onEventDropped = onDropped;
         }
 
         // -----------------------------------------------------------------------------------
@@ -200,9 +193,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // A member that has cleared the threshold keeps walking; it occupies nothing and is not
             // in the order. BlacksitePassageQueue.cs:57, which returns true without re-queuing.
             //
-            // #1016 S2 review batch 1, item 3: the stamp is the FIRST clear, never re-stamped. The
-            // original re-stamped on every request, so ClearedSeconds could not bound a member that
-            // kept asking, and the lane never became idle.
+            // The stamp is the FIRST clear, never re-stamped: re-stamping on every request would
+            // mean ClearedSeconds could not bound a member that kept asking, and the lane would
+            // never become idle.
             if (_cleared.ContainsKey(member))
                 return new BlacksiteBrokerVerdict(
                     BlacksiteWaitOutcome.Granted, default, -1, _waiting.Count, _capacity, 0f, "cleared");
@@ -248,7 +241,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// The member has cleared the threshold: it stops occupying the resource and the next may
         /// start after the headway. <c>BlacksitePassageQueue.Advance:73-77</c>, verbatim.
         ///
-        /// #1016 S2 review batch 1, item 16: the passage queue advances <c>_waiting[0]</c> whether
+        /// The passage queue advances <c>_waiting[0]</c> whether
         /// or not it was admitted, so a member at the FRONT of the order that is not yet a holder is
         /// cleared too.
         /// </summary>
@@ -286,7 +279,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             int held = HolderIndex(member);
             if (held >= 0)
             {
-                // #1016 S2 review batch 1, item 10: recorded BEFORE the removal, or holder= and
+                // Recorded BEFORE the removal, or holder= and
                 // heldFor= would describe whoever is promoted next instead of the member that left.
                 Record(_lastNow, member, BlacksiteBrokerAction.Released, -1, 0f, "released");
                 _holders.RemoveAt(held);
@@ -301,7 +294,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <summary>
         /// A preferred operator leads the column it is about to walk through.
         ///
-        /// #1016 S2 review batch 1, item 4: the production call site is
+        /// The production call site is
         /// <c>BlacksiteSquadDirector.TryAcquireInteraction:1223</c>, which reaches
         /// <c>column?.Serve(ownerToken, Time.time)</c> only AFTER both refusal branches have
         /// returned - the preferred-operator deferral at <c>:1195-1202</c> and the
@@ -310,14 +303,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// and the member it names is the one about to hold it. This implementation is written to
         /// that contract - it promotes within the waiting order and within the holder order, but it
         /// never moves a waiter ahead of an existing holder, because the call site cannot ask it to
-        /// and doing so would hand out a place number today's column never produces.
+        /// and doing so would hand out a place number the column never produces.
         /// </summary>
         internal void Serve(ulong member, float now)
         {
             _lastNow = now;
             Sweep(now);
 
-            // #1016 S2 review batch 1, item 4(b): a cleared member is outside the order. Inserting
+            // A cleared member is outside the order. Inserting
             // it as a waiter would make a phantom head that never advances and wedges the lane.
             if (_cleared.ContainsKey(member)) return;
 
@@ -353,12 +346,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <c>BlacksiteEntranceColumn._order</c>'s index, so <c>BackMetres(place)</c> keeps working
         /// unchanged. 0 is the member being served; -1 is "not in this lane".
         ///
-        /// #1016 S2 review batch 1, item 7: pure. It prunes nothing and admits nobody - a
+        /// Pure. It prunes nothing and admits nobody - a
         /// diagnostic or a geometry query must not be able to change who is admitted, the rule
         /// <c>BlacksitePassageQueue.cs:40-44</c> already states. Call <see cref="Sweep"/> first if
         /// a fresh answer matters.
         ///
-        /// #1016 S2 review batch 2, F13: it takes no clock, because a pure read has nothing to do
+        /// It takes no clock, because a pure read has nothing to do
         /// with one. <c>BlacksiteEntranceColumn.Place(member, now)</c> keeps its own two-argument
         /// signature - it sweeps and then enrols, and both of those need the clock.
         /// </summary>
@@ -371,7 +364,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1016 S2 step 3: register or refresh this member in the waiting order and return its
+        /// Register or refresh this member in the waiting order and return its
         /// place, granting NOTHING. This is <c>BlacksiteEntranceColumn.Place:153-166</c> exactly -
         /// a column orders bodies, it does not admit them - and it is what the entrance-column
         /// facade calls, so a member that will go on to be refused a reservation still keeps its
@@ -382,13 +375,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// through <see cref="Request"/> would hand the first caller a lease the reservation logic
         /// had not agreed to.
         ///
-        /// <b>#1062 WP1: a place-stamp is NOT a re-assert.</b> This used to refresh a HOLDER's
-        /// <c>SeenAt</c> as well, which made the 2 s stale window unreachable for the one member
+        /// <b>A place-stamp is NOT a re-assert.</b> Refreshing a HOLDER's
+        /// <c>SeenAt</c> as well would make the 2 s stale window unreachable for the one member
         /// the sweep exists to catch. <c>BlacksiteSquadDirector.ColumnFor</c> and
         /// <c>LaneFor</c> resolve an <c>Entrance</c> to the SAME <c>Doorway</c> key, so the column
         /// and the reservation are one lane object: a holder that was refused a renewal before it
-        /// ever reached <see cref="Request"/> still kept its own claim alive from its own refused
-        /// poll, forever (2026-09-15 host log, <c>expiresIn=0.00</c> on every later tick). Only
+        /// ever reached <see cref="Request"/> would keep its own claim alive from its own refused
+        /// poll, forever (<c>expiresIn=0.00</c> on every later tick). Only
         /// <see cref="Reassert"/> - i.e. a real <see cref="Request"/> by the holder - and
         /// <see cref="Serve"/>, which the director reaches only once the grant is decided, may
         /// move a holder's liveness stamp. A WAITER is still refreshed here: a waiter's liveness
@@ -399,6 +392,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _lastNow = now;
             int held = HolderIndex(member);
             if (held >= 0) return held;
+            // NEW-13: mirror Request/Serve's _cleared guard so a recently-cleared soldier cannot
+            // re-enrol as a phantom waiter head during ClearedSeconds and wedge the lane behind it.
+            if (_cleared.ContainsKey(member)) return -1;
             int waiter = WaiterIndex(member);
             if (waiter < 0)
             {
@@ -484,10 +480,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // -----------------------------------------------------------------------------------
 
         /// <summary>
-        /// #1016 S2 review batch 1, item 7: the stale prune, as a real entry point.
+        /// The stale prune, as a real entry point.
         ///
-        /// It was the private <c>Prune</c> that every read accidentally ran; now the reads are pure
-        /// and the writes call this explicitly. A facade that needs a fresh answer to a read - and
+        /// The reads are pure and the writes call this explicitly. A facade that needs a fresh answer to a read - and
         /// <c>BlacksitePassageQueue.HasOccupant:39</c> is one, it prunes before it answers - calls
         /// this first.
         /// </summary>
@@ -526,8 +521,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <item>A waiter that has not re-asserted: <c>expired, waiter timeout</c>.</item>
         /// </list>
         ///
-        /// #1293 R4: those are the only two expiries. The held ceiling (<c>expired, claim
-        /// ceiling</c>) and the wait bound (<c>evicted, wait expired after &lt;s&gt;s</c>) are deleted.
+        /// Those are the only two expiries: a lane has no held ceiling and no wait bound.
         /// </summary>
         internal bool Tick(float now, out BlacksiteResourceLease expired, out ulong expiredWaiter)
         {
@@ -575,7 +569,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// doorway revisited after a long gap start a fresh column at place 0 rather than inherit
         /// one (design note G.6).
         ///
-        /// #1016 S2 review batch 1, item 7: pure. <see cref="Tick"/> sweeps before it asks.
+        /// Pure. <see cref="Tick"/> sweeps before it asks.
         /// </summary>
         internal bool IsIdle(float now)
             => _holders.Count == 0 && _waiting.Count == 0 && _cleared.Count == 0;
@@ -704,10 +698,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <paramref name="now"/> is what turns the lease's two absolute stamps into the
         /// <c>heldFor=</c> and <c>expiresIn=</c> durations the line carries.
         ///
-        /// #1016 S2 review batch 1, item 9: a repeated identical (action, reason) for the same
+        /// A repeated identical (action, reason) for the same
         /// member on consecutive calls is skipped, and the list is capped. A standing queue of five
-        /// members re-asking at 60 Hz produced 19 KB/s of garbage; it now produces one event per
-        /// member per state change.
+        /// members re-asking at 60 Hz would otherwise produce 19 KB/s of garbage; it produces one
+        /// event per member per state change.
         /// </summary>
         private void Record(
             float now,
@@ -724,16 +718,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 && string.Equals(previous.Reason, reason, StringComparison.Ordinal))
                 return;
 
-            // #1016 S2 review batch 2, F11: the change gate is armed only by an event that was
-            // actually recorded. Stamping it above the cap check meant a transition dropped at the
-            // cap suppressed itself FOREVER - the next identical (action, reason) matched a
+            // The change gate is armed only by an event that was
+            // actually recorded. Stamping it above the cap check would let a transition dropped at
+            // the cap suppress itself FOREVER - the next identical (action, reason) would match a
             // last-record that no event list ever carried, so a grant lost to one storm could never
             // be reported again.
-            if (_events.Count >= _eventCap)
-            {
-                _onEventDropped?.Invoke();
-                return;
-            }
+            if (_events.Count >= _eventCap) return;
             _lastRecorded[member] = new LastRecord { Action = action, Reason = reason };
 
             ulong holder = 0UL;

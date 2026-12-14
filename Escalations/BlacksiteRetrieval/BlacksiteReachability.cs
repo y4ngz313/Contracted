@@ -51,6 +51,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private static readonly BlacksiteRouteLeg[] Legs = new BlacksiteRouteLeg[MaxJudgedCorners];
         // A closed door this near a frontier is the gap that ended the walk.
         private const float DoorFrontierMetres = 2.5f;
+        // #1788 W4-S2: a doorway hint is put on the floor of the opening it names, the same 2 m radius a
+        // tile's own centre is sampled at (BlacksiteSquadRoutePlanner.RepresentativeSampleRadius).
+        private const float GateSampleMetres = 2f;
         // M5 rule (a): a walk asked from where a member stands.
         private const float BodyMetres = .5f;
 
@@ -62,9 +65,19 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// </summary>
         internal static BlacksiteRouteVerdict Route(in BlacksiteTraveller traveller, Vector3 from, Vector3 to,
             NavMeshPath path = null, bool? goalOutside = null)
+            => !goalOutside.HasValue || goalOutside.Value == traveller.Outside
+                ? SameWorld(traveller, from, to, path) : AcrossWorlds(traveller, from, to, path, out _, out _, out _);
+
+        /// <summary>#1305 K1 (R30): the entrance pair <see cref="Route"/> settles on for a goal in the other world - true when that route is Planned.</summary>
+        internal static bool TryChooseEntrance(in BlacksiteTraveller traveller, Vector3 from, Vector3 to,
+            out EntranceTeleport entrance, out Vector3 approach, out Vector3 exit)
+            => AcrossWorlds(traveller, from, to, null, out entrance, out approach, out exit).Planned && entrance != null;
+
+        // Route's other-world half, with the entrance pair its verdict crosses (null: none chosen).
+        private static BlacksiteRouteVerdict AcrossWorlds(in BlacksiteTraveller traveller, Vector3 from, Vector3 to, NavMeshPath path,
+            out EntranceTeleport chosen, out Vector3 chosenApproach, out Vector3 chosenExit)
         {
-            if (!goalOutside.HasValue || goalOutside.Value == traveller.Outside)
-                return SameWorld(traveller, from, to, path);
+            chosen = null; chosenApproach = default; chosenExit = default;
             BlacksiteRouteVerdict best = BlacksiteRouteVerdict.Unsupported(BlacksiteRouteGap.NoTransition);
             if (traveller.Kind != BlacksiteTravellerKind.Soldier)
                 return best;
@@ -88,6 +101,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     if (!BlacksiteRouteVerdict.Better(joined, best)) continue;
                     best = joined;
                     bestFirst = held;
+                    chosen = entrance; chosenApproach = approach; chosenExit = exit;
                     if (best.Reachable) return best;
                 }
             if (path != null && best.Planned && held != bestFirst) Walk(traveller, from, bestFirst, path);
@@ -173,6 +187,42 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
             if (path != null && best.Planned && held != bestFirst) Walk(traveller, from, bestFirst, path);
             return best;
+        }
+
+        /// <summary>
+        /// #1788 W4-S2: <see cref="Route"/> in the traveller's own world, told which doorway the route must cross.
+        /// A locked door carves the navmesh, and a partial walk ends at the reachable point nearest the goal - on the
+        /// shared wall, not at the leaf, when the goal stands off to one side of the door - so the frontier rule in
+        /// SameWorld never finds the door. A walk toward the doorway itself ends right in front of the leaf (at the
+        /// carve, or at the doorway when nothing blocks it), and an operable door there is crossed exactly as a
+        /// frontier door is, the Better route winning. A soldier inside only; anyone else, and any route the plain
+        /// verdict already walks, gets the plain verdict. Every walk is on the scratch path; it hands back no corners.
+        /// </summary>
+        internal static BlacksiteRouteVerdict RouteThroughGate(in BlacksiteTraveller traveller, Vector3 from, Vector3 to, Vector3 doorway)
+        {
+            BlacksiteRouteVerdict best = SameWorld(traveller, from, to, null);
+            if (best.Reachable || traveller.Kind != BlacksiteTravellerKind.Soldier || traveller.Outside
+                || !NavMesh.SamplePosition(doorway, out NavMeshHit opening, GateSampleMetres, traveller.AreaMask))
+                return best;
+            BlacksiteRouteVerdict approach = Walk(traveller, from, opening.position);
+            if (!approach.Planned
+                || !BlacksiteDoorInteraction.TryGetOperableDoor(new Vector3(approach.EndX, approach.EndY, approach.EndZ),
+                    DoorFrontierMetres, out DoorLock door, out Vector3 near, out Vector3 far))
+                return best;
+            // The through-axis runs from the frontier to the door's centre; a frontier under the centre falls back to
+            // the leaf's forward, whose sign says nothing about the traveller's side, so the other side is tried once.
+            BlacksiteRouteVerdict head = Walk(traveller, from, near);
+            if (!head.Reachable)
+            {
+                (near, far) = (far, near);
+                head = Walk(traveller, from, near);
+                if (!head.Reachable)
+                    return best;
+            }
+            BlacksiteRouteVerdict tail = Walk(traveller, far, to);
+            BlacksiteRouteVerdict through = BlacksiteRouteVerdict.Join(head, new BlacksiteRouteTransition(
+                BlacksiteRouteLegKind.OperableDoor, near.x, near.y, near.z, far.x, far.y, far.z, 0f, door), tail);
+            return tail.Planned && BlacksiteRouteVerdict.Better(through, best) ? through : best;
         }
 
         // Where a route's first walk ends: at its first transition, or at the goal.

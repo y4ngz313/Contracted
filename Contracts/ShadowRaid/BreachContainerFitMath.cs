@@ -1,10 +1,11 @@
 using System;
 using System.Collections.Generic;
+using Y4NGZCompany.Facility.Interior.Placement;
 
 namespace Y4NGZCompany.Contracts.ShadowRaid
 {
     /// <summary>A doorway position projected into fractional grid-cell coordinates.</summary>
-    internal readonly struct BreachContainerDoorwayCell
+    internal readonly struct BreachContainerDoorwayCell : IPlacementDoorwayCell<BreachContainerDoorwayCell>
     {
         internal readonly float I;
         internal readonly float J;
@@ -14,6 +15,10 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             I = i;
             J = j;
         }
+
+        float IPlacementDoorwayCell<BreachContainerDoorwayCell>.I => I;
+        float IPlacementDoorwayCell<BreachContainerDoorwayCell>.J => J;
+        BreachContainerDoorwayCell IPlacementDoorwayCell<BreachContainerDoorwayCell>.At(float i, float j) => new BreachContainerDoorwayCell(i, j);
     }
 
     /// <summary>
@@ -91,7 +96,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         // from downgrading to a shorter container unless the longer one genuinely cannot fit
         // or fits only somewhere much worse.
         //
-        // #1141: BorderClearWeight is set so that a fully clear one-cell ring (1.0 × weight)
+        // BorderClearWeight is set so that a fully clear one-cell ring (1.0 × weight)
         // outweighs 2 metres of centering (2.0 × CenteringWeightPerMeter). With typical
         // corridor border fractions of 0.2–0.4, an open-room pose beats a corridor pose of
         // equal centering by at least weight × 0.6 – weight × 0.8.
@@ -138,11 +143,12 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 return best;
 
             // Summed-area table over the mask: any axis-aligned rectangle check is O(1).
-            var sums = BuildClearSums(clear, cellsX, cellsZ);
+            var sums = new int[(cellsX + 1) * (cellsZ + 1)];
+            PlacementGridMath.FillClearSums(clear, cellsX, cellsZ, sums);
             float tileCenterI = cellsX * 0.5f;
             float tileCenterJ = cellsZ * 0.5f;
 
-            // #1141 / #874 R1: scratch buffers for the route floods and anchors. Allocated once
+            // Scratch buffers for the route floods and anchors. Allocated once
             // per tile so the per-candidate inner loops allocate nothing. baseAnchors holds each
             // doorway's own standing room measured on the EMPTY tile - the identity every
             // per-candidate anchor is bounded to, so no placement can satisfy the gate by
@@ -176,17 +182,14 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
                 for (int quadrant = 0; quadrant < 4; quadrant++)
                 {
-                    bool alongJ = quadrant == 0 || quadrant == 2;
-                    int rectW = alongJ ? widthCells : along;
-                    int rectH = alongJ ? along : widthCells;
-                    if (rectW > cellsX || rectH > cellsZ)
+                    if (!PlacementGridMath.TryQuadrantRect(quadrant, widthCells, along, cellsX, cellsZ, out int rectW, out int rectH))
                         continue;
 
                     for (int j0 = 0; j0 + rectH <= cellsZ; j0++)
                     {
                         for (int i0 = 0; i0 + rectW <= cellsX; i0++)
                         {
-                            if (CountClear(sums, cellsX, i0, j0, rectW, rectH) != rectW * rectH)
+                            if (PlacementGridMath.CountClear(sums, cellsX, i0, j0, rectW, rectH) != rectW * rectH)
                                 continue;
 
                             BreachContainerFitCandidate candidate = DescribeCandidate(
@@ -208,7 +211,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
                             if (best.HasFit && candidate.Score <= best.Score)
                                 continue;
-                            // #1141 / #874 R1: the legality gate — each doorway keeps its own
+                            // The legality gate — each doorway keeps its own
                             // standing room, circulation survives past the footprint, and the
                             // drill face stays walkable to. Tested only for a candidate that
                             // would become the best: the gates walk the whole grid, and a scan
@@ -334,31 +337,11 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             float sizeBonus)
         {
             // Dominant term: keep the body centered in the room rather than jammed into a corner.
-            float di = (candidate.BodyCenterI - tileCenterI) * cellSizeMeters;
-            float dj = (candidate.BodyCenterJ - tileCenterJ) * cellSizeMeters;
-            candidate.CenteringScore = -CenteringWeightPerMeter * (float)Math.Sqrt(di * di + dj * dj);
+            candidate.CenteringScore = PlacementGridMath.CenteringScore(
+                CenteringWeightPerMeter, candidate.BodyCenterI, candidate.BodyCenterJ, tileCenterI, tileCenterJ, cellSizeMeters);
 
             // Doorway-facing bonus: the best doorway the drill face opens toward.
-            float bestFacing = 0f;
-            if (doorways != null && doorways.Count > 0)
-            {
-                bestFacing = -1f;
-                for (int d = 0; d < doorways.Count; d++)
-                {
-                    float toDoorI = doorways[d].I - candidate.BodyCenterI;
-                    float toDoorJ = doorways[d].J - candidate.BodyCenterJ;
-                    float length = (float)Math.Sqrt(toDoorI * toDoorI + toDoorJ * toDoorJ);
-                    if (length < 1e-4f)
-                        continue;
-
-                    float facing = (candidate.ForwardI * toDoorI + candidate.ForwardJ * toDoorJ) / length;
-                    if (facing > bestFacing)
-                        bestFacing = facing;
-                }
-
-                if (bestFacing < -1f)
-                    bestFacing = 0f;
-            }
+            float bestFacing = PlacementGridMath.BestDoorwayFacing(doorways, candidate.BodyCenterI, candidate.BodyCenterJ, candidate.ForwardI, candidate.ForwardJ);
 
             candidate.DoorwayScore = DoorwayFacingWeight * bestFacing;
             candidate.BorderScore = BorderClearWeight * MeasureBorderClearFraction(clear, cellsX, cellsZ, i0, j0, rectW, rectH);
@@ -376,69 +359,10 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             int rectW,
             int rectH)
         {
-            int total = 0;
-            int clearCount = 0;
-
-            for (int i = i0 - 1; i <= i0 + rectW; i++)
-            {
-                AccumulateBorderCell(clear, cellsX, cellsZ, i, j0 - 1, ref total, ref clearCount);
-                AccumulateBorderCell(clear, cellsX, cellsZ, i, j0 + rectH, ref total, ref clearCount);
-            }
-
-            for (int j = j0; j < j0 + rectH; j++)
-            {
-                AccumulateBorderCell(clear, cellsX, cellsZ, i0 - 1, j, ref total, ref clearCount);
-                AccumulateBorderCell(clear, cellsX, cellsZ, i0 + rectW, j, ref total, ref clearCount);
-            }
-
-            return total > 0 ? clearCount / (float)total : 0f;
+            return PlacementGridMath.MeasureBorderClearFraction(clear, cellsX, cellsZ, i0, j0, rectW, rectH);
         }
 
-        private static void AccumulateBorderCell(
-            bool[] clear,
-            int cellsX,
-            int cellsZ,
-            int i,
-            int j,
-            ref int total,
-            ref int clearCount)
-        {
-            total++;
-            if (i < 0 || j < 0 || i >= cellsX || j >= cellsZ)
-                return;
-
-            if (clear[j * cellsX + i])
-                clearCount++;
-        }
-
-        private static int[] BuildClearSums(bool[] clear, int cellsX, int cellsZ)
-        {
-            var sums = new int[(cellsX + 1) * (cellsZ + 1)];
-            int stride = cellsX + 1;
-            for (int j = 0; j < cellsZ; j++)
-            {
-                int rowSum = 0;
-                for (int i = 0; i < cellsX; i++)
-                {
-                    if (clear[j * cellsX + i])
-                        rowSum++;
-                    sums[(j + 1) * stride + (i + 1)] = sums[j * stride + (i + 1)] + rowSum;
-                }
-            }
-
-            return sums;
-        }
-
-        private static int CountClear(int[] sums, int cellsX, int i0, int j0, int rectW, int rectH)
-        {
-            int stride = cellsX + 1;
-            return sums[(j0 + rectH) * stride + (i0 + rectW)]
-                   - sums[j0 * stride + (i0 + rectW)]
-                   - sums[(j0 + rectH) * stride + i0]
-                   + sums[j0 * stride + i0];
-        }
-
-        // --- route legality (#1141 doorway connectivity, #874 R1 body width and face approach) ---
+        // --- route legality (doorway connectivity, body width and face approach) ---
 
         /// <summary>
         /// What the EMPTY tile itself offers, measured before any candidate exists: the widest
@@ -566,7 +490,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         }
 
         /// <summary>
-        /// #874 R1: the drill face has to be approachable. A container whose face opens into a
+        /// The drill face has to be approachable. A container whose face opens into a
         /// wall, into its own blocked corner, or into a pocket no doorway reaches is a container
         /// nobody can drill, however well it scores on centering. Only the body is solid here;
         /// the operator's strip is where he ends up standing, so an anchor whose body-width
@@ -756,7 +680,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 return false;
             if (Overlaps(i, j, clearance, clearance, rectI0, rectJ0, rectW, rectH))
                 return false;
-            return CountClear(sums, cellsX, i, j, clearance, clearance) == clearance * clearance;
+            return PlacementGridMath.CountClear(sums, cellsX, i, j, clearance, clearance) == clearance * clearance;
         }
 
         private static bool Overlaps(int ai, int aj, int aw, int ah, int bi, int bj, int bw, int bh)

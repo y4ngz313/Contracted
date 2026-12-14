@@ -5,66 +5,13 @@ using GameNetcodeStuff;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Modules.Net;
 namespace Y4NGZCompany.Contracts._Shared
 {
-    public sealed class ContractProgressionEvent
-    {
-        public int SchemaVersion { get; internal set; }
-        public string EventId { get; internal set; }
-        public ContractProgressionEventKind Kind { get; internal set; }
-        public ulong PlayerClientId { get; internal set; }
-        public string ContractId { get; internal set; }
-        public string ContractType { get; internal set; }
-        public string SourceLabel { get; internal set; }
-        public string RiskLevel { get; internal set; }
-        public int Count { get; internal set; }
-        public float Seconds { get; internal set; }
-        public bool ContractSucceeded { get; internal set; }
-        /// <summary>
-        /// #1201: every player in the round received this same occurrence, so it is a crew award
-        /// and not something this player did (<see cref="ContractProgressionEventIds.IsCrewWide"/>).
-        /// The host decides it once per occurrence and it rides the wire as a trailing byte, so
-        /// every copy on every peer agrees. Additive like the kinds since #406: SchemaVersion stays
-        /// 1, an older peer ignores the byte, and a consumer that reads no such property treats
-        /// every award as its own. The report hides crew awards; the payout is unchanged.
-        /// </summary>
-        public bool CrewWide { get; internal set; }
-    }
-
     public static class ContractProgressionEvents
     {
         public const int CurrentSchemaVersion = 1;
         public static event Action<ContractProgressionEvent> Published;
-
-        internal static void PublishDefuseCorrectWire(ulong playerClientId, ulong bombNetworkId, int wireSlot)
-        {
-            Publish(new ContractProgressionEvent
-            {
-                SchemaVersion = CurrentSchemaVersion,
-                EventId = $"defuse.wire.{GetRoundId()}.{bombNetworkId}.{wireSlot}",
-                Kind = ContractProgressionEventKind.DefuseCorrectWire,
-                PlayerClientId = playerClientId,
-                ContractId = "Defuse",
-                ContractType = "Defuse",
-                RiskLevel = GetRiskLevel(),
-                Count = 1
-            });
-        }
-
-        internal static void PublishDefuseCorrectCode(ulong playerClientId, ulong bombNetworkId)
-        {
-            Publish(new ContractProgressionEvent
-            {
-                SchemaVersion = CurrentSchemaVersion,
-                EventId = $"defuse.code.{GetRoundId()}.{bombNetworkId}",
-                Kind = ContractProgressionEventKind.DefuseCorrectCode,
-                PlayerClientId = playerClientId,
-                ContractId = "Defuse",
-                ContractType = "Defuse",
-                RiskLevel = GetRiskLevel(),
-                Count = 1
-            });
-        }
 
         internal static void PublishPayloadPilotSeconds(ulong playerClientId, ulong cartNetworkId, float seconds)
         {
@@ -233,6 +180,36 @@ namespace Y4NGZCompany.Contracts._Shared
                     CrewWide = crewWide
                 });
             }
+        }
+
+        private const string SurveyBeaconsInShipIdPrefix = "survey.inship.";
+
+        /// <summary>
+        /// The host left this round's Survey beacons in the ship. One copy a round, addressed to the
+        /// host's player only because <c>Publish</c> drops a copy with no player; every peer's
+        /// subscriber reads it as the crew's fact and ignores the player id.
+        /// </summary>
+        internal static void PublishSurveyBeaconsInShip()
+        {
+            ContractProgressionNetwork.BroadcastServer(new ContractProgressionEvent
+            {
+                SchemaVersion = CurrentSchemaVersion,
+                EventId = SurveyBeaconsInShipIdPrefix + GetRoundId(),
+                Kind = ContractProgressionEventKind.SurveyBeaconsInShip,
+                PlayerClientId = Unity.Netcode.NetworkManager.ServerClientId,
+                ContractId = "Survey",
+                ContractType = "Survey",
+                RiskLevel = GetRiskLevel()
+            });
+        }
+
+        /// <summary>
+        /// Whether a SurveyBeaconsInShip event id was minted for this round. The id carries the round
+        /// stamp the ledger is keyed by, so an ended round's copy replayed to an orbit joiner is dropped.
+        /// </summary>
+        internal static bool IsSurveyBeaconsInShipForCurrentRound(string eventId)
+        {
+            return string.Equals(eventId, SurveyBeaconsInShipIdPrefix + GetRoundId(), StringComparison.Ordinal);
         }
 
         /// <summary>
@@ -522,8 +499,12 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// Captures after the first. <paramref name="captureIndex"/> is the running capture
-        /// number (2 for the second capture), so the consumer can cap repeat credit.
+        /// Every Pest Control drop that does not complete the contract. Pest Control needs N
+        /// captures by risk: <see cref="PublishPestControlCompleted"/> fires once, when the
+        /// capture total first reaches the required count, and every other drop publishes this
+        /// event. <paramref name="captureIndex"/> starts at 2 and rises only on Capture events,
+        /// so the consumer can cap repeat credit; <paramref name="capturedTotal"/> is the
+        /// running capture total (it becomes <c>Count</c>).
         /// </summary>
         internal static void PublishPestControlCapture(int captureIndex, int capturedTotal, string source, ulong actorClientId)
         {
@@ -544,7 +525,7 @@ namespace Y4NGZCompany.Contracts._Shared
                     ContractType = "PestControl",
                     SourceLabel = label,
                     RiskLevel = risk,
-                    Count = Mathf.Max(index, capturedTotal),
+                    Count = Mathf.Max(1, capturedTotal),
                     ContractSucceeded = true,
                     CrewWide = crewWide
                 });
@@ -907,6 +888,23 @@ namespace Y4NGZCompany.Contracts._Shared
                     CrewWide = crewWide
                 });
             }
+        }
+
+        /// <summary>
+        /// Sends <paramref name="amount"/> contract reward XP to every participant, alive or dead, host included, one
+        /// crew-wide copy each (<see cref="ContractRewardXpEvents.Build"/>). False, with nothing sent, on a client of a
+        /// live session and when no participant can be credited (<see cref="ContractRewardXpEvents.Publish"/>); an
+        /// offline host publishes locally.
+        /// </summary>
+        internal static bool PublishRewardXp(string actionId, int amount) =>
+            ContractRewardXpEvents.Publish(NetworkRole.IsServerOrNotListening(), actionId, amount, BuildRewardXp,
+                ContractProgressionNetwork.BroadcastServer);
+
+        private static List<ContractProgressionEvent> BuildRewardXp(string actionId, int amount)
+        {
+            MoonContractType contract = MoonContractState.GetCurrentContract();
+            return ContractRewardXpEvents.Build(CurrentSchemaVersion, GetRoundId(), actionId, amount, EnumerateParticipants(),
+                contract == MoonContractType.None ? string.Empty : contract.ToString(), GetRiskLevel());
         }
 
         /// <summary>

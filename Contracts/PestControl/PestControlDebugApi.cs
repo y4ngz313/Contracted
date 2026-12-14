@@ -1,4 +1,5 @@
 using Unity.Netcode;
+using Y4NGZCompany.Contracts._Shared;
 
 namespace Y4NGZCompany.Contracts.PestControl
 {
@@ -66,7 +67,8 @@ namespace Y4NGZCompany.Contracts.PestControl
                 if (existing != null)
                     PestControlTrapRegistry.TryDespawn(existing);
 
-                PestControlTrapController controller = PestControlTrapRegistry.TrySpawn(placement);
+                PestControlTrapController controller = PestControlTrapRegistry.TrySpawn(
+                    placement, MoonContractState.GetPestControlCapturesRequiredForCurrentMoon());
                 if (controller == null)
                 {
                     PestControlTrapPlacer.ReleaseReservation(placement);
@@ -82,11 +84,10 @@ namespace Y4NGZCompany.Contracts.PestControl
             if (preview == null)
                 return "Pest Control trap: local assembly failed for the resolved placement.";
 
-            return "Pest Control trap built LOCAL-ONLY (" + header + ", not host or not in a round — no colliders, no lever)\n" +
+            return "Pest Control trap built LOCAL-ONLY (" + header + ", not host or not in a round — no colliders, no working lever)\n" +
                    Describe(placement, reused, reserved) +
                    $"\n  panels     = {preview.PanelsPerSide} per side ({preview.PanelsPerSide * 4} total)" +
-                   $"\n  lever      = ({preview.LeverPosition.x:0.00}, {preview.LeverPosition.y:0.00}, {preview.LeverPosition.z:0.00}) " +
-                   $"{(preview.LeverValidated ? "floor-validated" : "UNVALIDATED (no floor hit, using placement height)")}";
+                   DescribeLocalLever(preview);
         }
 
         /// <summary>
@@ -114,7 +115,8 @@ namespace Y4NGZCompany.Contracts.PestControl
             return "Pest Control trap built UNSAFE LOCAL-ONLY (diagnostic override; no reservation, colliders, or network spawn)\n" +
                    Describe(placement, reused, reserved: false) +
                    $"\n  production = {placement.BuildProductionValiditySummary()}" +
-                   $"\n  panels     = {preview.PanelsPerSide} per side ({preview.PanelsPerSide * 4} total)";
+                   $"\n  panels     = {preview.PanelsPerSide} per side ({preview.PanelsPerSide * 4} total)" +
+                   DescribeLocalLever(preview);
         }
 
         /// <summary>Routes through the same server path the lever uses, so solo testing needs no walk.</summary>
@@ -199,12 +201,27 @@ namespace Y4NGZCompany.Contracts.PestControl
                    $"  reservation= {(reserved ? "held" : "FAILED")} — {placement.ReservationStatus}";
         }
 
+        /// <summary>
+        /// A local preview's lever stands at the placement's validated pose; a placement without one
+        /// gets no lever, because nothing may build a lever at a pose the host never validated.
+        /// </summary>
+        private static string DescribeLocalLever(PestControlTrapPreview preview)
+        {
+            if (preview.LeverArm == null)
+                return "\n  lever      = none built (the placement has no validated lever pose)";
+
+            return $"\n  lever      = ({preview.LeverPosition.x:0.00}, {preview.LeverPosition.y:0.00}, {preview.LeverPosition.z:0.00}) " +
+                   "at the placement's validated pose";
+        }
+
         private static string CaptureLine(PestControlTrapController controller)
         {
             if (controller == null || controller.CapturedTotal <= 0)
                 return "CAPTURED: none";
 
-            return $"CAPTURED: {controller.LastCaptureSummary} (total {controller.CapturedTotal})";
+            int required = PestControlCaptureProgress.ResolveRequired(
+                controller.CapturesRequired, MoonContractState.GetPestControlCapturesRequiredForCurrentMoon());
+            return $"CAPTURED: {controller.LastCaptureSummary} (total {controller.CapturedTotal}/{required})";
         }
 
         private static string DescribeBlockedState(PestControlTrapController controller)

@@ -7,6 +7,8 @@ using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCore.Diagnostics;
+using Y4NGZCore.Interop;
 namespace Y4NGZCompany.Escalations._Shared
 {
     internal static class CodeRebirthCrashedShipObjectiveState
@@ -29,8 +31,12 @@ namespace Y4NGZCompany.Escalations._Shared
         private static bool _searched;
         private static bool _hasKnownPosition;
         private static Vector3 _lastKnownPosition;
+        // The impacted ship, which the card's scan pin is parented to.
+        private static Transform _shipRoot;
 
         internal static bool IsActive => _active;
+        /// <summary>The wreck was searched this round (the report's optional-objective count).</summary>
+        internal static bool IsSearched => _searched;
         internal static string ActiveTitle => "CRASHED SHIP";
 
         internal static void ResetRunState()
@@ -44,13 +50,13 @@ namespace Y4NGZCompany.Escalations._Shared
             _searched = false;
             _hasKnownPosition = false;
             _lastKnownPosition = Vector3.zero;
+            _shipRoot = null;
         }
 
         internal static void UpdateRuntime()
         {
-            // WP-A5: the patch probe used to run ahead of the runtime gate, so a session without
-            // CodeRebirth walked every loaded assembly every 10 seconds forever, in orbit included
-            // (measured 4.38ms). It now runs only while a round is live, and the type lookup latches
+            // Runs only while a round is live: a session without CodeRebirth would otherwise walk
+            // every loaded assembly every 10 seconds, in orbit included. The type lookup latches
             // off after a couple of early misses.
             if (!IsRoundRuntimeActive())
                 return;
@@ -93,12 +99,37 @@ namespace Y4NGZCompany.Escalations._Shared
             }
         }
 
+        internal static void Unpatch()
+        {
+            try { _impactHarmony?.UnpatchSelf(); }
+            catch { }
+            _impactHarmony = null;
+            _impactPatchInstalled = false;
+            _impactPatchFailed = false;
+        }
+
         internal static List<MoonContractObjective> GetActiveObjectives()
         {
-            return new List<MoonContractObjective>
-            {
-                new MoonContractObjective("Search the wreckage for Company property", _searched ? 1 : 0, 1, key: "crashship.search")
-            };
+            var objectives = new List<MoonContractObjective>(1);
+            ReadObjectives(objectives);
+            return objectives;
+        }
+
+        /// <summary>The wreck the card's scan pin marks, and the search point to mark on it: false
+        /// until an impact this round left a live ship with a known position.</summary>
+        internal static bool TryGetPinSubject(out Transform root, out Vector3 point)
+        {
+            root = _shipRoot;
+            point = _lastKnownPosition;
+            return root != null && _hasKnownPosition;
+        }
+
+        /// <summary>The same row written into the caller's list (cleared first), so the card
+        /// section's poll reuses one buffer. The row stays readable, complete, after the search.</summary>
+        internal static void ReadObjectives(List<MoonContractObjective> objectives)
+        {
+            objectives.Clear();
+            objectives.Add(new MoonContractObjective(SideObjectiveLocalPolicy.CrashedShipSearchText, _searched ? 1 : 0, 1, key: "crashship.search"));
         }
 
         private static void OxydeCrashingShipOnImpactPostfix(object __instance)
@@ -108,11 +139,13 @@ namespace Y4NGZCompany.Escalations._Shared
 
         private static void NotifyCrashShipImpacted(UnityEngine.Object crashShip)
         {
-            if (crashShip == null || !TryGetSearchPosition(crashShip, out Vector3 searchPosition))
+            if (!IsRoundRuntimeActive() || crashShip == null || !TryGetSearchPosition(crashShip, out Vector3 searchPosition))
                 return;
 
             _lastKnownPosition = searchPosition;
             _hasKnownPosition = true;
+            // TryGetSearchPosition accepts a Component only.
+            _shipRoot = crashShip is Component component ? component.transform : null;
             if (!_active)
             {
                 _active = true;
@@ -145,40 +178,13 @@ namespace Y4NGZCompany.Escalations._Shared
             }
 
             _nextTypeLookupTime = Time.time + TypeLookupRetrySeconds;
-            Assembly[] assemblies;
-            try
-            {
-                assemblies = AppDomain.CurrentDomain.GetAssemblies();
-            }
-            catch
-            {
+            Type type = TypeLookup.Find(CrashShipTypeName);
+            if (type == null)
                 return null;
-            }
 
-            foreach (Assembly assembly in assemblies)
-            {
-                if (assembly == null)
-                    continue;
-
-                Type type;
-                try
-                {
-                    type = assembly.GetType(CrashShipTypeName, throwOnError: false);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (type == null)
-                    continue;
-
-                _crashShipType = type;
-                _targetField = FindFieldInHierarchy(type, TargetBackingFieldName);
-                return _crashShipType;
-            }
-
-            return null;
+            _crashShipType = type;
+            _targetField = FindFieldInHierarchy(type, TargetBackingFieldName);
+            return _crashShipType;
         }
 
         private static MethodInfo FindMethodInHierarchy(Type type, string methodName)
@@ -239,8 +245,10 @@ namespace Y4NGZCompany.Escalations._Shared
                     return true;
                 }
             }
-            catch
+            catch (Exception e)
             {
+                if (LogGate.Once("Contracted.CodeRebirth.targetRead"))
+                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts.CodeRebirth] Could not read the crashed ship's target position; the ship's own position is used: {e.Message}");
                 return false;
             }
 
@@ -261,7 +269,10 @@ namespace Y4NGZCompany.Escalations._Shared
 
         private static void UpdateSearchState()
         {
-            if (_searched || !_active || !_hasKnownPosition)
+            // The impact postfix reaches here outside UpdateRuntime's live-round gate. An
+            // impact in the departure window, after ShipLeave's reset cleared _searched, would
+            // otherwise search again and the host would credit the wreck twice for one round.
+            if (_searched || !_active || !_hasKnownPosition || !IsRoundRuntimeActive())
                 return;
 
             PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
@@ -277,6 +288,14 @@ namespace Y4NGZCompany.Escalations._Shared
 
                 _searched = true;
                 ContractsBootstrap.Log?.LogInfo("[MoonContracts.CodeRebirth] Crashed ship search objective completed.");
+                // Every peer runs this search; only the host credits it, once (the _searched
+                // latch), to the player who reached the wreck.
+                if (SideObjectiveNetwork.IsServer)
+                {
+                    ContractProgressionEvents.PublishSideObjectiveCompleted(
+                        ContractProgressionEventIds.SideObjectiveSourceCrashedShip, "crashship", "Crashed Ship", 1,
+                        ContractProgressionEvents.ResolveClientId(player));
+                }
                 return;
             }
         }
@@ -287,6 +306,7 @@ namespace Y4NGZCompany.Escalations._Shared
             return start != null
                 && start.shipHasLanded
                 && !start.inShipPhase
+                && !start.shipIsLeaving
                 && !start.travellingToNewLevel;
         }
     }

@@ -12,6 +12,7 @@ namespace Y4NGZCompany.Escalations.Congregation
         private static void Postfix()
         {
             CongregationLoot.HydrateVanillaKnife(warnIfMissing: true);
+            Y4NGZCompany.Contracts._Shared.ContractItemSfxHydrator.EnsureAll();
         }
     }
 }

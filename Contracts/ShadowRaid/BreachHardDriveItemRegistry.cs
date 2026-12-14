@@ -1,10 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
-using System.Security.Cryptography;
-using System.Text;
-using Unity.Netcode;
-using Unity.Netcode.Components;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
@@ -27,7 +22,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private static bool _registrationAttempted;
 
-        /// <summary>Half the centred mesh height plus clearance: what Item.verticalOffset lifts the root by at rest (#789).</summary>
+        /// <summary>Half the centred mesh height plus clearance: what Item.verticalOffset lifts the root by at rest.</summary>
         internal static float GroundVerticalOffset { get; private set; } = 0.12f;
 
         internal const int ScrapValue = 200;
@@ -93,16 +88,9 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private static GameObject BuildItemPrefab(GameObject visualPrefab)
         {
             GameObject root = ContractAssetLoader.CreateHiddenPrefabRoot(PrefabName);
-            SetTagSafe(root, "PhysicsProp");
-            root.layer = ResolvePropsLayer();
+            ContractItemPrefabBuilder.MarkAsProp(root);
 
-            NetworkObject networkObject = root.AddComponent<NetworkObject>();
-            networkObject.SynchronizeTransform = true;
-            networkObject.SceneMigrationSynchronization = true;
-            networkObject.SpawnWithObservers = true;
-            networkObject.DontDestroyWithOwner = true;
-            networkObject.AutoObjectParentSync = true;
-            AssignStableNetworkHash(networkObject);
+            ContractItemPrefabBuilder.AddNetworkObject(root, "Blacksite", PrefabName);
 
             Rigidbody body = root.AddComponent<Rigidbody>();
             body.isKinematic = false;
@@ -135,7 +123,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             visual.transform.localPosition = Vector3.zero;
             visual.transform.localRotation = Quaternion.identity;
             visual.transform.localScale = Vector3.one;
-            StripRuntimeComponents(visual);
+            ContractItemPrefabBuilder.StripRuntimeComponents(visual);
             NormalizeVisual(root.transform, visual);
 
             BoxCollider collider = CreatePickupCollider(root, visual);
@@ -173,6 +161,9 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             item.syncUseFunction = true;
             item.syncDiscardFunction = true;
             item.toolTips = Array.Empty<string>();
+            item.meshVariants ??= Array.Empty<Mesh>();
+            item.materialVariants ??= Array.Empty<Material>();
+            item.clinkAudios ??= Array.Empty<AudioClip>();
             item.verticalOffset = GroundVerticalOffset;
             item.floorYOffset = 0;
             item.allowDroppingAheadOfPlayer = true;
@@ -184,23 +175,21 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             return item;
         }
 
-        // #789: the mesh is centred on the pickup root, the way vanilla scrap is, and
-        // Item.verticalOffset lifts the root off the floor at rest. It used to sit entirely above
-        // the root (bottom face at +0.015 m), which put the whole drive a half-height above the
-        // hand anchor while held — the "floated" read — and the same offset above a soldier's
-        // carry anchor.
+        // The mesh is centred on the pickup root, the way vanilla scrap is, and Item.verticalOffset
+        // lifts the root off the floor at rest. Centring keeps the drive on the hand anchor while
+        // held and on a soldier's carry anchor, instead of a half-height above either.
         private static void NormalizeVisual(Transform root, GameObject visual)
         {
-            if (root == null || visual == null || !TryGetLocalRendererBounds(root, visual, out Bounds bounds))
+            if (root == null || visual == null || !ContractItemPrefabBuilder.TryGetLocalRendererBounds(root, visual, out Bounds bounds))
                 return;
 
             float max = Mathf.Max(bounds.size.x, bounds.size.y, bounds.size.z, 0.001f);
             visual.transform.localScale *= TargetMaxVisualDimension / max;
-            if (!TryGetLocalRendererBounds(root, visual, out bounds))
+            if (!ContractItemPrefabBuilder.TryGetLocalRendererBounds(root, visual, out bounds))
                 return;
 
             visual.transform.localPosition -= bounds.center;
-            if (!TryGetLocalRendererBounds(root, visual, out bounds))
+            if (!ContractItemPrefabBuilder.TryGetLocalRendererBounds(root, visual, out bounds))
                 return;
 
             GroundVerticalOffset = Mathf.Max(0.02f, bounds.extents.y + RestingFloorClearance);
@@ -211,15 +200,8 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private static BoxCollider CreatePickupCollider(GameObject root, GameObject visual)
         {
-            foreach (Collider existing in root.GetComponentsInChildren<Collider>(true))
-            {
-                if (existing != null)
-                    UnityEngine.Object.DestroyImmediate(existing);
-            }
-
-            BoxCollider collider = root.AddComponent<BoxCollider>();
-            collider.isTrigger = false;
-            if (TryGetLocalRendererBounds(root.transform, visual, out Bounds bounds))
+            BoxCollider collider = ContractItemPrefabBuilder.ReplaceCollidersWithPickupBox(root);
+            if (ContractItemPrefabBuilder.TryGetLocalRendererBounds(root.transform, visual, out Bounds bounds))
             {
                 collider.center = bounds.center;
                 collider.size = new Vector3(
@@ -233,158 +215,22 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                 collider.size = new Vector3(MinimumPickupWidth, MinimumPickupHeight, MinimumPickupDepth);
             }
 
-            collider.gameObject.layer = ResolvePropsLayer();
-            SetTagSafe(collider.gameObject, "PhysicsProp");
+            ContractItemPrefabBuilder.MarkAsProp(collider.gameObject);
             return collider;
         }
 
         private static void SetupScanNode(GameObject root, BoxCollider pickupCollider)
         {
-            var scanObject = new GameObject("ScanNode");
-            scanObject.transform.SetParent(root.transform, false);
-            scanObject.layer = ResolveLayer("ScanNode", 22);
-            scanObject.transform.localPosition = pickupCollider != null
-                ? pickupCollider.center + Vector3.up * 0.08f
-                : new Vector3(0f, 0.18f, 0f);
-
-            BoxCollider scanCollider = scanObject.AddComponent<BoxCollider>();
-            scanCollider.isTrigger = true;
-            scanCollider.size = pickupCollider != null
-                ? pickupCollider.size + new Vector3(0.08f, 0.08f, 0.08f)
-                : new Vector3(0.42f, 0.24f, 0.36f);
-
-            ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = ItemName;
-            scanNode.subText = "contract data";
-            scanNode.maxRange = 24;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 0;
-            scanNode.creatureScanID = -1;
+            ScanNodeProperties scanNode = ContractItemPrefabBuilder.AddPickupScanNode(
+                root,
+                pickupCollider,
+                upOffset: 0.08f,
+                fallbackPosition: new Vector3(0f, 0.18f, 0f),
+                sizePad: 0.08f,
+                fallbackSize: new Vector3(0.42f, 0.24f, 0.36f),
+                headerText: ItemName,
+                subText: "contract data");
             scanNode.scrapValue = ScrapValue;
-        }
-
-        private static bool TryGetLocalRendererBounds(Transform root, GameObject source, out Bounds bounds)
-        {
-            bounds = default;
-            if (root == null || source == null)
-                return false;
-
-            Renderer[] renderers = source.GetComponentsInChildren<Renderer>(true);
-            bool initialized = false;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (renderer == null)
-                    continue;
-
-                Bounds world = renderer.bounds;
-                Vector3 min = world.min;
-                Vector3 max = world.max;
-                Vector3[] corners =
-                {
-                    new Vector3(min.x, min.y, min.z),
-                    new Vector3(min.x, min.y, max.z),
-                    new Vector3(min.x, max.y, min.z),
-                    new Vector3(min.x, max.y, max.z),
-                    new Vector3(max.x, min.y, min.z),
-                    new Vector3(max.x, min.y, max.z),
-                    new Vector3(max.x, max.y, min.z),
-                    new Vector3(max.x, max.y, max.z),
-                };
-
-                for (int corner = 0; corner < corners.Length; corner++)
-                {
-                    Vector3 local = root.InverseTransformPoint(corners[corner]);
-                    if (!initialized)
-                    {
-                        bounds = new Bounds(local, Vector3.zero);
-                        initialized = true;
-                    }
-                    else
-                    {
-                        bounds.Encapsulate(local);
-                    }
-                }
-            }
-
-            return initialized;
-        }
-
-        private static void StripRuntimeComponents(GameObject root)
-        {
-            if (root == null)
-                return;
-
-            Component[] components = root.GetComponentsInChildren<Component>(true);
-            for (int i = 0; i < components.Length; i++)
-            {
-                Component component = components[i];
-                if (component == null || component is Transform || component is Renderer || component is MeshFilter)
-                    continue;
-
-                if (component is NetworkObject
-                    || component is NetworkBehaviour
-                    || component is NetworkTransform
-                    || component is Rigidbody
-                    || component is Collider
-                    || component is AudioSource
-                    || component is ScanNodeProperties)
-                {
-                    UnityEngine.Object.DestroyImmediate(component);
-                }
-            }
-        }
-
-        private static int ResolvePropsLayer()
-        {
-            return ResolveLayer("Props", ResolveLayer("InteractableObject", 6));
-        }
-
-        private static int ResolveLayer(string name, int fallback)
-        {
-            int layer = LayerMask.NameToLayer(name);
-            return layer >= 0 ? layer : fallback;
-        }
-
-        private static void SetTagSafe(GameObject obj, string tag)
-        {
-            if (obj == null)
-                return;
-
-            try
-            {
-                obj.tag = tag;
-            }
-            catch
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Blacksite] Tag '{tag}' was not available for {obj.name}.");
-            }
-        }
-
-        private static void AssignStableNetworkHash(NetworkObject networkObject)
-        {
-            if (networkObject == null)
-                return;
-
-            try
-            {
-                uint hash;
-                using (MD5 md5 = MD5.Create())
-                {
-                    byte[] bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(ContractsBootstrap.PLUGIN_GUID + ".Blacksite." + PrefabName));
-                    hash = BitConverter.ToUInt32(bytes, 0);
-                }
-
-                FieldInfo field = typeof(NetworkObject).GetField("GlobalObjectIdHash", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                    ?? typeof(NetworkObject).GetField("<GlobalObjectIdHash>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (field != null)
-                    field.SetValue(networkObject, hash);
-            }
-            catch (Exception e)
-            {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Blacksite] Failed to assign hard drive NetworkObject hash: {e.Message}");
-            }
         }
     }
 }

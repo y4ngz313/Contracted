@@ -68,6 +68,9 @@ namespace Y4NGZCompany.Escalations.Congregation
     /// applies every frame (<see cref="Advance"/>).</summary>
     internal static class SeraphimEyeAim
     {
+        internal static bool BeamVisible(double endsAt, double now) =>
+            endsAt > 0d && !double.IsInfinity(endsAt) && now < endsAt;
+
         /// <summary>The eye turns a quarter circle in half a second.</summary>
         internal const float MaxTurnDegreesPerSecond = 180f;
         /// <summary>Half-angle of the cone about the body's level facing that the gaze stays in, so the
@@ -89,7 +92,7 @@ namespace Y4NGZCompany.Escalations.Congregation
         internal const float TeleportSpeed = 80f;
         internal const float BlendInSeconds = 0.6f;
         /// <summary>The sidecar model looks along its root's -Z: its root yaw is the facing yaw plus
-        /// this. The legacy fullmesh faces +Z and takes no offset.</summary>
+        /// this.</summary>
         internal const float SidecarFacingYawDegrees = 180f;
         /// <summary>Main_eye's gaze (out of the pupil) in the bone's local space, measured from the
         /// sidecar bundle.</summary>

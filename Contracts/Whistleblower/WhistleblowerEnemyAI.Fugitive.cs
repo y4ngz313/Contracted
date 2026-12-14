@@ -9,7 +9,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
     {
         private const int AssessingState = 6; // Append: existing network state IDs stay stable.
         private float _assessmentUntil;
-        private float _nextFugitiveCheckAt;
+        private int _exitProbe;
+        private float _exitScore;
+        private Vector3 _exitPoint;
         private float _nextFugitiveSafetyAt;
         private int _fugitiveNodeCursor;
         private float _fugitiveProgressAt;
@@ -19,7 +21,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         private void UpdateAssessmentServer()
         {
-            StopAgent();
             if (agent != null)
                 agent.updateRotation = false;
             if (IsLivingInteriorPlayer(_combatTarget))
@@ -27,55 +28,75 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (Time.time < _assessmentUntil)
                 return;
             SwitchToBehaviourState(CorneredState);
-            _nextFugitiveCheckAt = 0f;
+            _exitProbe = 0;
             UpdateDefensiveServer();
         }
 
         private void UpdateDefensiveServer()
         {
-            if (agent != null)
-                agent.updateRotation = false;
-            StopAgent();
-            // Hold the strike's facing and target through recovery. Re-selecting the
-            // nearest player every frame twists a punch between two crew members.
             if (Time.time < _movementLockedUntil)
                 return;
-            _combatTarget = FindClosestLivingInteriorPlayer(transform.position, out float distance);
-            if (_combatTarget != null)
+            if (_escapesCompleted.Value >= MaxEscapes || agent == null || !agent.enabled || !agent.isOnNavMesh)
+            {
+                EnterCowerServer();
+                return;
+            }
+            if (_exitProbe == 0)
+            {
+                _combatTarget = FindClosestLivingInteriorPlayer(transform.position, out _);
+                _exitScore = float.MinValue;
+            }
+            if (IsLivingInteriorPlayer(_combatTarget))
                 FaceTarget(_combatTarget);
 
-            if (Time.time >= _nextFugitiveCheckAt)
+            // Spread the eight radial probes across frames. Only try nearby
+            // room nodes if all the short exits are obstructed.
+            Vector3 away = _combatTarget != null
+                ? transform.position - _combatTarget.transform.position : transform.forward;
+            away.y = 0f;
+            if (away.sqrMagnitude < 0.01f)
+                away = transform.forward;
+            away.Normalize();
+            int budget = 2;
+            while (_exitProbe < 8 && budget-- > 0)
+                ConsiderFugitiveExit(transform.position + Quaternion.Euler(0f, _exitProbe++ * 45f, 0f) * away * 6f,
+                    ref _exitScore, ref _exitPoint);
+            if (_exitProbe < 8)
+                return;
+
+            if (_exitScore == float.MinValue)
             {
-                _nextFugitiveCheckAt = Time.time + WhistleblowerFugitivePolicy.RouteRetrySeconds;
-                if (TryFindFugitiveExit(out Vector3 exit))
+                if (_exitProbe == 8)
                 {
-                    BeginQuietRetreatServer(_combatTarget);
-                    // The long, sliced search may take several frames. Start on the
-                    // checked local exit instead of its former blind 32 m fallback.
-                    _escapeDestination = exit;
-                    _fugitiveRetreat = true;
-                    _fugitiveProgressPosition = transform.position;
-                    _fugitiveProgressAt = Time.time;
-                    CommitFugitiveDestination();
+                    _exitProbe++;
+                    return;
+                }
+                GameObject[] nodes = RoundManager.Instance?.insideAINodes;
+                for (int i = 0; nodes != null && i < Mathf.Min(nodes.Length, 48) && budget > 0; i++)
+                {
+                    var node = nodes[_fugitiveNodeCursor++ % nodes.Length];
+                    if (node == null)
+                        continue;
+                    float distance = Vector3.Distance(transform.position, node.transform.position);
+                    if (distance < 4f || distance > 12f)
+                        continue;
+                    budget--;
+                    ConsiderFugitiveExit(node.transform.position, ref _exitScore, ref _exitPoint);
+                }
+                if (_exitScore == float.MinValue)
+                {
+                    EnterCowerServer();
                     return;
                 }
             }
 
-            if (_combatTarget == null)
-                return;
-            if (!_corneredTipShown)
-            {
-                _corneredTipShown = true;
-                ShowTipClientRpc(TipTitle, "His escape is blocked. Keep your distance.", true);
-            }
-            if (distance <= PunchRange && Time.time >= _nextPunchAt && HasClearPunchLine(_combatTarget))
-            {
-                BeginPunchServer(_combatTarget);
-                // Reassess after the entire strike/recovery rather than immediately
-                // replacing a punch with locomotion or a second action.
-                _nextFugitiveCheckAt = _movementLockedUntil;
-                _nextPunchAt = Mathf.Max(_nextPunchAt, _movementLockedUntil + 0.65f);
-            }
+            BeginQuietRetreatServer(_combatTarget);
+            _escapeDestination = _exitPoint;
+            _fugitiveRetreat = true;
+            _fugitiveProgressPosition = transform.position;
+            _fugitiveProgressAt = Time.time;
+            _nextFugitiveSafetyAt = 0f;
+            CommitFugitiveDestination();
         }
 
         private bool HasClearPunchLine(PlayerControllerB player)
@@ -87,40 +108,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 StartOfRound.Instance.collidersAndRoomMask, QueryTriggerInteraction.Ignore);
         }
 
-        private bool TryFindFugitiveExit(out Vector3 exit)
-        {
-            exit = transform.position;
-            if (agent == null || !agent.enabled || !agent.isOnNavMesh)
-                return false;
-            Vector3 away = _combatTarget != null
-                ? transform.position - _combatTarget.transform.position : transform.forward;
-            away.y = 0f;
-            if (away.sqrMagnitude < 0.01f)
-                away = transform.forward;
-            away.Normalize();
-            float best = float.MinValue;
-            // Eight local directions plus up to four nearby AI nodes. The node
-            // fallback finds bends that no radial sample can land inside. Scan and
-            // path budgets are bounded, and subsequent retries rotate the node scan.
-            for (int i = 0; i < 8; i++)
-                ConsiderFugitiveExit(transform.position + Quaternion.Euler(0f, i * 45f, 0f) * away * 6f,
-                    ref best, ref exit);
-            GameObject[] nodes = RoundManager.Instance?.insideAINodes;
-            int checkedNodes = 0;
-            for (int scanned = 0; nodes != null && scanned < Mathf.Min(nodes.Length, 48) && checkedNodes < 4; scanned++)
-            {
-                GameObject node = nodes[_fugitiveNodeCursor++ % nodes.Length];
-                if (node == null)
-                    continue;
-                float distance = Vector3.Distance(transform.position, node.transform.position);
-                if (distance < 4f || distance > 12f)
-                    continue;
-                checkedNodes++;
-                ConsiderFugitiveExit(node.transform.position, ref best, ref exit);
-            }
-            return best > float.MinValue;
-        }
-
         private void ConsiderFugitiveExit(Vector3 candidate, ref float best, ref Vector3 exit)
         {
             if (!NavMesh.SamplePosition(candidate, out NavMeshHit sampled, 0.75f, agent.areaMask)
@@ -128,8 +115,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 || !agent.CalculatePath(sampled.position, _fugitivePath)
                 || _fugitivePath.status != NavMeshPathStatus.PathComplete)
                 return;
-            float length = PathLength(_fugitivePath);
-            if (length < 4f || length > 12f || !FugitivePathClearsCrew(_fugitivePath))
+            var corners = _fugitivePath.corners;
+            float length = PathLength(corners);
+            if (length < 4f || length > 12f || !FugitivePathClearsCrew(corners))
                 return;
             float gain = _combatTarget != null
                 ? Vector3.Distance(sampled.position, _combatTarget.transform.position)
@@ -144,9 +132,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             exit = sampled.position;
         }
 
-        private bool FugitivePathClearsCrew(NavMeshPath path)
+        private bool FugitivePathClearsCrew(Vector3[] corners)
         {
-            Vector3[] corners = path.corners;
             if (corners.Length < 2)
                 return false;
             PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
@@ -195,21 +182,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             bool safe = agent != null && agent.enabled && agent.isOnNavMesh
                 && agent.CalculatePath(_escapeDestination, _fugitivePath)
                 && _fugitivePath.status == NavMeshPathStatus.PathComplete
-                && FugitivePathClearsCrew(_fugitivePath);
-            if (safe && !stuck)
-                return false;
-
-            // Stop first. The defensive state's slower, bounded route scan chooses
-            // another exit, so an intercepted runner does not plough into the crew
-            // for the whole route-retry interval.
-            _fugitiveRetreat = false;
-            _quietRetreat = false;
-            CancelEscapeSearch();
-            ResetBurstState();
-            StopAgent();
-            SwitchToBehaviourState(CorneredState);
-            ContractsBootstrap.Log?.LogInfo("[MoonContracts] Whistleblower escape blocked; holding defensively.");
-            return true;
+                && FugitivePathClearsCrew(_fugitivePath.corners);
+            return !safe || stuck;
         }
     }
 }

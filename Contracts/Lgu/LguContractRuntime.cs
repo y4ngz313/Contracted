@@ -27,8 +27,8 @@ namespace Y4NGZCompany.Contracts.Lgu
     /// </summary>
     internal static class LguContractRuntime
     {
-        /// <summary>Distance from an objective object before it counts as found. Matches the
-        /// Defuse case's own locate radius so "Locate" means the same thing on every card.</summary>
+        /// <summary>Distance from an objective object before it counts as found, so "Locate"
+        /// means the same short walk on every LGU card.</summary>
         private const float LocateDistanceMeters = 6f;
 
         /// <summary>Enemy LGU releases for an extermination contract, spelled as
@@ -54,8 +54,8 @@ namespace Y4NGZCompany.Contracts.Lgu
 
         private static ProgressFlags _flags;
 
-        // Per-client reading aids, deliberately not replicated - the same call Defuse (#688) and
-        // Pest Control (#672) made. A locate step is a note to the player holding the card, not
+        // Per-client reading aids, deliberately not replicated - the same call Pest Control
+        // (#672) made. A locate step is a note to the player holding the card, not
         // contract state, and none of them can stall completion: every one is implied by a later
         // step that is replicated.
         private static readonly bool[] Located = new bool[5];
@@ -64,11 +64,11 @@ namespace Y4NGZCompany.Contracts.Lgu
         // the pity timer's target read so the two can never name different rows.
         private static readonly string[] LocateKeys =
         {
-            "lgu.data.locate",
-            "lgu.extermination.locate",
-            "lgu.extraction.locate",
-            "lgu.exorcism.locate",
-            "lgu.defusal.locate",
+            LguContractObjectiveLines.DataLocateKey,
+            LguContractObjectiveLines.ExterminationLocateKey,
+            LguContractObjectiveLines.ExtractionLocateKey,
+            LguContractObjectiveLines.ExorcismLocateKey,
+            LguContractObjectiveLines.DefusalLocateKey,
         };
 
         private static string _demonName;
@@ -230,16 +230,7 @@ namespace Y4NGZCompany.Contracts.Lgu
             bool recovered = Has(ProgressFlags.DataRecovered);
             bool located = IsLocateRowComplete(LguContractObject.Laptop);
 
-            return new List<MoonContractObjective>
-            {
-                new MoonContractObjective("Locate the laptop", located ? 1 : 0, 1, key: LocateKeys[(int)LguContractObject.Laptop]),
-                // Both of the remaining steps complete on the same signal. LGU announces the
-                // login screen opening and the successful exit, and nothing in between: a
-                // correct password only activates a panel on the interacting player's own
-                // screen. Splitting them keeps the card readable without inventing a signal.
-                new MoonContractObjective("Log in to the laptop", recovered ? 1 : 0, 1, key: "lgu.data.login"),
-                new MoonContractObjective("Recover the survey database", recovered ? 1 : 0, 1, key: "lgu.data.recover"),
-            };
+            return LguContractObjectiveLines.DataRetrieval(located, recovered);
         }
 
         private static List<MoonContractObjective> GetExterminationObjectives()
@@ -247,24 +238,8 @@ namespace Y4NGZCompany.Contracts.Lgu
             bool destroyed = Has(ProgressFlags.NestDestroyed);
             bool located = IsLocateRowComplete(LguContractObject.Nest);
             int total = Mathf.Max(1, LategameUpgradesContractObjects.GetExterminationSpawnCount());
-            // Destroying the nest closes the cull as well. LGU lets a crew clean the nest
-            // whenever they like and a bug can be lost to a landmine, an eyeless dog or the
-            // day ending; without this the count could sit one short forever and the card
-            // would never reach its closing line.
-            int killed = destroyed ? total : Mathf.Min(_hoardingBugKills, total);
 
-            return new List<MoonContractObjective>
-            {
-                new MoonContractObjective("Locate the nest", located ? 1 : 0, 1, key: LocateKeys[(int)LguContractObject.Nest]),
-                // Explicit key: the running total is a volatile payload and must not read as a
-                // new objective on every kill (#520).
-                new MoonContractObjective(
-                    $"Exterminate the hoarding bugs ({killed}/{total})",
-                    killed,
-                    total,
-                    key: "lgu.extermination.cull"),
-                new MoonContractObjective("Destroy the nest", destroyed ? 1 : 0, 1, key: "lgu.extermination.destroy"),
-            };
+            return LguContractObjectiveLines.Extermination(located, _hoardingBugKills, total, destroyed);
         }
 
         private static List<MoonContractObjective> GetExtractionObjectives()
@@ -272,12 +247,7 @@ namespace Y4NGZCompany.Contracts.Lgu
             bool healed = Has(ProgressFlags.ScavengerHealed);
             bool located = IsLocateRowComplete(LguContractObject.Scavenger);
 
-            return new List<MoonContractObjective>
-            {
-                new MoonContractObjective("Locate the scavenger", located ? 1 : 0, 1, key: LocateKeys[(int)LguContractObject.Scavenger]),
-                new MoonContractObjective("Treat the scavenger with a medkit", healed ? 1 : 0, 1, key: "lgu.extraction.treat"),
-                new MoonContractObjective("Carry the scavenger to the ship", _scavengerDelivered ? 1 : 0, 1, key: "lgu.extraction.carry"),
-            };
+            return LguContractObjectiveLines.Extraction(located, healed, _scavengerDelivered);
         }
 
         private static List<MoonContractObjective> GetExorcismObjectives()
@@ -289,28 +259,7 @@ namespace Y4NGZCompany.Contracts.Lgu
                 ? total
                 : _ritualRemaining < 0 ? 0 : Mathf.Clamp(total - _ritualRemaining, 0, total);
 
-            return new List<MoonContractObjective>
-            {
-                new MoonContractObjective("Locate the pentagram", located ? 1 : 0, 1, key: LocateKeys[(int)LguContractObject.Pentagram]),
-                // Completes on the ritual, not on the label. The demon's name comes from an
-                // optional reflected member, and a status line that waits for it would let one
-                // unresolved field stop the whole card from ever closing; the Defuse case's
-                // timer line settles the same way. The text still says UNKNOWN until it is read.
-                new MoonContractObjective(
-                    "DEMON · " + (string.IsNullOrEmpty(_demonName) ? "UNKNOWN" : _demonName.ToUpperInvariant()),
-                    _ritualComplete ? 1 : 0,
-                    1,
-                    kind: MoonContractObjectiveKind.Status,
-                    key: "lgu.exorcism.demon"),
-                // A wrong item calls ghost girls onto the crew, so the failure is lethal.
-                new MoonContractObjective(
-                    $"Place the ritual items ({placed}/{total})",
-                    placed,
-                    total,
-                    failed,
-                    key: "lgu.exorcism.ritual",
-                    lethal: failed),
-            };
+            return LguContractObjectiveLines.Exorcism(located, _demonName, _ritualComplete, placed, total, failed);
         }
 
         private static List<MoonContractObjective> GetDefusalObjectives()
@@ -322,52 +271,22 @@ namespace Y4NGZCompany.Contracts.Lgu
                 ? total
                 : _wiresRemaining < 0 ? 0 : Mathf.Clamp(total - _wiresRemaining, 0, total);
 
-            return new List<MoonContractObjective>
-            {
-                new MoonContractObjective("Locate the device", located ? 1 : 0, 1, key: LocateKeys[(int)LguContractObject.Device]),
-                // Both status lines close on the outcome rather than on their own label, so an
-                // unresolved optional member costs the detail and never the completion.
-                new MoonContractObjective(
-                    "SERIAL · " + (string.IsNullOrEmpty(_deviceSerial) ? "PENDING" : _deviceSerial.ToUpperInvariant()),
-                    _wiresComplete ? 1 : 0,
-                    1,
-                    kind: MoonContractObjectiveKind.Status,
-                    key: "lgu.defusal.serial"),
-                // The deadline is never failed on its own: a detonation is one event and the
-                // wire line below carries it, lethal tier and all. Marking it twice would put
-                // two failures on the card for one bomb.
-                new MoonContractObjective(
-                    BuildDeadlineText(detonated),
-                    _wiresComplete ? 1 : 0,
-                    1,
-                    kind: MoonContractObjectiveKind.Status,
-                    key: "lgu.defusal.timer"),
-                new MoonContractObjective(
-                    $"Cut the wires ({cut}/{total})",
-                    cut,
-                    total,
-                    detonated,
-                    key: "lgu.defusal.wires",
-                    lethal: detonated),
-            };
+            return LguContractObjectiveLines.Defusal(
+                located, _deviceSerial, BuildDetonationText(detonated), _wiresComplete, cut, total, detonated);
         }
 
-        /// <summary>The device's own countdown, mirroring the Defuse case's wording for the two
-        /// states where a number would be a lie.</summary>
-        private static string BuildDeadlineText(bool detonated)
+        /// <summary>The device's own countdown (<see cref="LguContractObjectiveLines.DetonationText"/>).
+        /// The device is looked up only while the clock can still run.</summary>
+        private static string BuildDetonationText(bool detonated)
         {
-            if (detonated)
-                return "DEADLINE · DEVICE LOST";
-            if (_wiresComplete)
-                return "DEADLINE · SUSPENDED";
+            float seconds = -1f;
+            if (!detonated && !_wiresComplete)
+            {
+                Component device = LategameUpgradesContractObjects.FindActiveObject(LguContractObject.Device);
+                seconds = LategameUpgradesContractObjects.GetBombTimerSeconds(device);
+            }
 
-            Component device = LategameUpgradesContractObjects.FindActiveObject(LguContractObject.Device);
-            float seconds = LategameUpgradesContractObjects.GetBombTimerSeconds(device);
-            if (seconds < 0f)
-                return "DEADLINE · --:--";
-
-            int whole = Mathf.Max(0, Mathf.FloorToInt(seconds));
-            return $"DEADLINE · {whole / 60:00}:{whole % 60:00}";
+            return LguContractObjectiveLines.DetonationText(detonated, _wiresComplete, seconds);
         }
 
         /// <summary>
@@ -689,18 +608,20 @@ namespace Y4NGZCompany.Contracts.Lgu
         private static Component TrackLocate(LguContractObject kind)
         {
             Component target = LategameUpgradesContractObjects.FindActiveObject(kind);
-            if (target == null || Located[(int)kind])
+            int slot = (int)kind;
+            MoonContractType current = MoonContractState.GetCurrentContract();
+            if (MoonContractLguBridge.IsLguBacked(current) && MoonContractState.IsContractSlotLocated(current, slot))
+                Located[slot] = true;
+
+            if (target == null || Located[slot])
                 return target;
 
-            PlayerControllerB player = GameNetworkManager.Instance != null
-                ? GameNetworkManager.Instance.localPlayerController
-                : null;
-            if (player == null || player.isPlayerDead || !player.isPlayerControlled)
-                return target;
-
-            Vector3 offset = player.transform.position - target.transform.position;
-            if (offset.sqrMagnitude <= LocateDistanceMeters * LocateDistanceMeters)
-                Located[(int)kind] = true;
+            if (ContractObjectiveLocateSight.CheckComponent(target))
+            {
+                Located[slot] = true;
+                if (MoonContractLguBridge.IsLguBacked(current))
+                    MoonContractState.ReportContractSlotLocated(current, slot);
+            }
 
             return target;
         }

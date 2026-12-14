@@ -1,10 +1,11 @@
 using System;
-using System.Globalization;
 
 using Unity.Netcode;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Interop;
+using Y4NGZCore.Modules.Quota;
 namespace Y4NGZCompany.Contracts._Shared
 {
     internal static class QuotaOverhaulRules
@@ -33,15 +34,35 @@ namespace Y4NGZCompany.Contracts._Shared
         /// </summary>
         public static System.Func<float, float> DeathPenaltyFractionModifier = null;
 
-        internal static bool IsEnabled
+        /// <summary>
+        /// The host's quota verdict, read live: <c>[Quota] Enabled</c>, and whether the QuotaOverhaul mod is
+        /// loaded beside it. With QuotaOverhaul loaded and Enabled on, Contracted's quota math is off and its
+        /// performance report stays; the first such answer in a game process logs one Info line. Only host
+        /// paths ask: a client takes the verdict from the host's round-end report.
+        /// </summary>
+        internal static QuotaOwnership Ownership
         {
-            get { return ContractsBootstrap.QuotaOverhaulEnabled == null || ContractsBootstrap.QuotaOverhaulEnabled.Value; }
+            get
+            {
+                bool enabled = ContractsBootstrap.QuotaOverhaulEnabled == null || ContractsBootstrap.QuotaOverhaulEnabled.Value;
+                QuotaOwnership ownership = QuotaMathOwnership.Decide(
+                    enabled,
+                    enabled && PluginPresence.IsLoaded(QuotaMathOwnership.QuotaOverhaulGuid, ContractsBootstrap.Log));
+                if (QuotaMathOwnership.ShouldLogYield(ownership))
+                {
+                    PluginPresence.TryGetVersion(QuotaMathOwnership.QuotaOverhaulGuid, out string name, out Version version);
+                    ContractsBootstrap.Log?.LogInfo(
+                        QuotaMathOwnership.YieldNotice(name ?? "QuotaOverhaul", version?.ToString() ?? "unknown"));
+                }
+
+                return ownership;
+            }
         }
 
         /// <summary>
         /// True when this machine owns quota decisions: the host of a live session, or any
         /// machine with no live session at all (solo save load before the session is listening,
-        /// and the offline regression harness, both of which must behave exactly as before).
+        /// and the offline regression harness, both of which behave as the host does).
         /// Mirrors <c>ContractProgressionNetwork.BroadcastServer</c>'s "no live session" branch.
         /// </summary>
         internal static bool IsServerRuntime()
@@ -54,7 +75,7 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// Single choke point for every quota-target write (#517). A quota of $0 reads as
+        /// Single choke point for every quota-target write. A quota of $0 reads as
         /// already fulfilled to vanilla (<c>timeUntilDeadline</c> checks against $0 sold), so
         /// the target is floored at $1; a lower attempt is logged as a warning.
         /// </summary>
@@ -72,7 +93,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>
         /// Client-side apply for a quota the host authored. Never touches the save file:
-        /// a client's <c>currentSaveFileName</c> is its own solo slot (#424).
+        /// a client's <c>currentSaveFileName</c> is its own solo slot.
         /// </summary>
         internal static void ApplyReplicatedQuota(int quota, string reason)
         {
@@ -105,7 +126,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal static void EnsureSaveStateLoaded(StartOfRound start)
         {
-            if (!IsEnabled || start == null || start.isChallengeFile)
+            if (start == null || start.isChallengeFile)
                 return;
 
             var time = TimeOfDay.Instance;
@@ -114,7 +135,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
             if (!IsServerRuntime())
             {
-                // #424: a client's currentSaveFileName is its own solo save slot, so neither
+                // A client's currentSaveFileName is its own solo save slot, so neither
                 // reading run state from it nor writing into it means anything here. The host's
                 // quota reaches this machine through vanilla's OnPlayerConnectedClientRpc and
                 // through QuotaSyncNetwork. Drop any state left over from a previous session
@@ -122,6 +143,14 @@ namespace Y4NGZCompany.Contracts._Shared
                 ResetLocalState();
                 ContractsBootstrap.Log?.LogDebug(
                     "[MoonContracts] Quota overhaul save state skipped on client; host quota is authoritative.");
+                return;
+            }
+
+            QuotaOwnership ownership = Ownership;
+            if (!ownership.MathOn)
+            {
+                if (ownership.Yielded)
+                    ForgetSavedBaseQuota();
                 return;
             }
 
@@ -153,6 +182,11 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
+        internal static void ResetSessionState()
+        {
+            ResetLocalState();
+        }
+
         private static void ResetLocalState()
         {
             _baseQuota = 0;
@@ -162,18 +196,36 @@ namespace Y4NGZCompany.Contracts._Shared
             _pendingRolloverQuota = 0;
         }
 
-        internal static void InitializeNewRun(StartOfRound start, string reason)
+        // While QuotaOverhaul owns the quota Contracted saves no base quota, so a saved one goes stale. Deleting
+        // it means a later load without QuotaOverhaul infers the base from the quota the save holds, rather than
+        // rolling the quota back to the stale base at the next rollover.
+        private static void ForgetSavedBaseQuota()
         {
-            if (!IsEnabled || start == null || start.isChallengeFile)
+            ResetLocalState();
+            string saveName = GetSaveName();
+            if (string.IsNullOrWhiteSpace(saveName) || !ES3.KeyExists(BaseQuotaKey, saveName))
                 return;
 
-            // Host-authoritative (#424). StartOfRound.ResetShip runs on every machine, so
+            ES3.DeleteKey(BaseQuotaKey, saveName);
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.Quota] Dropped Contracted's saved base quota from {saveName}: QuotaOverhaul owns the quota, so a later round without it starts from the quota the save holds.");
+        }
+
+        internal static void InitializeNewRun(StartOfRound start, string reason)
+        {
+            if (start == null || start.isChallengeFile)
+                return;
+
+            // Host-authoritative. StartOfRound.ResetShip runs on every machine, so
             // without this gate a client would rewrite its own quota and solo save file.
             if (!IsServerRuntime())
             {
                 ResetLocalState();
                 return;
             }
+
+            if (!Ownership.MathOn)
+                return;
 
             var time = TimeOfDay.Instance;
             if (time == null)
@@ -198,9 +250,17 @@ namespace Y4NGZCompany.Contracts._Shared
             RecordCurrentPlayerCountForFirstQuota(GetCurrentTotalPlayers(StartOfRound.Instance), "current player count");
         }
 
+        internal static int CalculateFirstQuotaTargetAfterPlayerCountChange(
+            int currentProfitQuota,
+            int previousBase,
+            int newBase)
+        {
+            return QuotaMathOwnership.FirstQuotaTargetAfterPlayerCountChange(currentProfitQuota, previousBase, newBase);
+        }
+
         internal static void RecordCurrentPlayerCountForFirstQuota(int playerCount, string reason)
         {
-            if (!IsEnabled || !IsServerRuntime())
+            if (!IsServerRuntime() || !Ownership.MathOn)
                 return;
 
             var start = StartOfRound.Instance;
@@ -212,15 +272,22 @@ namespace Y4NGZCompany.Contracts._Shared
             if (totalPlayers <= _recordPlayersThisQuota && _hasBaseQuota)
                 return;
 
+            int previousBase = _hasBaseQuota
+                ? _baseQuota
+                : CalculateFirstQuotaPlayerScaledBase(Mathf.Max(1, _recordPlayersThisQuota));
             _recordPlayersThisQuota = totalPlayers;
-            _baseQuota = CalculateFirstQuotaPlayerScaledBase(_recordPlayersThisQuota);
+            int newBase = CalculateFirstQuotaPlayerScaledBase(_recordPlayersThisQuota);
+            _baseQuota = newBase;
             _hasBaseQuota = true;
 
-            ApplyQuotaToTime(time, _baseQuota);
+            // Preserve contract cuts, penalties, hazard pay, and crew-loss adjustments already
+            // applied to profitQuota during quota 1 by applying only the base scaling delta.
+            int adjustedQuota = CalculateFirstQuotaTargetAfterPlayerCountChange(time.profitQuota, previousBase, newBase);
+            ApplyQuotaToTime(time, adjustedQuota);
             SaveAllQuotaState(time);
 
             ContractsBootstrap.Log?.LogInfo(
-                $"[MoonContracts] Updated first quota to ${_baseQuota} for {_recordPlayersThisQuota} player(s) ({reason}).");
+                $"[MoonContracts] Updated first quota to ${time.profitQuota} (base ${_baseQuota}) for {_recordPlayersThisQuota} player(s) ({reason}).");
         }
 
         internal static void RecordCurrentPlayerCountForMoon()
@@ -230,7 +297,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal static void RecordCurrentPlayerCountForMoon(int playerCount)
         {
-            if (!IsEnabled || !IsServerRuntime())
+            if (!IsServerRuntime() || !Ownership.MathOn)
                 return;
 
             int totalPlayers = Mathf.Max(1, playerCount);
@@ -241,66 +308,54 @@ namespace Y4NGZCompany.Contracts._Shared
             SaveInt(MoonPlayerCountKey, _recordPlayersThisMoon);
         }
 
-        internal static int ApplyNextBaseQuotaAfterCompletion(TimeOfDay time)
-        {
-            if (!IsEnabled || time == null || !IsServerRuntime())
-                return time != null ? Mathf.Max(0, time.profitQuota) : 0;
-
-            EnsureBaseQuota(time);
-
-            int percent = Mathf.Max(0, ContractsBootstrap.QuotaBaseIncreasePercent?.Value ?? 25);
-            float multiplier = 1f + percent / 100f;
-            _baseQuota = Mathf.Max(1, Mathf.CeilToInt(_baseQuota * multiplier));
-            _hasBaseQuota = true;
-            _recordPlayersThisQuota = Mathf.Max(1, GetCurrentTotalPlayers(StartOfRound.Instance));
-            _recordPlayersThisMoon = _recordPlayersThisQuota;
-
-            SaveAllQuotaState(time);
-            return _baseQuota;
-        }
-
         internal static void PrepareNextBaseQuotaAfterCompletion(TimeOfDay time)
         {
             // A client must never stage a rollover quota: the host stages it, rewrites the
             // wire value in SyncNewProfitQuotaClientRpc, and the client applies what arrives.
             // Gating here keeps _pendingRolloverQuota provably 0 on clients rather than
-            // accidentally 0, so OverrideSyncedRolloverQuota can never fire client-side.
-            if (!IsEnabled || time == null || !IsServerRuntime())
+            // accidentally 0, so OverrideSyncedRolloverQuota can never fire client-side. It only
+            // computes, because another mod's prefix can still skip the original after this one;
+            // ApplyPreparedRolloverQuota commits.
+            if (time == null || !IsServerRuntime() || !Ownership.MathOn)
             {
                 _pendingRolloverQuota = 0;
                 return;
             }
 
-            _pendingRolloverQuota = ApplyNextBaseQuotaAfterCompletion(time);
+            _pendingRolloverQuota = NextBaseQuota(CurrentBaseQuota(time));
         }
 
         internal static void OverrideSyncedRolloverQuota(ref int newProfitQuota)
         {
-            if (!IsEnabled || _pendingRolloverQuota <= 0)
+            if (_pendingRolloverQuota <= 0 || !Ownership.MathOn)
                 return;
 
             newProfitQuota = _pendingRolloverQuota;
         }
 
-        internal static void ApplyPreparedRolloverQuota(TimeOfDay time)
+        internal static void ApplyPreparedRolloverQuota(TimeOfDay time, int timesFulfilledBefore)
         {
-            if (!IsEnabled || time == null || _pendingRolloverQuota <= 0 || !IsServerRuntime())
+            int pending = _pendingRolloverQuota;
+            _pendingRolloverQuota = 0;
+            if (time == null || pending <= 0 || !IsServerRuntime() || !Ownership.MathOn)
                 return;
 
-            ApplyQuotaToTime(time, _pendingRolloverQuota);
+            if (!QuotaRolloverCheck.QuotaAdvanced(timesFulfilledBefore, time.timesFulfilledQuota))
+                return;
+
+            _baseQuota = pending;
+            _hasBaseQuota = true;
+            _recordPlayersThisQuota = Mathf.Max(1, GetCurrentTotalPlayers(StartOfRound.Instance));
+            _recordPlayersThisMoon = _recordPlayersThisQuota;
+            ApplyQuotaToTime(time, pending);
             SaveAllQuotaState(time);
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts] Quota overhaul rolled base quota to ${_pendingRolloverQuota}.");
-            _pendingRolloverQuota = 0;
+            ContractsBootstrap.Log?.LogInfo($"[MoonContracts] Quota overhaul rolled base quota to ${pending}.");
         }
 
-        internal static float CalculateDeathPenaltyFraction(int playersDead, int bodiesInsured)
-        {
-            return CalculateDeathPenaltyFraction(playersDead, bodiesInsured, _recordPlayersThisMoon);
-        }
-
+        // The caller gates on the round's ownership stamp.
         internal static float CalculateDeathPenaltyFraction(int playersDead, int bodiesInsured, int recordedPlayers)
         {
-            if (!IsEnabled || ContractsBootstrap.QuotaDeathPenaltyEnabled != null && !ContractsBootstrap.QuotaDeathPenaltyEnabled.Value)
+            if (ContractsBootstrap.QuotaDeathPenaltyEnabled != null && !ContractsBootstrap.QuotaDeathPenaltyEnabled.Value)
                 return 0f;
 
             int dead = Mathf.Max(0, playersDead);
@@ -349,59 +404,46 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
-        internal static bool TryGetHazardPayPercentForCurrentMoon(out int percent, out string weatherName)
+        // The caller gates on HazardPayRule.Pays.
+        internal static bool TryGetHazardPayPercent(SelectableLevel level, out int percent, out string weatherName)
         {
             percent = 0;
             weatherName = string.Empty;
-
-            var start = StartOfRound.Instance;
-            if (!IsEnabled || start == null || start.currentLevel == null)
+            if (level == null || level.currentWeather == LevelWeatherType.None)
                 return false;
 
-            LevelWeatherType weather = start.currentLevel.currentWeather;
-            if (weather == LevelWeatherType.None)
-                return false;
-
-            string actualName = weather.ToString();
-            string config = ContractsBootstrap.QuotaHazardPayPercentByWeather?.Value ?? DefaultHazardPayPercentByWeather;
-            foreach (string entry in config.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                int separator = entry.IndexOf('=');
-                if (separator <= 0 || separator >= entry.Length - 1)
-                    continue;
-
-                string key = entry.Substring(0, separator).Trim();
-                string rawValue = entry.Substring(separator + 1).Trim();
-                if (!WeatherMatches(actualName, key))
-                    continue;
-
-                if (!int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
-                    continue;
-
-                percent = Mathf.Clamp(parsed, 0, 100);
-                weatherName = key;
-                return percent > 0;
-            }
-
-            return false;
+            return HazardPayRule.TryGetPercent(
+                ContractsBootstrap.QuotaHazardPayPercentByWeather?.Value ?? DefaultHazardPayPercentByWeather,
+                level.currentWeather.ToString(), out percent, out weatherName);
         }
 
-        private static void EnsureBaseQuota(TimeOfDay time)
+        // The base quota the next rollover raises, read without writing: the settled base, else
+        // the save's, else the current target (the value the first rollover of a save settles on).
+        private static int CurrentBaseQuota(TimeOfDay time)
         {
             if (_hasBaseQuota)
-                return;
+                return _baseQuota;
 
-            LoadSavedState(time);
-            if (_hasBaseQuota)
-                return;
+            string saveName = GetSaveName();
+            if (!string.IsNullOrWhiteSpace(saveName) && ES3.KeyExists(BaseQuotaKey, saveName))
+                return Mathf.Max(1, ES3.Load(BaseQuotaKey, saveName, time.profitQuota));
 
-            _baseQuota = Mathf.Max(1, time != null ? time.profitQuota : ContractsBootstrap.QuotaStartingQuota?.Value ?? 200);
-            _hasBaseQuota = true;
-            SaveBaseQuota(_baseQuota);
+            return Mathf.Max(1, time.profitQuota);
+        }
+
+        private static int NextBaseQuota(int baseQuota)
+        {
+            int percent = Mathf.Max(0, ContractsBootstrap.QuotaBaseIncreasePercent?.Value ?? 25);
+            float multiplier = 1f + percent / 100f;
+            return Mathf.Max(1, Mathf.CeilToInt(baseQuota * multiplier));
         }
 
         private static void LoadSavedState(TimeOfDay time)
         {
+            // Clear any previous lobby/save's static state first so a fresh save never inherits
+            // the old save's _baseQuota or record player counts when keys are absent.
+            ResetLocalState();
+
             string saveName = GetSaveName();
             if (string.IsNullOrWhiteSpace(saveName))
                 return;
@@ -414,10 +456,10 @@ namespace Y4NGZCompany.Contracts._Shared
 
             _recordPlayersThisQuota = Mathf.Max(
                 0,
-                ES3.Load(FirstQuotaPlayerCountKey, saveName, _recordPlayersThisQuota));
+                ES3.Load(FirstQuotaPlayerCountKey, saveName, 0));
             _recordPlayersThisMoon = Mathf.Max(
                 _recordPlayersThisQuota,
-                ES3.Load(MoonPlayerCountKey, saveName, _recordPlayersThisMoon));
+                ES3.Load(MoonPlayerCountKey, saveName, 0));
         }
 
         private static void ApplyQuotaToTime(TimeOfDay time, int quota)
@@ -453,7 +495,7 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static void SaveInt(string key, int value)
         {
-            // The single cheapest stop to all save pollution (#424): on a client
+            // The single cheapest stop to all save pollution: on a client
             // GetSaveName() resolves to that player's own solo save slot, and the vanilla
             // "ProfitQuota" key written below is read straight back by StartOfRound when
             // they next load that solo game.
@@ -477,31 +519,6 @@ namespace Y4NGZCompany.Contracts._Shared
         private static int GetCurrentTotalPlayers(StartOfRound start)
         {
             return start != null ? Mathf.Max(1, start.connectedPlayersAmount + 1) : 1;
-        }
-
-        private static bool WeatherMatches(string actualName, string configuredName)
-        {
-            string actual = NormalizeWeather(actualName);
-            string configured = NormalizeWeather(configuredName);
-            if (string.IsNullOrWhiteSpace(actual) || string.IsNullOrWhiteSpace(configured))
-                return false;
-
-            return actual == configured
-                || actual.Contains(configured)
-                || configured.Contains(actual)
-                || actual == "eclipsed" && configured == "eclipse";
-        }
-
-        private static string NormalizeWeather(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-                return string.Empty;
-
-            return value.Trim()
-                .ToLowerInvariant()
-                .Replace(" ", string.Empty)
-                .Replace("-", string.Empty)
-                .Replace("_", string.Empty);
         }
     }
 }

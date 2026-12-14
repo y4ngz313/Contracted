@@ -48,8 +48,15 @@ namespace Y4NGZCompany.Contracts._Shared
         internal float Glow { get; private set; }
         /// <summary>The glow comes from a failed row, so it takes the danger colour.</summary>
         internal bool GlowIsFailure { get; private set; }
-        /// <summary>A completion transition was observed on this poll, not a glow frame.</summary>
-        internal bool CompletedThisObserve => _tracker.CompletedThisObserve;
+        /// <summary>#1684. The step sound this poll plays (see <see cref="ContractHudRowFeedbackTracker.StepCueThisObserve"/>).</summary>
+        internal ContractHudStepCue StepCueThisObserve => _tracker.StepCueThisObserve;
+
+        /// <summary>
+        /// #1684. The Minimal card draws no frame, so a failed row's own text carries the failure glow: across the
+        /// glow envelope it blends toward the danger colour, or toward white where it is already drawn in danger (a
+        /// failed row is red the moment it fails). The restore pass returns the generated colours exactly.
+        /// </summary>
+        internal bool FailureFlash { get; set; }
 
         internal ContractHudRowCueRenderer(TMP_Text text)
         {
@@ -270,6 +277,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 return;
 
             Color32 white = ContractUiTheme.White;
+            Color32 danger = ContractUiTheme.Danger;
             for (int s = 0; s < _spans.Count; s++)
             {
                 RowSpan span = _spans[s];
@@ -279,7 +287,10 @@ namespace Y4NGZCompany.Contracts._Shared
                 float word = ContractHudRowFeedback.WordModulation(now, row.WordAt, ContractHudWordPulse.IsActive(row.Key, now));
                 float roll = ContractHudRowFeedback.RollProgress(now - row.RollAt);
                 bool rolling = roll < 1f;
-                if (!sweeping && word == 0f && !rolling)
+                float flash = FailureFlash && row.Cue == ContractHudRowCue.Fail
+                    ? ContractHudRowFeedback.GlowLevel(now - row.GlowAt) * ContractHudRowFeedback.GlowStrength
+                    : 0f;
+                if (!sweeping && word == 0f && !rolling && !(flash > 0f))
                     continue;
 
                 int end = Mathf.Min(span.End, count);
@@ -298,10 +309,12 @@ namespace Y4NGZCompany.Contracts._Shared
                     bool inRoll = rolling
                         && ((row.RollComplete && i >= span.NumeratorStart && i < span.NumeratorEnd)
                             || (row.RollTotal && i >= span.DenominatorStart && i < span.DenominatorEnd));
-                    if (!sweeping && !inWord && !inRoll)
+                    if (!sweeping && !inWord && !inRoll && !(flash > 0f))
                         continue;
 
                     int vertex = chars[i].vertexIndex;
+                    // Judged on the generated ink, before this pass's other cues touch it.
+                    Color32 flashTarget = SameInk(chars[i].color, danger) ? white : danger;
                     Color32[] colors = meshes[chars[i].materialReferenceIndex].colors32;
                     Vector3[] vertices = meshes[chars[i].materialReferenceIndex].vertices;
                     for (int k = 0; k < 4; k++)
@@ -317,6 +330,8 @@ namespace Y4NGZCompany.Contracts._Shared
                             if (weight > 0f)
                                 color = Toward(color, white, weight * ContractHudRowFeedback.SweepStrength);
                         }
+                        if (flash > 0f)
+                            color = Toward(color, flashTarget, flash);
                         if (inRoll)
                         {
                             color.a = (byte)(color.a * roll);
@@ -343,6 +358,10 @@ namespace Y4NGZCompany.Contracts._Shared
             colors[vertex + 2] = chars[i].vertex_TR.color;
             colors[vertex + 3] = chars[i].vertex_BR.color;
         }
+
+        // A tag's ink reaches the vertices through a hex round trip, so a channel may sit one step off the palette colour.
+        private static bool SameInk(Color32 a, Color32 b)
+            => Mathf.Abs(a.r - b.r) <= 2 && Mathf.Abs(a.g - b.g) <= 2 && Mathf.Abs(a.b - b.b) <= 2;
 
         private static void MeasureRow(TMP_CharacterInfo[] chars, int start, int end, out float xMin, out float width)
         {

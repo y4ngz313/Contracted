@@ -9,8 +9,8 @@ namespace Y4NGZCompany.Contracts.Payload
 {
     /// <summary>
     /// Static runtime driver for the Payload Haul contract (docs/PAYLOAD_CONTRACT_HANDOFF.md §6).
-    /// Mirrors <see cref="DefuseContract"/>: a server-gated one-shot spawn of the caged containment
-    /// cart deep in the interior, plus the objective HUD state (reach → haul → magnetize).
+    /// A server-gated one-shot spawn of the caged containment cart deep in the interior, plus
+    /// the objective HUD state (reach → haul → magnetize).
     /// </summary>
     internal static class PayloadContract
     {
@@ -19,6 +19,7 @@ namespace Y4NGZCompany.Contracts.Payload
         // #1305 C1 (D6): host latch, one spawn attempt per round; a failed attempt is not retried and
         // the round has no cart.
         private static bool _spawnAttempted;
+        private static float _placementStartedAt = -1f;
         private static PayloadCartPlacement _placement;
         private static bool _delivered;
         private static bool _failed;
@@ -49,6 +50,8 @@ namespace Y4NGZCompany.Contracts.Payload
         internal static PayloadCartController ActiveCart { get; private set; }
         /// <summary>#1305 C1 (D6): host truth that the round's cart has network-spawned; the Blacksite gate waits on it.</summary>
         internal static bool CartSpawned { get; private set; }
+        /// <summary>Host: the round's cart was placed by a scan for a round without a Blacksite raid.</summary>
+        internal static bool CartPlacedWithoutRaid => _placement != null && _placement.Mode == PayloadCartPlacer.ModeFree;
 
         internal static bool TryGetBlacksiteRetrievalTarget(
             out BlacksiteRetrievalTargetPose target)
@@ -66,9 +69,17 @@ namespace Y4NGZCompany.Contracts.Payload
                 out target);
         }
 
-        internal static void ResetRunState()
+        internal static void ResetRunState(bool deferEntityTeardown = false)
         {
+            // During ShipLeave's deferred pass the contract card is still fading out and polling
+            // GetObjectives() until EndOfGameClientRpc hides it. Keep the round's completion/progress
+            // latches intact through takeoff so the HUD does not flash 0/1 or log #880 regressions;
+            // the non-deferred pass at EndOfGameClientRpc / SetShipReadyToLand / Disconnect clears all.
+            if (deferEntityTeardown)
+                return;
+
             _spawnAttempted = false;
+            _placementStartedAt = -1f;
             CartSpawned = false;
             _delivered = false;
             _failed = false;
@@ -206,18 +217,24 @@ namespace Y4NGZCompany.Contracts.Payload
             if (round == null || start == null || !IsServerRuntime() || !start.shipHasLanded || start.inShipPhase || start.shipIsLeaving)
                 return;
 
-            // A missing prefab used to retry (and warn) every frame; with the scan below being
-            // physics-heavy that would also rescan every frame, so it spends the round's one attempt.
+            // A missing prefab withdraws the round cleanly to Salvage instead of leaving an
+            // uncompletable Payload contract assigned.
             if (ContractAssetLoader.PayloadCartPrefab == null)
             {
-                ContractsBootstrap.Log?.LogError("[MoonContracts.Payload] PayloadCart prefab unavailable (not yet built into lgucontracts.bundle); the cart cannot spawn this round.");
+                ContractsBootstrap.Log?.LogError($"[MoonContracts.Payload] PayloadCart prefab unavailable on {MoonContractState.GetLevelDebugName(start.currentLevel)}; withdrawing to Salvage; check that lgucontracts.bundle matches this Contracted version.");
                 _spawnAttempted = true;
+                WithdrawUnsupportedRound("PayloadCart prefab unavailable");
                 return;
             }
 
-            // #877: the spawn site comes from a budgeted clearance scan that may span several
-            // frames; false means "call again next frame". #1305 C1 (D6): the scan always ends in a
-            // placement.
+            if (_placementStartedAt < 0f) _placementStartedAt = Time.time;
+            if (Time.time - _placementStartedAt > 60f)
+            {
+                _spawnAttempted = true;
+                PayloadCartPlacer.ResetScanState();
+                WithdrawUnsupportedRound("Payload placement timed out");
+                return;
+            }
             long spawnStart = System.Diagnostics.Stopwatch.GetTimestamp();
             // #874 Q11: the Payload cart's landed frame (80 ms on 23 September), named for the
             // profiler and the Blacksite hitch tracer.
@@ -226,6 +243,16 @@ namespace Y4NGZCompany.Contracts.Payload
                 return;
 
             _spawnAttempted = true;
+            // The placer also serves offline diagnostics, which retain the best
+            // failed candidate. Never spawn that candidate into a live round.
+            if (placement == null || !placement.RouteProved || !placement.IsReserved
+                || !PayloadCartController.IsSpawnPoseClear(placement.Position + Vector3.up * SpawnVerticalOffset, placement.Rotation, out _)
+                || !PayloadCartController.IsPusherStandClear(placement.Position + Vector3.up * SpawnVerticalOffset, placement.Rotation, out _))
+            {
+                if (placement != null) PayloadCartPlacer.ReleaseReservation(placement);
+                WithdrawUnsupportedRound("No clear, reserved payload route and driver position");
+                return;
+            }
             _placement = placement;
             Vector3 position = placement.Position + Vector3.up * SpawnVerticalOffset;
             Quaternion rotation = placement.Rotation;
@@ -246,23 +273,39 @@ namespace Y4NGZCompany.Contracts.Payload
                 }
             }
             if (!spawned)
+            {
+                WithdrawUnsupportedRound("Payload cart failed to spawn");
                 return;
+            }
 
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts.Timing] Payload cart activation frame took " +
                 $"{(System.Diagnostics.Stopwatch.GetTimestamp() - spawnStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0.00}ms.");
         }
 
+        private static void WithdrawUnsupportedRound(string reason)
+        {
+            if (!IsServerRuntime() || !IsRuntimeActive())
+                return;
+
+            StartOfRound start = StartOfRound.Instance;
+            if (start == null || !start.shipHasLanded || start.inShipPhase || start.shipIsLeaving)
+                return;
+
+            MoonContractState.DisableCurrentContractForRound(MoonContractType.Payload, reason);
+            HUDManager.Instance?.DisplayTip("Payload unavailable", "Could not deploy the payload cart on this moon. Switched to Salvage.", true);
+        }
+
         internal static List<MoonContractObjective> GetObjectives()
         {
             bool spawned = ActiveCart != null;
-            // #880: every step is a latch. Locate used to read the live attached flag, so releasing
-            // the handle inside the facility un-ticked it; now the cart's replicated one-way located
-            // flag and these per-peer mirrors keep each row where it was.
+            // Locate stays latched. Crossing back inside reopens the move row. Releasing
+            // the handle inside the facility preserves the cart's replicated one-way located
+            // flag.
             _located |= spawned && (ActiveCart.IsLocated || ActiveCart.IsOutside || ActiveCart.IsDelivered);
             _outside |= spawned && (ActiveCart.IsOutside || ActiveCart.IsDelivered);
             bool located = _located;
-            bool outside = _outside;
+            bool outside = spawned ? ActiveCart.IsOutside || ActiveCart.IsDelivered : _outside;
             bool delivered = _delivered || (spawned && ActiveCart.IsDelivered);
             // Mirror the delivered fallback (#440): the cart's replicated failure flag is authoritative on
             // every peer, so the HUD stays correct even if the OnValueChanged notification was missed
@@ -304,8 +347,17 @@ namespace Y4NGZCompany.Contracts.Payload
             }
 
             objectives.Add(new MoonContractObjective("Locate the payload cart", located || outside || delivered ? 1 : 0, 1, failed, key: LocateKey));
-            objectives.Add(new MoonContractObjective("Return the payload cart to the Company Ship", outside || delivered ? 1 : 0, 1, failed, key: "payload.move"));
-            objectives.Add(new MoonContractObjective("Magnetize the payload cart", delivered ? 1 : 0, 1, failed, key: "payload.secure"));
+            objectives.Add(new MoonContractObjective("Push the cart out of the facility", outside || delivered ? 1 : 0, 1, failed, key: "payload.move", canReopen: true));
+            string dock = "Dock the cart at the ship magnet";
+            if (spawned && outside && !delivered && !failed && !squadHolds)
+            {
+                var magnet = PlayerShipMagnetHost.Instance;
+                if (magnet.MagnetPoint != null)
+                    dock = ContractActionText.DockCart(MagnetRule.InField(magnet, ActiveCart.MagnetPoint.position),
+                        ActiveCart.IsAttached, magnet.LeverOn, ActiveCart.IsMagnetPulling);
+            }
+            objectives.Add(new MoonContractObjective(dock, delivered ? 1 : 0, 1, failed, key: "payload.secure",
+                wakeOnTextChange: true));
             return objectives;
         }
 
@@ -389,7 +441,11 @@ namespace Y4NGZCompany.Contracts.Payload
             string line = $"[MoonContracts.Payload] PAYLOAD_SPAWN source={source} pos=({position.x:0.0},{position.y:0.0},{position.z:0.0}) yaw={rotation.eulerAngles.y:0.0} " +
                 $"pusherClear={pusherClear}{(pusherClear ? string.Empty : $" pusherBlocker='{pusherBlocker}'")} score={placement.Score:0.0} runway={placement.RunwayCells} " +
                 $"entrancePath={placement.EntrancePathDistance:0.0}m band={PayloadCartPlacer.SpawnBandName(placement.EntrancePathDistance)} proved={(placement.RouteProved ? 1 : 0)}/{placement.RouteProofs} " +
-                $"route={(placement.RouteProved ? "proved" : $"unproved:lastResort refusal={placement.RouteRefusal}")}";
+                $"route={(placement.RouteProved ? "proved" : $"unproved:lastResort refusal={placement.RouteRefusal}")} " +
+                // #1702: the scan's mode and how much it looked at and refused; appended so earlier tokens keep their place.
+                $"mode={placement.Mode} entrances={placement.EntrancesConsidered} tiles={placement.TilesConsidered}/{placement.TilesScanned} " +
+                $"refused[pusher={placement.RefusedPusher} route={placement.RefusedRoute} claim={placement.RefusedClaim} chassis={placement.RefusedChassis}] " +
+                $"nearestClaim={FormatNearestClaim(placement.NearestClaimMeters)}";
             if (placement.RouteProved)
                 ContractsBootstrap.Log?.LogInfo(line);
             else
@@ -409,6 +465,12 @@ namespace Y4NGZCompany.Contracts.Payload
             }
 
             return true;
+        }
+
+        /// <summary>#1702: a claim distance for the spawn line, <c>none</c> when no claim existed (+Infinity).</summary>
+        private static string FormatNearestClaim(float meters)
+        {
+            return float.IsNaN(meters) || float.IsInfinity(meters) || meters < 0f ? "none" : $"{meters:0.0}m";
         }
     }
 }

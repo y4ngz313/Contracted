@@ -1,3 +1,5 @@
+using Y4NGZCompany.Escalations._Shared;
+
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // Compatibility facade retained for the existing round and soldier call sites. The lease
@@ -27,8 +29,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         internal static void UpdateRuntime()
         {
-            BlacksiteVanillaMonsters.UpdateRuntime();
-            BlacksiteMonsterCombatAdapterRegistry.UpdateRuntime();
+            using (new MoonContractTimingScope("Blacksite.Monsters.Vanilla"))
+                BlacksiteVanillaMonsters.UpdateRuntime();
+            using (new MoonContractTimingScope("Blacksite.Monsters.Adapters"))
+                BlacksiteMonsterCombatAdapterRegistry.UpdateRuntime();
         }
 
         /// <summary>A member died (KillEnemy, host): a leased squad hunter passes to a teammate, the
@@ -37,6 +41,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             BlacksiteVanillaMonsters.NotifySoldierUnavailable(soldier);
             BlacksiteMonsterCombatAdapterRegistry.NotifySoldierUnavailable(soldier);
+        }
+
+        /// <summary>Y4NGZMonsters#346: a modded predator took this member (host): every lease and passive-ledger
+        /// target on him is released; neither side takes him again while he is held.</summary>
+        internal static void NotifySoldierHeld(BlacksiteSoldierAI soldier)
+        {
+            BlacksiteVanillaMonsters.NotifySoldierHeld(soldier);
+            BlacksiteMonsterCombatAdapterRegistry.NotifySoldierHeld(soldier);
         }
     }
 }

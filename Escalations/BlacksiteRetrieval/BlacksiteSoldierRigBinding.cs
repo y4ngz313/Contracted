@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -46,6 +47,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal ParticleSystem ImpactEffect { get; private set; }
         internal Transform Magazine { get; private set; }
         internal bool IsValid { get; private set; }
+        /// <summary>
+        /// #1478: every Renderer under <see cref="VisualRoot"/> (inactive included), collected once
+        /// by <see cref="Resolve"/> for the bounds check and handed to the AI as its LOD "is it
+        /// seen" set, so a bind costs one renderer walk instead of two.
+        /// </summary>
+        internal Renderer[] VisualRenderers { get; private set; }
         internal string Failure { get; private set; } = string.Empty;
 
         private readonly Dictionary<string, Transform> _hierarchyByName =
@@ -55,6 +62,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         internal static bool TryBind(GameObject root, out BlacksiteSoldierRigBinding binding, out string failure)
         {
+            using var timing = new MoonContractTimingScope("Soldier.Rig.Bind");
             binding = null;
             failure = "soldier root is null";
             if (root == null)
@@ -113,7 +121,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             MuzzleFlash = RequireComponent<Renderer>(muzzleFlashObject, MuzzleFlashName, failures);
             ImpactEffect = RequireComponent<ParticleSystem>(impactObject, ImpactEffectName, failures);
 
-            if (VisualRoot != null && !HasUsableBounds(VisualRoot))
+            VisualRenderers = VisualRoot != null ? VisualRoot.GetComponentsInChildren<Renderer>(true) : null;
+            if (VisualRenderers != null && !HasUsableBounds(VisualRenderers))
                 failures.Add("visual render bounds are missing or collapsed");
             if (Muzzle != null && WeaponRoot != null && !Muzzle.IsChildOf(WeaponRoot))
                 failures.Add("muzzle anchor is not parented below the weapon root");
@@ -129,6 +138,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         private void CollectHierarchy()
         {
+            using var timing = new MoonContractTimingScope("Soldier.Rig.CollectHierarchy");
             _hierarchyByName.Clear();
             _duplicateNames.Clear();
             Transform[] transforms = GetComponentsInChildren<Transform>(true);
@@ -174,9 +184,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return component;
         }
 
-        private static bool HasUsableBounds(Transform root)
+        private static bool HasUsableBounds(Renderer[] renderers)
         {
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+            using var timing = new MoonContractTimingScope("Soldier.Rig.Bounds");
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer renderer = renderers[i];

@@ -35,8 +35,8 @@ namespace Y4NGZCompany.Contracts._Shared
         /// #1201 (Lawson, 2026-09-22): whether one occurrence was a crew award - every player in
         /// the round received it - rather than something a player did. The host decides this
         /// once per occurrence at publish time and stamps it on every copy as
-        /// <c>ContractProgressionEvent.CrewWide</c>; the report hides crew awards from its lines
-        /// and its remainder while the shift total still counts them.
+        /// <c>ContractProgressionEvent.CrewWide</c>; the report's Notes never list a crew award
+        /// (Upgrades#671).
         ///
         /// Crew-wide means the credited set IS the participant set and holds at least two
         /// players. A solo round is never crew-wide (the one player sees everything), an
@@ -283,6 +283,73 @@ namespace Y4NGZCompany.Contracts._Shared
         internal static string SideObjectiveRewardClaimed(string roundId, string source, string entry, ulong playerClientId, bool crewWide)
         {
             return $"side.claimed.{roundId}.{source}.{entry}.{Player(playerClientId, crewWide)}";
+        }
+
+        /// <summary>#1684: the side-objective source token for a Wesley's Interiors objective. Stable:
+        /// Y4NGZUpgrades switches on it.</summary>
+        internal const string SideObjectiveSourceInterior = "wesley";
+
+        /// <summary>#1684: the source token for a Wesley's Moons trial.</summary>
+        internal const string SideObjectiveSourceTrial = "trial";
+
+        /// <summary>#1684: the source token for the CodeRebirth crashed ship.</summary>
+        internal const string SideObjectiveSourceCrashedShip = "crashedship";
+
+        /// <summary>
+        /// #1684: reads a side-objective id back into its source and entry, and whether it is a
+        /// <c>.crew.</c> fan-out copy. Parsed from the right: the round id can contain dots
+        /// (<c>11.2</c>), the source and entry cannot. False for any other id.
+        /// </summary>
+        internal static bool TryParseSideObjective(string eventId, out string source, out string entry, out bool crewFanOut)
+        {
+            source = null;
+            entry = null;
+            crewFanOut = false;
+            if (string.IsNullOrEmpty(eventId))
+                return false;
+
+            bool step = eventId.StartsWith("side.step.", System.StringComparison.Ordinal);
+            if (!step
+                && !eventId.StartsWith("side.completed.", System.StringComparison.Ordinal)
+                && !eventId.StartsWith("side.claimed.", System.StringComparison.Ordinal))
+                return false;
+
+            string[] parts = eventId.Split('.');
+            int i = parts.Length - 1;
+            if (!ulong.TryParse(parts[i], out _))
+                return false;
+            i--;
+            if (i >= 0 && parts[i] == "crew")
+            {
+                crewFanOut = true;
+                i--;
+            }
+
+            if (step)
+            {
+                if (i < 0 || !int.TryParse(parts[i], out _))
+                    return false;
+                i--;
+            }
+
+            // parts[0..1] are "side.<kind>", and at least one round-id segment sits before the source.
+            if (i - 1 < 3 || parts[i].Length == 0 || parts[i - 1].Length == 0)
+                return false;
+
+            entry = parts[i];
+            source = parts[i - 1];
+            return true;
+        }
+
+        // ---- contract reward xp ----
+
+        /// <summary>
+        /// One copy per credited player per xp entry of the settled package: <paramref name="actionId"/> is the
+        /// entry's pipeline action id, so two xp entries in one package are two awards.
+        /// </summary>
+        internal static string ContractRewardXp(string roundId, string actionId, ulong playerClientId)
+        {
+            return $"contract.reward.xp.{roundId}.{actionId}.crew.{playerClientId}";
         }
 
         private static string Player(ulong playerClientId, bool crewWide)

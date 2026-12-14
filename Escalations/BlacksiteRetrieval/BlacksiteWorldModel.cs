@@ -10,7 +10,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     // Plain C#: only Vector3/Mathf from Unity (stubbed in the headless suites), no Time.time (every
     // writer takes `now`) and no logging (callers log the transition a writer returns).
     internal enum BlacksiteWorldSource : byte { Saw = 0, Heard = 1, Told = 2, Live = 3 }
-    internal enum BlacksiteWorldClass : byte { Unknown = 0, Player = 1, Monster = 2, Hazard = 3, Witness = 4, Objective = 5 }
+    // #1840: Drone is the Y4NGZ Upgrades courier drone (BlacksiteCourierDroneBridge), one row keyed
+    // BlacksiteWorldModel.DroneKey with a null Subject: it has no EnemyAI or player behind it.
+    internal enum BlacksiteWorldClass : byte { Unknown = 0, Player = 1, Monster = 2, Hazard = 3, Witness = 4, Objective = 5, Drone = 6 }
     internal enum BlacksiteWorldChange : byte { None = 0, New = 1, Reacquired = 2, Refreshed = 3 }
 
     internal sealed class BlacksiteWorldRow
@@ -134,6 +136,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float MemorySeconds = 14f;
         // Kind-less stimuli (explosion, unattributed noise/damage) ride one row, Class Unknown.
         internal const ulong StimulusKey = ulong.MaxValue;
+        // #1840: the courier drone's one row. Reserved: one below StimulusKey, a value no
+        // NetworkObjectId reaches, and the drone (one per lobby) has no network object of its own here.
+        internal const ulong DroneKey = ulong.MaxValue - 1;
         internal const float RevisionMoveMetres = 4f;
         private const float VelocitySmoothing = .5f;
 
@@ -144,9 +149,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => source != BlacksiteWorldSource.Live && now - seenAt > MemorySeconds;
 
         internal IReadOnlyList<BlacksiteWorldRow> Rows => _rows;
-        // Bumps when a threat row (Player, Monster, Unknown) is New, Reacquired, loses the squad's
-        // sight, changes class, expires or is forgotten (Reset included): the squad has news (#1293
-        // R3: the director's World fan-out). Refreshes and Hazard/Witness rows never move it.
+        // Bumps when a threat row (Player, Monster, Unknown, Drone) is New, Reacquired, loses the
+        // squad's sight, changes class, expires or is forgotten (Reset included): the squad has news
+        // (#1293 R3: the director's World fan-out). Refreshes and Hazard/Witness rows never move it.
         internal int ChangeCount { get; private set; }
 
         internal bool TryGet(ulong key, out BlacksiteWorldRow row) => _byKey.TryGetValue(key, out row);
@@ -180,8 +185,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return alert != null;
         }
 
+        // #1840: the courier drone is a threat like a monster: its sighting alerts the squad, widens
+        // the cone and is news. Every reader of a threat row's Subject checks Class or casts with `is`
+        // first, so its null Subject is never taken for a player or an enemy.
         private static bool IsThreat(BlacksiteWorldClass cls)
-            => cls == BlacksiteWorldClass.Player || cls == BlacksiteWorldClass.Monster || cls == BlacksiteWorldClass.Unknown;
+            => cls == BlacksiteWorldClass.Player || cls == BlacksiteWorldClass.Monster || cls == BlacksiteWorldClass.Unknown
+                || cls == BlacksiteWorldClass.Drone;
 
         internal BlacksiteWorldChange Saw(ulong key, object subject, BlacksiteWorldClass cls, Vector3 position,
             bool outside, ulong observer, int observerSlot, float now)

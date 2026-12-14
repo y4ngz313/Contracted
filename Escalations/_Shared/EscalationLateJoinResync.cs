@@ -10,21 +10,16 @@ namespace Y4NGZCompany.Escalations._Shared
     /// <summary>
     /// #716/G2. Escalation state is replicated by a named message that the server sends only when
     /// something changes, so a player who joins after the escalation started never learned it was
-    /// running: no HUD tip, no ritual fire, no crate counter, until the next state change (which on
-    /// a finished ceremony never comes). Netcode replays nothing for a custom named message — only
-    /// <c>NetworkObject</c> spawns are replayed to a late joiner — so the server has to resend.
+    /// running: no contract strip row, no ritual fire, no crate counter, until the next state change
+    /// (which on a finished ceremony never comes). Netcode replays nothing for a custom named
+    /// message — only <c>NetworkObject</c> spawns are replayed to a late joiner — so the server has
+    /// to resend: each escalation hands its owner's <c>SendStateToClient</c> in as the callback, and
+    /// the joiner gets that escalation's current gameplay state.
     ///
     /// <para>The resend is <b>targeted</b> (<c>SendNamedMessage(name, clientId, writer)</c>), not a
-    /// broadcast. A broadcast would in fact be harmless — every receiver applies the same fields and
-    /// the escalation band fires on rising edges only, so an unchanged state re-applied on an
-    /// already-current client is a no-op — but a targeted send keeps a join from touching the other
-    /// clients at all.</para>
-    ///
-    /// <para>#1343 S2: the payload also carries the terminal events (ceremony complete or ruined,
-    /// Blacksite aborted) with the host's server-time stamp. A resend never re-announces anything
-    /// (rising edge, <see cref="EscalationAnnouncementEdges"/>); a late joiner gets the current
-    /// ongoing state once, and never a terminal event older than
-    /// <see cref="EscalationAnnouncementEdges.TerminalFreshSeconds"/>.</para>
+    /// broadcast. A broadcast would in fact be harmless — every receiver applies the same fields, so
+    /// an unchanged state re-applied on an already-current client is a no-op — but a targeted send
+    /// keeps a join from touching the other clients at all.</para>
     ///
     /// <para><b>Why the send is retried rather than sent once.</b> The server raises
     /// <c>OnClientConnectedCallback</c> as soon as approval completes, which is before the joining

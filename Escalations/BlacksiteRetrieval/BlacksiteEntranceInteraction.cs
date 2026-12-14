@@ -5,6 +5,7 @@ using UnityEngine;
 using UnityEngine.AI;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Contracts.Payload;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     internal sealed class BlacksiteEntranceInteraction
@@ -28,6 +29,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly BlacksiteSoldierAI _soldier;
         private readonly NavMeshAgent _agent;
         private float _nextApproachRefreshAt;
+        // #1305 K2 (K3): the task whose sealed wait has been logged, so the line is written once per wait.
+        private BlacksiteInteractionTask _sealedTask;
 
         private sealed class EntranceContext
         {
@@ -223,6 +226,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 || phase == BlacksiteInteractionPhase.Align
                 || phase == BlacksiteInteractionPhase.Perform;
 
+        /// <summary>#1305 K2 (K3): a lockdown seals the doorways; the containment director owns the fact.</summary>
+        internal static bool SealedByLockdown => Y4NGZCompany.Contracts.ContainmentBreach.ContainmentBreachDirector.LockdownActive;
+
         internal BlacksiteInteractionTickResult Tick(
             BlacksiteInteractionTask task,
             out Vector3 issuedDestination)
@@ -242,6 +248,33 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 task.TransitionTo(BlacksiteInteractionPhase.Failed);
                 return BlacksiteInteractionTickResult.Failed;
             }
+
+            // #1305 K2 (K3): a member that still needs a sealed doorway waits the lockdown out at its queue spot -
+            // Queued, the declared progress no ledger judges (#1293 R2) - and neither takes nor keeps the lease. A cart
+            // he pushes is let go once at the door (PortalRefused at a Door: the record waits too, R31). The seal
+            // lifting, or the task ending, ends the wait.
+            if (SealedByLockdown && RequiresDoorway(task.Phase))
+            {
+                var cart = PayloadContract.ActiveCart;
+                if (cart != null && cart.IsPushedBy(_soldier))
+                    cart.ReleaseNpcPusherServer(BlacksiteReleaseCause.PortalRefused,
+                        new PayloadCartBlocker(PayloadCartBlockerKind.Door, null, task.AlignPosition));
+                if (task.Phase != BlacksiteInteractionPhase.Queued) _coordinator.ReleaseReservation(task);
+                if (_sealedTask != task)
+                {
+                    _sealedTask = task;
+                    BlacksiteDiagnostics.Log("Entrance", $"event=sealed, member={_soldier.MemberIndex}"
+                        + $", entrance={(context.Entrance != null ? context.Entrance.entranceId : -1)}, phase={task.Phase}, reason=lockdown");
+                }
+                task.TransitionTo(BlacksiteInteractionPhase.Queued);
+                _soldier.OverrideWorldInteractionStoppingDistance(BlacksiteEntranceColumn.QueueStopMetres);
+                issuedDestination = _coordinator.ClaimDestination(_soldier.TryGetSquadDirector(out BlacksiteSquadDirector director)
+                    ? director.InteractionQueuePosition(_soldier, task, _coordinator.OwnerToken) : task.ApproachPosition);
+                _soldier.IssueRawAgentDestination(issuedDestination);
+                _soldier.FaceWorldInteraction(task.AlignPosition);
+                return BlacksiteInteractionTickResult.Running;
+            }
+            _sealedTask = null;
 
             // #1134: only ask for the doorway while this member still has to cross it. See
             // RequiresDoorway: Perform's transfer already handed the lane to the member behind, so
@@ -417,7 +450,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return;
 
             _cacheBuilt = true;
-            EntranceTeleport[] entrances = UnityEngine.Object.FindObjectsOfType<EntranceTeleport>();
+            EntranceTeleport[] entrances = Y4NGZCore.Moons.RoundEntranceCache.GetOrScan();
             if (entrances == null)
                 return;
             for (int i = 0; i < entrances.Length; i++)

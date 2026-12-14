@@ -2,7 +2,8 @@ using System.Collections.Generic;
 
 namespace Y4NGZCompany.Contracts.ObjectiveHints
 {
-    /// <summary>Local, per-round first-sight latch. Suppressed first sightings never replay later.</summary>
+    /// <summary>#1343/#1684 S11. The Locate-completion glint's local, per-round latch. A suppressed
+    /// completion never replays later.</summary>
     internal sealed class ObjectiveGlintPolicy
     {
         internal const float DurationSeconds = 1.2f;

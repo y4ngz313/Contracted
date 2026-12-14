@@ -5,6 +5,8 @@ using UnityEngine;
 using UnityEngine.AI;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Contracts.ContainmentBreach;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     /// <summary>
@@ -17,19 +19,26 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     /// then passes is the route's fact, re-read by the navigator. Soldiers may crowd one door: every
     /// held body operates the same gate, and vanilla's own state (unlocked, open, boolValue) makes the
     /// second and later operations no-ops.
+    ///
+    /// #1788 W4-S3: the exception is a modded interior's lever- or button-driven leaf
+    /// (<see cref="SwitchGates"/>), whose control is a walk away. That task holds the
+    /// control's stand point as its destination and two deadlines of its own (20 s to reach the
+    /// control, 10 s for the leaf to clear): it walks to the control, holds it as a player would,
+    /// replays the control's own AnimatedObjectTrigger calls through vanilla's replicated
+    /// TriggerAnimationNonPlayer, waits for the leaf to leave the route, and its end hands the body
+    /// back so the route is asked again. One member operates a control; the others it blocks wait.
+    /// The leaf is asked again right before the control is operated, and a leaf whose task failed is
+    /// left alone by every member for 30 s. An opener left to players (R8: the Atlantic vault chamber) is
+    /// never handed to a soldier.
     /// </summary>
-    internal sealed class BlacksiteDoorInteraction
+    internal sealed class BlacksiteDoorInteraction : IRouteGateReader
     {
-        private const float PathProbeRadius = 0.34f;
-        private const float PathProbeHeight = 1.05f;
         // #1305 E3: the probe reach past a partial route's end that the hand's reach budget adds:
         // one probe sphere plus one body. A locked door CARVES the navmesh (DoorLock.LockDoor arms
         // its NavMeshObstacle), so the route ends at the carve boundary beside the leaf.
         private const float PartialPathProbeExtension =
-            PathProbeRadius + BlacksiteArrivalPolicy.AgentRadius;
+            SwitchGates.PathProbeRadius + BlacksiteArrivalPolicy.AgentRadius;
         private const int MaxPathCorners = 32;
-        private static readonly RaycastHit[] PathHits = new RaycastHit[24];
-        private static readonly Collider[] TailHits = new Collider[64];
         private static readonly Vector3[] PathCorners = new Vector3[MaxPathCorners];
 
         private static bool _compatibilityResolved;
@@ -45,6 +54,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // A door leg's two sides: this far either side of the leaf, sampled within this radius at the frontier's height.
         private const float DoorSideMetres = 1.25f;
         private const float DoorSideSample = .75f;
+        // The control task's approach stops the agent this short of its stand point, the objective
+        // override's stop; the task's arrival rule and clocks are SwitchGates'.
+        private const float StandStoppingDistance = .3f;
 
         private readonly BlacksiteSoldierAI _soldier;
         private readonly NavMeshAgent _agent;
@@ -55,7 +67,29 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // .TickGateInReach), while a gate whose leaf never reads open - a non-bool trigger, a DoorLock
         // whose open flag this build cannot read - costs one vanilla operation per approach instead
         // of one per frame.
+        // For a control-driven gate it is the leaf's animator, taken by a refusal that holds
+        // for the episode (excluded, ambiguous, notSpawned, controlUnreachable) and by the task's end, so
+        // each is asked and run once a held episode.
         private Component _gateInHand;
+        // What the route probe last accepted (TryRead), reset before every probe: a DoorLock, a trigger above
+        // the leaf, or a control-driven gate, which TryCreatePathTask's route precondition reads beside the
+        // other two; default otherwise.
+        private DoorLock _routeDoor;
+        private AnimatedObjectTrigger _routeAnimated;
+        private SwitchGates.Gate _routeControl;
+        // The stand check's path, made on first use and reused.
+        private NavMeshPath _standPath;
+        private float _nextStandIssueAt;
+        // #1788 W4-S3: the wait a member last printed for a control-driven gate this held episode. A claim
+        // frees and a backoff lapses while the body waits, so controlBusy and backoff are asked again every
+        // probe but printed once.
+        private Animator _waitGate;
+        private string _waitRefusal;
+        // The last refusal that holds (excluded, ambiguous, notSpawned, controlUnreachable) a member printed and
+        // its leaf's animator: printed once until the answer changes, however often the hand lets go between
+        // asks. A control task clears it.
+        private Animator _refusedGate;
+        private string _refusal;
 
         private sealed class DoorContext
         {
@@ -65,6 +99,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             internal bool Unlocked;
             // #1305 E3: why IssueOpen returned false - noTrigger, stillLocked or error:<Type>.
             internal string Failure;
+            // #1788 W4-S3: a control-driven gate - the control's binding, the leaf it opens, where that
+            // leaf stood, where the probe met it and the obstacles that shut it, and the
+            // TriggerAnimationNonPlayer calls issued.
+            internal SwitchGates.Binding Control;
+            internal Collider Leaf;
+            internal Animator LeafAnimator;
+            internal Vector3 LeafAt;
+            internal Vector3 ProbePoint;
+            internal float ProbeRadius;
+            internal SwitchGates.LeafObstacles Obstacles;
+            internal int Calls;
         }
 
         internal BlacksiteDoorInteraction(BlacksiteSoldierAI soldier, NavMeshAgent agent)
@@ -75,7 +120,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>The body is no longer held on its route; whatever it operated is behind it.</summary>
-        internal void ReleaseHand() => _gateInHand = null;
+        internal void ReleaseHand()
+        {
+            _gateInHand = null;
+            _waitGate = null;
+            _waitRefusal = null;
+        }
 
         /// <summary>
         /// #1305 G1 (R14): the route service's door leg. The nearest door this hand can operate - locked with a
@@ -96,23 +146,52 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 RoundDoors.Clear();
                 RoundDoors.AddRange(UnityEngine.Object.FindObjectsOfType<DoorLock>());
             }
-            float best = radius * radius;
+            // NEW-14a: evaluate all operable doors within radius in distance order (preferring
+            // unlocked shut doors over locked ones when both have valid near/far NavMesh sides)
+            // so a nearby locked decoy door never blocks a valid operable door beside it.
+            float radiusSq = radius * radius;
+            DoorLock bestLocked = null;
+            Vector3 bestLockedNear = frontier, bestLockedFar = frontier;
+            float bestLockedDistSq = float.PositiveInfinity;
+            DoorLock bestUnlocked = null;
+            Vector3 bestUnlockedNear = frontier, bestUnlockedFar = frontier;
+            float bestUnlockedDistSq = float.PositiveInfinity;
             for (int i = 0; i < RoundDoors.Count; i++)
             {
                 DoorLock candidate = RoundDoors[i];
                 if (candidate == null) continue;
-                float metres = (candidate.transform.position - frontier).sqrMagnitude;
-                if (metres > best || !(candidate.isLocked ? CanUnlockDoor(candidate) : !DoorIsOpen(candidate))) continue;
-                best = metres;
-                door = candidate;
+                float distSq = (candidate.transform.position - frontier).sqrMagnitude;
+                if (distSq > radiusSq || !(candidate.isLocked ? CanUnlockDoor(candidate) : !DoorIsOpen(candidate))) continue;
+                Vector3 centre = candidate.transform.position;
+                Vector3 through = Vector3.ProjectOnPlane(centre - frontier, Vector3.up);
+                if (through.sqrMagnitude < .01f) through = Vector3.ProjectOnPlane(candidate.transform.forward, Vector3.up);
+                through.Normalize();
+                if (!DoorSide(centre - through * DoorSideMetres, frontier.y, out Vector3 cNear)
+                    || !DoorSide(centre + through * DoorSideMetres, frontier.y, out Vector3 cFar))
+                    continue;
+                if (!candidate.isLocked)
+                {
+                    if (distSq < bestUnlockedDistSq)
+                    {
+                        bestUnlockedDistSq = distSq; bestUnlocked = candidate; bestUnlockedNear = cNear; bestUnlockedFar = cFar;
+                    }
+                }
+                else if (distSq < bestLockedDistSq)
+                {
+                    bestLockedDistSq = distSq; bestLocked = candidate; bestLockedNear = cNear; bestLockedFar = cFar;
+                }
             }
-            if (door == null) return false;
-            Vector3 centre = door.transform.position;
-            Vector3 through = Vector3.ProjectOnPlane(centre - frontier, Vector3.up);
-            if (through.sqrMagnitude < .01f) through = Vector3.ProjectOnPlane(door.transform.forward, Vector3.up);
-            through.Normalize();
-            return DoorSide(centre - through * DoorSideMetres, frontier.y, out near)
-                && DoorSide(centre + through * DoorSideMetres, frontier.y, out far);
+            if (bestUnlocked != null)
+            {
+                door = bestUnlocked; near = bestUnlockedNear; far = bestUnlockedFar;
+                return true;
+            }
+            if (bestLocked != null)
+            {
+                door = bestLocked; near = bestLockedNear; far = bestLockedFar;
+                return true;
+            }
+            return false;
         }
 
         private static bool DoorSide(Vector3 point, float height, out Vector3 side)
@@ -147,6 +226,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return false;
             }
 
+            // #1788 W4-S3: a control-driven gate is walked to, not operated from here.
+            if (_routeControl.Leaf != null)
+                return TryCreateControlTask(goal, out task);
+
             Component gate = (Component)door ?? animated;
             if (ReferenceEquals(gate, _gateInHand))
                 return false;
@@ -172,6 +255,89 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
+        /// The task tail for a control-driven gate. The hand does not take it when it cannot
+        /// be operated from here - it is left to players (R8, <see cref="SwitchGates.IsExcluded"/>:
+        /// the Atlantic vault chamber), its opening is ambiguous (R5), the trigger that moves it is not
+        /// network-spawned, a task for it failed less than 30 s ago (backoff), another actor's task (another
+        /// member's or the Stranger's) holds a control of it (R7), or no control has a stand point this body
+        /// reaches on a complete path that does not run through a shut leaf whose obstacles do not carve
+        /// (controlUnreachable, <see cref="SwitchGates.Refusal"/>). A
+        /// wait (controlBusy, backoff) is asked again every probe and printed once a held episode; any other
+        /// refusal makes the leaf's animator the gate in hand until the body moves and is printed once until
+        /// the leaf or the refusal changes or a control task is created. Otherwise the nearest usable control
+        /// is claimed and the task walks to it.
+        /// </summary>
+        private bool TryCreateControlTask(Vector3 goal, out BlacksiteInteractionTask task)
+        {
+            task = null;
+            SwitchGates.Gate gate = _routeControl;
+            _routeControl = default;
+            if (ReferenceEquals(gate.Animator, _gateInHand))
+                return false;
+            _gateInHand = null;
+
+            string refusal = SwitchGates.Refusal(gate, _soldier, _agent, _standPath ?? (_standPath = new NavMeshPath()),
+                out SwitchGates.Binding control, out Vector3 stand);
+            if (refusal != null)
+            {
+                bool printed = false;
+                if (refusal == "controlBusy" || refusal == "backoff")
+                {
+                    printed = ReferenceEquals(gate.Animator, _waitGate) && refusal == _waitRefusal;
+                    _waitGate = gate.Animator;
+                    _waitRefusal = refusal;
+                }
+                else
+                {
+                    printed = ReferenceEquals(gate.Animator, _refusedGate) && refusal == _refusal;
+                    _refusedGate = gate.Animator;
+                    _refusal = refusal;
+                    _gateInHand = gate.Animator;
+                }
+                if (!printed && BlacksiteDiagnostics.Enabled)
+                    BlacksiteDiagnostics.Log("Door",
+                        DoorPrefix(gate.Leaf, gate.Leaf.transform.position, gate.Lead != null ? gate.Lead.Control : null)
+                        + $", action=approach, result={refusal}");
+                return false;
+            }
+
+            InteractTrigger trigger = control.Control;
+            SwitchGates.LeafObstacles obstacles = SwitchGates.ObstaclesOf(gate.Leaf, control.Animator);
+            task = new BlacksiteInteractionTask(
+                BlacksiteInteractionKind.Door,
+                trigger,
+                stand,
+                goal,
+                $"gate control '{trigger.gameObject.name}'")
+            {
+                AlignPosition = trigger.transform.position,
+                RequiredSeconds = SwitchGates.HoldSeconds(trigger),
+                Context = new DoorContext
+                {
+                    Control = control,
+                    Leaf = gate.Leaf,
+                    LeafAnimator = control.Animator,
+                    LeafAt = gate.Leaf.transform.position,
+                    ProbePoint = gate.ProbePoint,
+                    ProbeRadius = gate.ProbeRadius,
+                    Obstacles = obstacles
+                }
+            };
+            task.TransitionTo(BlacksiteInteractionPhase.Approach);
+            SwitchGates.Claim(control, _soldier, task);
+            _nextStandIssueAt = 0f;
+            _waitGate = null;
+            _waitRefusal = null;
+            _refusedGate = null;
+            _refusal = null;
+            if (BlacksiteDiagnostics.Enabled)
+                BlacksiteDiagnostics.Log("Door",
+                    DoorPrefix(gate.Leaf, gate.Leaf.transform.position, trigger)
+                    + $", stand={BlacksiteDiagnosticFormat.V(stand)}, action=approach, result=ok");
+            return true;
+        }
+
+        /// <summary>
         /// The one act: unlock if locked, open if closed, through vanilla's own replicated calls.
         /// Complete on the tick the operation ran; Failed only when vanilla could not run it. No
         /// confirm wait and no re-issue: the route the navigator holds is what the body follows.
@@ -183,6 +349,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             issuedDestination = _soldier != null ? _soldier.transform.position : Vector3.zero;
             if (task == null || !(task.Context is DoorContext context))
                 return BlacksiteInteractionTickResult.Failed;
+            // #1788 W4-S3: a control-driven gate's task runs over several ticks.
+            if (context.Control != null)
+                return TickControl(task, context, out issuedDestination);
 
             Component gate = (Component)context.Door ?? context.AnimatedTrigger;
             bool wasLocked = context.Door != null && context.Door.isLocked;
@@ -214,97 +383,175 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
+        /// #1788 W4-S3: a control-driven gate, one phase a tick and Running until it ends. Approach walks
+        /// to the stand point on the objective override's pattern (within 0.6 m horizontal, else
+        /// controlNotReached after 20 s); Align faces the control as long as a player holds it; Perform
+        /// asks the leaf again (<see cref="SwitchGates.IsOperableNow"/>) and operates it only while
+        /// the control is usable and the leaf still shut and still; otherwise a leaf already off the route
+        /// ends the task cleared and any other ends it leafChanged, both with nothing operated. Operating
+        /// replays the control's own AnimatedObjectTrigger calls (<see cref="SwitchGates.Operate"/>) only
+        /// while the body still stands at the stand point, else the task ends notAtStand; Confirm waits for
+        /// the leaf to leave the route
+        /// (<see cref="SwitchGates.LeafCleared"/>, else leafStillShut after 10 s). Complete hands
+        /// the body back: the coordinator restores navigation
+        /// and the route is asked again. Host only, behind the same interrupt gate as the one-tick act;
+        /// every end releases the claim.
+        /// </summary>
+        private BlacksiteInteractionTickResult TickControl(
+            BlacksiteInteractionTask task,
+            DoorContext context,
+            out Vector3 issuedDestination)
+        {
+            issuedDestination = _soldier != null ? _soldier.transform.position : Vector3.zero;
+            // A dead or stunned member, or a peer that is not the host, operates nothing.
+            if (_soldier == null || _soldier.IsWorldInteractionInterrupted)
+                return EndControl(task, context, "operate", "interrupted");
+
+            switch (task.Phase)
+            {
+                case BlacksiteInteractionPhase.Approach:
+                    issuedDestination = task.ApproachPosition;
+                    _soldier.OverrideWorldInteractionStoppingDistance(StandStoppingDistance);
+                    if (!SwitchGates.HasArrived(_soldier.transform.position, task.ApproachPosition))
+                    {
+                        if (Time.time - task.PhaseStartedAt >= SwitchGates.ApproachSeconds)
+                            return EndControl(task, context, "confirm", "controlNotReached");
+                        if (Time.time >= _nextStandIssueAt)
+                        {
+                            _nextStandIssueAt = Time.time + SwitchGates.StandIssueSeconds;
+                            _soldier.IssueRawAgentDestination(task.ApproachPosition);
+                        }
+                        return BlacksiteInteractionTickResult.Running;
+                    }
+                    _soldier.StopForWorldInteraction(task.RequiredSeconds);
+                    _soldier.FaceWorldInteraction(task.AlignPosition);
+                    task.TransitionTo(BlacksiteInteractionPhase.Align);
+                    return BlacksiteInteractionTickResult.Running;
+
+                case BlacksiteInteractionPhase.Align:
+                    _soldier.StopForWorldInteraction(.15f);
+                    _soldier.FaceWorldInteraction(task.AlignPosition);
+                    if (Time.time - task.PhaseStartedAt < task.RequiredSeconds)
+                        return BlacksiteInteractionTickResult.Running;
+                    task.TransitionTo(BlacksiteInteractionPhase.Perform);
+                    return BlacksiteInteractionTickResult.Running;
+
+                case BlacksiteInteractionPhase.Perform:
+                    _soldier.StopForWorldInteraction(.2f);
+                    _soldier.FaceWorldInteraction(task.AlignPosition);
+                    // The approach took seconds in which a player, another control or a level event may
+                    // have moved the leaf or powered the control down: a toggle fired now would shut it.
+                    // Operable is asked before cleared: a shut bool leaf whose obstacles are off (R4
+                    // keeps those) also reads cleared, and ending it so would loop with no backoff.
+                    if (!SwitchGates.IsOperableNow(context.Control, context.Leaf, context.ProbePoint))
+                        return SwitchGates.LeafCleared(context.Leaf, context.LeafAnimator, context.ProbePoint,
+                                context.ProbeRadius, context.Obstacles)
+                            ? EndControl(task, context, "confirm", "cleared")
+                            : EndControl(task, context, "operate", "leafChanged");
+                    try
+                    {
+                        if (!SwitchGates.Operate(context.Control, _soldier.transform.position, task.ApproachPosition, ref context.Calls))
+                            return EndControl(task, context, "operate", "notAtStand");
+                    }
+                    catch (Exception e)
+                    {
+                        return EndControl(task, context, "operate", "error:" + e.GetType().Name);
+                    }
+                    if (BlacksiteDiagnostics.Enabled)
+                        BlacksiteDiagnostics.Log("Door",
+                            DoorPrefix(context.Leaf, context.LeafAt, context.Control.Control)
+                            + $", action=operate, calls={context.Calls}, distance={ControlMetres(context):F2}, result=ok");
+                    task.OperationIssued = true;
+                    task.TransitionTo(BlacksiteInteractionPhase.Confirm);
+                    return BlacksiteInteractionTickResult.Running;
+
+                case BlacksiteInteractionPhase.Confirm:
+                    _soldier.StopForWorldInteraction(.1f);
+                    if (SwitchGates.LeafCleared(context.Leaf, context.LeafAnimator, context.ProbePoint, context.ProbeRadius,
+                            context.Obstacles))
+                        return EndControl(task, context, "confirm", "cleared");
+                    if (Time.time - task.PhaseStartedAt < SwitchGates.ConfirmSeconds)
+                        return BlacksiteInteractionTickResult.Running;
+                    return EndControl(task, context, "confirm", "leafStillShut");
+            }
+            return EndControl(task, context, null, "control task in phase " + task.Phase);
+        }
+
+        /// <summary>
+        /// #1788 W4-S3: every end of a control task - its [UAT][Door] line (none when
+        /// <paramref name="action"/> is null), the claim released, the leaf's animator in hand for the
+        /// rest of this held episode, and every member's 30 s backoff from a leaf an end other than
+        /// cleared or interrupted leaves where it was - and Complete only when the leaf cleared.
+        /// </summary>
+        private BlacksiteInteractionTickResult EndControl(
+            BlacksiteInteractionTask task,
+            DoorContext context,
+            string action,
+            string result)
+        {
+            SwitchGates.Release(context.Control, task);
+            if (result != "cleared" && result != "interrupted")
+                SwitchGates.BackOff(context.LeafAnimator);
+            _gateInHand = context.LeafAnimator;
+            if (action != null && _soldier != null && BlacksiteDiagnostics.Enabled)
+                BlacksiteDiagnostics.Log("Door",
+                    DoorPrefix(context.Leaf, context.LeafAt, context.Control.Control)
+                    + (action == "operate"
+                        ? $", action=operate, calls={context.Calls}"
+                            + (result == "notAtStand" ? $", distance={ControlMetres(context):F2}" : null)
+                            + $", result={result}"
+                        : $", action=confirm, seconds={Time.time - task.PhaseStartedAt:0.0}, result={result}"));
+            if (result == "cleared")
+            {
+                task.TransitionTo(BlacksiteInteractionPhase.Complete);
+                return BlacksiteInteractionTickResult.Complete;
+            }
+            task.FailureReason = result;
+            task.TransitionTo(BlacksiteInteractionPhase.Failed);
+            return BlacksiteInteractionTickResult.Failed;
+        }
+
+        // #1788 W4-S3: the prefix a control gate's [UAT][Door] lines share with the one-tick door line.
+        private string DoorPrefix(Collider leaf, Vector3 at, InteractTrigger control)
+            => $"member={_soldier.MemberIndex}, door={(leaf != null ? leaf.name : BlacksiteDiagnosticFormat.None)}"
+                + $", at={BlacksiteDiagnosticFormat.V(at)}, control={(control != null ? control.name : BlacksiteDiagnosticFormat.None)}";
+
+        // The distance= of a control gate's operate line: horizontal metres from the body to the control.
+        private float ControlMetres(DoorContext context) => SwitchGates.ControlMetres(context.Control.Control, _soldier.transform.position);
+
+        /// <summary>
         /// The first operable gate along the agent's live path within <paramref name="reach"/>
-        /// walked metres of the body or, on a partial path, the nearest one beside its end.
+        /// walked metres of the body or, on a partial path, the nearest one beside its end
+        /// (<see cref="SwitchGates.TryFindGateOnRoute"/>, read by <see cref="TryRead"/>). A control-driven
+        /// gate comes out in <c>_routeControl</c>, with both outs null.
         /// </summary>
         private bool TryFindGateOnRoute(float reach, out DoorLock door, out AnimatedObjectTrigger animated)
         {
-            door = null;
-            animated = null;
+            _routeDoor = null;
+            _routeAnimated = null;
+            _routeControl = default;
             int count = _agent.path.GetCornersNonAlloc(PathCorners);
-            if (count == 0)
-                return false;
-            float walked = 0f;
-            for (int i = 1; i < count && walked <= reach; i++)
-            {
-                if (TryProbeSegment(PathCorners[i - 1], PathCorners[i], out door, out animated, out float along))
-                    return walked + along <= reach;
-                walked += Vector3.Distance(PathCorners[i - 1], PathCorners[i]);
-            }
-            if (walked > reach || _agent.pathStatus != NavMeshPathStatus.PathPartial)
-                return false;
-
-            // #1305 E3: the same surface reach past the end, in every direction. No ClosestPoint: it
-            // is unsupported on non-convex MeshColliders.
-            Vector3 centre = PathCorners[count - 1] + Vector3.up * PathProbeHeight;
-            int interactableLayer = InteractableObjectLayer;
-            int hits = Physics.OverlapSphereNonAlloc(
-                centre,
-                reach - walked + PathProbeRadius,
-                TailHits,
-                PhysicalMask | (1 << interactableLayer),
-                QueryTriggerInteraction.Ignore);
-            float best = float.PositiveInfinity;
-            for (int i = 0; i < hits; i++)
-            {
-                Collider collider = TailHits[i];
-                if (collider == null)
-                    continue;
-                float distance = collider.bounds.SqrDistance(centre);
-                if (distance >= best
-                    || !TryOwnGate(collider, interactableLayer, out DoorLock candidateDoor, out AnimatedObjectTrigger candidateAnimated))
-                    continue;
-                door = candidateDoor;
-                animated = candidateAnimated;
-                best = distance;
-            }
-            return door != null || animated != null;
+            bool found = SwitchGates.TryFindGateOnRoute(PathCorners, count, _agent.pathStatus == NavMeshPathStatus.PathPartial, reach, this);
+            door = _routeDoor;
+            animated = _routeAnimated;
+            return found;
         }
 
-        private static bool TryProbeSegment(
-            Vector3 from,
-            Vector3 to,
-            out DoorLock door,
-            out AnimatedObjectTrigger animated,
-            out float along)
+        /// <summary>
+        /// The route probe's reader: the gate that owns a collider the probe met (<see cref="TryOwnGate"/>),
+        /// kept while accepted. A control-driven leaf is blocked inside the probe's own radius of where the
+        /// probe met it.
+        /// </summary>
+        public bool TryRead(Collider collider, int interactableLayer, Vector3 probePoint)
         {
-            door = null;
-            animated = null;
-            along = 0f;
-            Vector3 delta = to - from;
-            float distance = delta.magnitude;
-            if (distance < 0.05f)
+            if (!TryOwnGate(collider, interactableLayer, probePoint, out DoorLock door, out AnimatedObjectTrigger animated,
+                    out SwitchGates.Gate control))
                 return false;
-
-            Vector3 origin = from + Vector3.up * PathProbeHeight;
-            // #874 S8.7: the physical mask, solid bodies only - a thing that cannot block a body
-            // cannot be the thing blocking this one. #874 (asylum door): PLUS the InteractableObject
-            // layer, where every DoorLock prefab puts its one solid leaf collider and which
-            // collidersAndRoomMaskAndDefault (0x42000901) does not contain.
-            int interactableLayer = InteractableObjectLayer;
-            int mask = PhysicalMask | (1 << interactableLayer);
-            int count = Physics.SphereCastNonAlloc(
-                origin,
-                PathProbeRadius,
-                delta / distance,
-                PathHits,
-                distance,
-                mask,
-                QueryTriggerInteraction.Ignore);
-            float bestDistance = float.PositiveInfinity;
-            for (int i = 0; i < count; i++)
-            {
-                Collider collider = PathHits[i].collider;
-                if (collider == null || PathHits[i].distance >= bestDistance
-                    || !TryOwnGate(collider, interactableLayer, out DoorLock candidateDoor, out AnimatedObjectTrigger candidateAnimated))
-                    continue;
-                door = candidateDoor;
-                animated = candidateAnimated;
-                bestDistance = PathHits[i].distance;
-            }
-
-            along = bestDistance;
-            return door != null || animated != null;
+            _routeDoor = door;
+            _routeAnimated = animated;
+            control.ProbeRadius = SwitchGates.PathProbeRadius;
+            _routeControl = control;
+            return true;
         }
 
         /// <summary>
@@ -314,9 +561,26 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// open is walked through, not a gate in the way. #874 (asylum door): on the InteractableObject
         /// layer only a DoorLock is a gate - the solid layer-9 things that are not doors (the Rubber
         /// Rooms trap triggers, TheDoorOfFUCK/Trigger1|2) are not ours to operate.
+        /// #1788 W4-S3: then the trigger above the leaf (<see cref="AnimatedOwnerOf"/>), never one left to
+        /// players (R8, <see cref="SwitchGates.IsExcluded"/>: the Atlantic vault chamber goes on to
+        /// the last step, where the hand refuses it), operated on this tick as before only while it is its
+        /// own InteractTrigger's call
+        /// (<see cref="SwitchGates.IsOwnOpener"/>: that trigger, <see cref="OpenerTriggerOf"/>, calls
+        /// nothing persistently or is a control that calls it - Fractured Complex's AutoOpen, Slam and touch
+        /// triggers never are, whatever the prefab's component order). An owner that is not leaves the leaf to
+        /// the controls that drive its animator (<see cref="SwitchGates.HasControls"/>), or to no one;
+        /// and last a leaf a control beside it opens (<see cref="SwitchGates.TryClassify"/>, R1-R6,
+        /// <paramref name="probePoint"/> where the probe met it), carried out as <paramref name="control"/>.
         /// </summary>
-        private static bool TryOwnGate(Collider collider, int interactableLayer, out DoorLock door, out AnimatedObjectTrigger animated)
+        private static bool TryOwnGate(
+            Collider collider,
+            int interactableLayer,
+            Vector3 probePoint,
+            out DoorLock door,
+            out AnimatedObjectTrigger animated,
+            out SwitchGates.Gate control)
         {
+            control = default;
             door = collider.GetComponentInParent<DoorLock>();
             if (door != null)
             {
@@ -324,9 +588,27 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return door.isLocked || !DoorIsOpen(door);
             }
             animated = collider.gameObject.layer == interactableLayer ? null : AnimatedOwnerOf(collider);
-            if (animated != null && (!IsUsablePathGate(animated) || animated.isBool && animated.boolValue))
-                animated = null;
-            return animated != null;
+            if (animated != null && !SwitchGates.IsExcluded(animated.triggerAnimator))
+            {
+                InteractTrigger opener = OpenerTriggerOf(animated);
+                if (SwitchGates.IsOwnOpener(animated, opener))
+                {
+                    if (IsUsablePathGate(animated, opener, requireInteractable: true))
+                    {
+                        if (!animated.isBool || !animated.boolValue)
+                            return true;
+                        animated = null;
+                        return false;
+                    }
+                }
+                else if (!SwitchGates.HasControls(animated.triggerAnimator))
+                {
+                    animated = null;
+                    return false;
+                }
+            }
+            animated = null;
+            return SwitchGates.TryClassify(collider, interactableLayer, probePoint, out control);
         }
 
         /// <summary>
@@ -352,28 +634,28 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return null;
         }
 
-        private static int PhysicalMask => StartOfRound.Instance != null
-            ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
-            : ~0;
-
-        private const int InteractableObjectLayerFallback = 9;
-        private static int _interactableObjectLayer = -1;
-
         /// <summary>
-        /// #874 (asylum door). The layer vanilla puts door leaves on, resolved by name once; 9 when
-        /// the name is missing (it is layer 9 in every shipped build).
+        /// #1305 K2 (R31): the one door-leaf classifier - a collider owned by something that opens, open or shut (a
+        /// leaf is movable, so a cart it stops waits and is never declared immovable): a <see cref="DoorLock"/>, an
+        /// animator-owned operable gate (<see cref="AnimatedOwnerOf"/>, <see cref="IsUsablePathGate"/>, interactable or
+        /// not: a locked, unpowered or lockdown-disabled trigger is still a leaf), a Containment Lockdown gate (its
+        /// <see cref="ContainmentLockdownPanel"/>, else that gate prefab's own names) or a vanilla big door the terminal
+        /// opens.
+        /// Or a leaf a control beside it opens (<see cref="SwitchGates.IsControlLeaf"/>:
+        /// R1-R4b, open or shut, its control interactable or not).
         /// </summary>
-        private static int InteractableObjectLayer
+        internal static bool IsDoorLeaf(Collider collider)
         {
-            get
-            {
-                if (_interactableObjectLayer < 0)
-                {
-                    int resolved = LayerMask.NameToLayer("InteractableObject");
-                    _interactableObjectLayer = resolved >= 0 ? resolved : InteractableObjectLayerFallback;
-                }
-                return _interactableObjectLayer;
-            }
+            if (collider == null) return false;
+            if (collider.GetComponentInParent<DoorLock>() != null || IsUsablePathGate(AnimatedOwnerOf(collider), requireInteractable: false)
+                || collider.GetComponentInParent<ContainmentLockdownPanel>() != null)
+                return true;
+            TerminalAccessibleObject terminal = collider.GetComponentInParent<TerminalAccessibleObject>();
+            if (terminal != null && terminal.isBigDoor) return true;
+            for (Transform t = collider.transform; t != null; t = t.parent)
+                if (t.name == "ContainmentLockdownDoors" || t.name == "ContainmentLockdownBars" || t.name == "LGU_ContainmentLockdownGate")
+                    return true;
+            return SwitchGates.IsControlLeaf(collider, SwitchGates.InteractableObjectLayer);
         }
 
         /// <summary>
@@ -460,17 +742,33 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 : null;
         }
 
-        private static bool IsUsablePathGate(AnimatedObjectTrigger animated)
+        private static bool IsUsablePathGate(AnimatedObjectTrigger animated, bool requireInteractable = true)
+            => IsUsablePathGate(animated, OpenerTriggerOf(animated), requireInteractable);
+
+        private static bool IsUsablePathGate(AnimatedObjectTrigger animated, InteractTrigger trigger, bool requireInteractable)
         {
             if (animated == null || animated.triggerByChance || animated.triggerAnimator == null)
                 return false;
-            InteractTrigger trigger = animated.GetComponent<InteractTrigger>()
-                ?? animated.GetComponentInParent<InteractTrigger>()
-                ?? animated.GetComponentInChildren<InteractTrigger>(true);
             return trigger != null
-                && trigger.interactable
+                && (!requireInteractable || trigger.interactable)
                 && !trigger.holdInteraction
                 && !trigger.isLadder;
+        }
+
+        /// <summary>
+        /// The InteractTrigger players use for <paramref name="animated"/>: on it, else above it, else the
+        /// first below it, inactive or not.
+        /// </summary>
+        private static InteractTrigger OpenerTriggerOf(AnimatedObjectTrigger animated)
+        {
+            if (animated == null)
+                return null;
+            InteractTrigger trigger = animated.GetComponent<InteractTrigger>();
+            if (trigger == null)
+                trigger = animated.GetComponentInParent<InteractTrigger>();
+            if (trigger == null)
+                trigger = animated.GetComponentInChildren<InteractTrigger>(true);
+            return trigger;
         }
 
         private static bool DoorIsOpen(DoorLock door)

@@ -218,6 +218,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private static SideObjectiveTrialTarget T(string anchor, string path = "") => new SideObjectiveTrialTarget(anchor, path);
 
+        // #1614 W1 (C1): step labels are in row form (verb + the object, sentence case). The rewrites are
+        // INFERRED and unverified against the trial props; the probes and tick counts are unchanged and
+        // steps are selected by cumulative tick order, so repeated labels ("Press the button") are safe.
         private static readonly SideObjectiveTrialDefinition[] Definitions =
         {
             // Release, Expanded Facility. Parts: ItemConsumer -> TriggerCounter (3 entries, bools
@@ -230,9 +233,9 @@ namespace Y4NGZCompany.Contracts._Shared
                 null, "TrialVictimThing",
                 new[]
                 {
-                    S("Insert machine parts", 3, P(Counter, "TrialVictimThing", "InsertTrigger")),
-                    S("Use gas tank", 1, P(Active, "GeneratorContainer", "GasTank")),
-                    S("Press button", 1, P(State, "TrialVictimThing", "", "VictimStageF")),
+                    S("Insert the machine parts", 3, P(Counter, "TrialVictimThing", "InsertTrigger")),
+                    S("Use the gas tank", 1, P(Active, "GeneratorContainer", "GasTank")),
+                    S("Press the button", 1, P(State, "TrialVictimThing", "", "VictimStageF")),
                 },
                 S("Revelation door open", 1, P(Inactive, "RevelationDoorContainer", "RevelationDoor")),
                 new[] { T("TrialVictimThing"), T("GeneratorContainer"), T("RevelationDoorContainer") }),
@@ -247,13 +250,13 @@ namespace Y4NGZCompany.Contracts._Shared
                 null, "HangingCross",
                 new[]
                 {
-                    S("Switch channel", 3,
+                    S("Switch the channel", 3,
                         P(Bool, "HangingCross", "BigButton", "PressA"),
                         P(Bool, "HangingCross", "BigButton", "PressB"),
                         P(Bool, "HangingCross", "BigButton", "PressC")),
-                    S("Press", 1, P(State, "HangingCross", "", "HangingCrossStageB", "HangingCrossStageC", "HangingCrossStageD")),
-                    S("Use gas tank", 1, P(Active, "GeneratorContainer", "GasTank")),
-                    S("Press", 1, P(State, "HangingCross", "", "HangingCrossStageD")),
+                    S("Press the button", 1, P(State, "HangingCross", "", "HangingCrossStageB", "HangingCrossStageC", "HangingCrossStageD")),
+                    S("Use the gas tank", 1, P(Active, "GeneratorContainer", "GasTank")),
+                    S("Press the button", 1, P(State, "HangingCross", "", "HangingCrossStageD")),
                 },
                 S("Liver spawned", 1, P(Active, "HangingCross", "Liverspawner")),
                 new[] { T("HangingCross"), T("GeneratorContainer"), T("RadioContainer"), T("RadioContainer 1"), T("RadioContainer 2") }),
@@ -267,16 +270,16 @@ namespace Y4NGZCompany.Contracts._Shared
                 null, "RackAnimContainer",
                 new[]
                 {
-                    S("Insert false article", 8, P(Counter, "RackAnimContainer", "ArticleInserter")),
-                    S("Press", 1, P(State, "RackAnimContainer", "",
+                    S("Insert the false article", 8, P(Counter, "RackAnimContainer", "ArticleInserter")),
+                    S("Press the button", 1, P(State, "RackAnimContainer", "",
                         "RackAnimStateR", "RackAnimStateS", "RackAnimStateS 0", "RackAnimStateS 0 0",
                         "RackAnimStateT", "RackAnimStateU", "RackAnimStateV", "RackAnimStateW")),
-                    S("Turn valve", 3,
+                    S("Turn the valve", 3,
                         P(Bool, "RackAnimContainer", "", "StateS1"),
                         P(Bool, "RackAnimContainer", "", "StateS2"),
                         P(Bool, "RackAnimContainer", "", "StateS3")),
-                    S("Press", 1, P(State, "RackAnimContainer", "", "RackAnimStateV", "RackAnimStateW")),
-                    S("Turn valve", 1, P(State, "RackAnimContainer", "", "RackAnimStateW")),
+                    S("Press the button", 1, P(State, "RackAnimContainer", "", "RackAnimStateV", "RackAnimStateW")),
+                    S("Turn the valve", 1, P(State, "RackAnimContainer", "", "RackAnimStateW")),
                 },
                 S("Charred diamond spawned", 1, P(Active, "RackAnimContainer", "CharredDiamond")),
                 new[] { T("RackAnimContainer"), T("ValveSetA"), T("ValveSetB"), T("ValveSetC") }),
@@ -291,16 +294,16 @@ namespace Y4NGZCompany.Contracts._Shared
                 null, "GrinderMachineContainer",
                 new[]
                 {
-                    S("Use gas tank", 3,
+                    S("Use the gas tank", 3,
                         P(Active, "Trial", "GrinderMachineContainer/GasTank"),
                         P(Active, "Trial", "GrinderMachineContainer (1)/GasTank"),
                         P(Active, "Trial", "GrinderMachineContainer (2)/GasTank"),
                         P(Active, "Trial", "GrinderMachineContainer (3)/GasTank"),
                         P(Active, "Trial", "GrinderMachineContainer (4)/GasTank"),
                         P(Active, "Trial", "GrinderMachineContainer (5)/GasTank")),
-                    S("Insert gore", 3, P(Counter, "Trial", "StufferContainer/GoreInsert1")),
-                    S("Press", 1, P(State, "Trial", "StufferContainer", "StufferSend", "StufferSendPost", "StufferGrind")),
-                    S("Insert Blue key", 1, P(State, "Trial", "StufferContainer", "StufferGrind")),
+                    S("Insert the gore", 3, P(Counter, "Trial", "StufferContainer/GoreInsert1")),
+                    S("Press the button", 1, P(State, "Trial", "StufferContainer", "StufferSend", "StufferSendPost", "StufferGrind")),
+                    S("Insert the blue key", 1, P(State, "Trial", "StufferContainer", "StufferGrind")),
                 },
                 S("Diamonds spawned", 1, P(Active, "Trial", "StufferContainer/diamondSpawner")),
                 new[]
@@ -320,12 +323,12 @@ namespace Y4NGZCompany.Contracts._Shared
                 null, "AcidTrapContainer",
                 new[]
                 {
-                    S("Use gas tank", 1,
+                    S("Use the gas tank", 1,
                         P(Active, "AcidTrapContainer", "FuelTrigger/GasTank"),
                         P(Active, "AcidTrapContainer", "FuelTrigger (1)/GasTank"),
                         P(Active, "AcidTrapContainer", "FuelTrigger (2)/GasTank"),
                         P(Active, "AcidTrapContainer", "FuelTrigger (3)/GasTank")),
-                    S("Use acid canister", 2, P(Counter, "AcidTrapContainer", "Poison")),
+                    S("Use the acid canister", 2, P(Counter, "AcidTrapContainer", "Poison")),
                 },
                 S("Reward spawned", 1, P(Active, "AcidTrapContainer", "RewardSpawner")),
                 new[] { T("AcidTrapContainer") }),
@@ -341,18 +344,18 @@ namespace Y4NGZCompany.Contracts._Shared
                 RoartSceneName, "Environment/RitualStuff",
                 new[]
                 {
-                    S("Remove body", 1,
+                    S("Remove the body", 1,
                         P(ColliderOff, "Environment/RitualStuff", "GhostGirlNooseSpot/InteractTrigger"),
                         P(ColliderOff, "Environment/RitualStuff", "GhostGirlNooseSpot (1)/InteractTrigger"),
                         P(ColliderOff, "Environment/RitualStuff", "GhostGirlNooseSpot (2)/InteractTrigger"),
                         P(ColliderOff, "Environment/RitualStuff", "GhostGirlNooseSpot (3)/InteractTrigger")),
-                    S("Place body", 1, P(State, "Environment/RitualStuff", "Table",
+                    S("Place the body", 1, P(State, "Environment/RitualStuff", "Table",
                         "TableAnimA2", "TableAnimA", "TableAnimB", "TableAnimC", "TableAnimD")),
-                    S("Use blade", 3,
+                    S("Use the blade", 3,
                         P(State, "Environment/RitualStuff", "Table", "TableAnimB", "TableAnimC", "TableAnimD"),
                         P(State, "Environment/RitualStuff", "Table", "TableAnimC", "TableAnimD"),
                         P(State, "Environment/RitualStuff", "Table", "TableAnimD")),
-                    S("Collect head", 1, P(Inactive, "Environment/RitualStuff", "Table/InteractTrigger (4)")),
+                    S("Collect the head", 1, P(Inactive, "Environment/RitualStuff", "Table/InteractTrigger (4)")),
                 },
                 S("Bury head", 1,
                     P(Active, "Environment/RitualStuff", "DirtPile/DirtPileTop"),
@@ -397,19 +400,30 @@ namespace Y4NGZCompany.Contracts._Shared
         /// </summary>
         internal static string ProgressLabel(SideObjectiveTrialDefinition definition, int count, int required)
         {
+            int step = CurrentStep(definition, count, required);
+            return step >= 0 ? definition.Steps[step].Label : Fallback.Title;
+        }
+
+        /// <summary>
+        /// #1614. The index of the step at the first cumulative tick boundary the aggregate count has not
+        /// reached, or -1 when there is none to name: no definition, a degraded reading (its required is
+        /// not the table's), or every tick reached.
+        /// </summary>
+        internal static int CurrentStep(SideObjectiveTrialDefinition definition, int count, int required)
+        {
             if (definition == null || required != definition.Required || count >= required)
-                return Fallback.Title;
+                return -1;
 
             int remaining = Math.Max(count, 0);
             for (int i = 0; i < definition.Steps.Length; i++)
             {
-                SideObjectiveTrialStep step = definition.Steps[i];
-                if (remaining < step.Ticks)
-                    return step.Label;
-                remaining -= step.Ticks;
+                int ticks = definition.Steps[i].Ticks;
+                if (remaining < ticks)
+                    return i;
+                remaining -= ticks;
             }
 
-            return Fallback.Title;
+            return -1;
         }
 
         /// <summary>

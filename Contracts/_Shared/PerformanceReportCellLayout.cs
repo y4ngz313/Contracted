@@ -8,10 +8,8 @@ namespace Y4NGZCompany.Contracts._Shared
     /// </summary>
     internal readonly struct ReportCellLayoutTuning
     {
-        /// <summary>Width of a 1x cell per unit of its own height - the cell's aspect.</summary>
+        /// <summary>Width of a cell per unit of its own height - the cell's aspect.</summary>
         internal readonly float CellWidthPerCellHeight;
-        /// <summary>How much wider the GRADE cell is than a 1x cell.</summary>
-        internal readonly float GradeWidthMultiplier;
         internal readonly float Gap;
         internal readonly float GapMaxRowHeightFraction;
         internal readonly float GapMaxRowWidthFraction;
@@ -20,7 +18,6 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal ReportCellLayoutTuning(
             float cellWidthPerCellHeight,
-            float gradeWidthMultiplier,
             float gap,
             float gapMaxRowHeightFraction,
             float gapMaxRowWidthFraction,
@@ -28,7 +25,6 @@ namespace Y4NGZCompany.Contracts._Shared
             float verticalMarginRowFraction)
         {
             CellWidthPerCellHeight = cellWidthPerCellHeight;
-            GradeWidthMultiplier = gradeWidthMultiplier;
             Gap = gap;
             GapMaxRowHeightFraction = gapMaxRowHeightFraction;
             GapMaxRowWidthFraction = gapMaxRowWidthFraction;
@@ -77,6 +73,29 @@ namespace Y4NGZCompany.Contracts._Shared
         }
     }
 
+    /// <summary>
+    /// #1684 S5: where the row goes vertically inside its block: its top edge and its height. The footer lines take
+    /// the reserve under the row (#1702 S2b: <see cref="FooterHeight"/>, a line's reserve per footer line).
+    /// </summary>
+    internal readonly struct ReportRowVerticalPlacement
+    {
+        internal readonly float Top;
+        internal readonly float Height;
+        internal readonly float FooterHeight;
+
+        internal ReportRowVerticalPlacement(float top, float height, float footerHeight)
+        {
+            Top = top;
+            Height = height;
+            FooterHeight = footerHeight;
+        }
+
+        internal float CenterY => Top - Height * 0.5f;
+
+        /// <summary>#1702 S2b: the bottom edge of the last footer line's reserve.</summary>
+        internal float FooterBottom => Top - Height - FooterHeight;
+    }
+
 
     /// <summary>
     /// #1204: where the bottom-row cells go, as a pure function of the row's own rect.
@@ -87,9 +106,9 @@ namespace Y4NGZCompany.Contracts._Shared
     /// one - left the same row width to five narrower-than-needed cells and rendered as a
     /// small block floating in the middle of the report.
     ///
-    /// Here the cells always span the row: the row's width minus its gaps is divided among
-    /// the cells by their width multipliers, so five cells and six cells both reach both
-    /// edges and only the individual cell gets wider or narrower. Height is the dependent
+    /// Here the cells always span the row: the row's width minus its gaps is divided equally
+    /// among the cells (#1684 S5: five equal cells, GRADE included), so a row reaches both
+    /// edges whatever its cell count and only the individual cell gets wider or narrower. Height is the dependent
     /// term - a cell is as tall as its own width allows (<see cref="ReportCellLayoutTuning.CellWidthPerCellHeight"/>),
     /// capped by the row's inset band so it can never spill over the band plate, and centred
     /// in the band. That makes the proportion identical on the measured band plate, on the
@@ -151,16 +170,98 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         /// <summary>
-        /// The box for cell <paramref name="index"/> of <paramref name="cellCount"/>, in row
-        /// fractions. <paramref name="gradeIndex"/> is the GRADE cell's position, or a value
-        /// outside the row when there is none.
+        /// #1684 S5: sheet column <paramref name="pixel"/> (left to right) of a Simple Image's sprite
+        /// <paramref name="sheetWidth"/> pixels wide, in the local x of the rect the Image stretches it over
+        /// (<paramref name="rectMinX"/>, <paramref name="rectWidth"/> wide): a pixel lands at the same fraction of the rect.
+        /// </summary>
+        internal static float SheetColumnToLocalX(float pixel, float sheetWidth, float rectMinX, float rectWidth)
+        {
+            return sheetWidth > 0f ? rectMinX + pixel / sheetWidth * rectWidth : rectMinX;
+        }
+
+        /// <summary>
+        /// #1684 S5: sheet row <paramref name="rowFromTop"/> (top-down, as the PNG stores it) of a sprite
+        /// <paramref name="sheetHeight"/> pixels tall, in the local y of the rect it is stretched over
+        /// (<paramref name="rectMaxY"/> its top edge, <paramref name="rectHeight"/> tall).
+        /// </summary>
+        internal static float SheetRowToLocalY(float rowFromTop, float sheetHeight, float rectMaxY, float rectHeight)
+        {
+            return sheetHeight > 0f ? rectMaxY - rowFromTop / sheetHeight * rectHeight : rectMaxY;
+        }
+
+        /// <summary>
+        /// #1684 S5: the row's top and height in a block running from <paramref name="blockTop"/> down to
+        /// <paramref name="blockBottom"/>, with <paramref name="footerReserve"/> kept under the row for the footer line.
+        /// The row is as tall as the width asks for (<paramref name="heightForWidth"/>) and the block allows, within
+        /// <paramref name="rowHeightMin"/>..<paramref name="rowHeightMax"/>. A <paramref name="centered"/> block (the
+        /// vanilla grid's COLLECTED rows, the band plate) is a ceiling whatever the minimum says - a taller row would
+        /// reach the player boxes or the plate's edges - and the row with its footer is centred in it, the way vanilla's
+        /// COLLECTED box sits in its rows. Otherwise (the measured text band) the row grows downward from the block's
+        /// top, never upward into the player boxes, and never so far that its footer passes <paramref name="floorY"/>
+        /// (the panel's bottom, when it is known), the minimum included.
+        ///
+        /// <para>#1702 S2b: <paramref name="footerReserve"/> is one line's. The block and the floor hold the row and the
+        /// first of <paramref name="footerLines"/> lines, placed exactly as a one-line report; each further line is
+        /// reserved under the one before it, past the block. On the vanilla grid the block is 58.58 units, the cells
+        /// need about 41 of them to hold their type and a line is 15, so a second line inside it would shrink the
+        /// cells past legibility: receipts never move or shrink the cells. The reservation is one line's even with
+        /// no footer, so the cells sit at one height either way.</para>
+        /// </summary>
+        internal static ReportRowVerticalPlacement PlaceRowInBlock(
+            float blockTop,
+            float blockBottom,
+            float heightForWidth,
+            float footerReserve,
+            float rowHeightMin,
+            float rowHeightMax,
+            bool centered,
+            float floorY = float.NegativeInfinity,
+            int footerLines = 1)
+        {
+            float cellRoom = blockTop - blockBottom - footerReserve;
+            float height = Clamp(
+                cellRoom < heightForWidth ? cellRoom : heightForWidth,
+                rowHeightMin,
+                rowHeightMax);
+            float ceiling = centered ? cellRoom : blockTop - floorY - footerReserve;
+            if (height > ceiling)
+                height = ceiling > 1f ? ceiling : 1f;
+
+            float top = centered
+                ? (blockTop + blockBottom) * 0.5f + (height + footerReserve) * 0.5f
+                : blockTop;
+            return new ReportRowVerticalPlacement(top, height, FooterReserveFor(footerReserve, footerLines));
+        }
+
+        /// <summary>
+        /// #1702 S2b: the reserve under the row for <paramref name="footerLines"/> footer lines, a
+        /// <paramref name="lineReserve"/> each and one line's with none, so the cells sit at one height either way.
+        /// </summary>
+        internal static float FooterReserveFor(float lineReserve, int footerLines)
+        {
+            return lineReserve * (footerLines > 1 ? footerLines : 1);
+        }
+
+        /// <summary>
+        /// #1702 S2b: footer line <paramref name="line"/>'s bottom and top edges as offsets below the row's bottom
+        /// edge (negative): a <paramref name="lineReserve"/> per line from the row down, each line
+        /// <paramref name="gap"/> under the reserve's top. Line 0 is the #1684 S5 footer line's rect.
+        /// </summary>
+        internal static void FooterLineOffsets(int line, float lineReserve, float gap, out float bottom, out float top)
+        {
+            int index = line > 0 ? line : 0;
+            bottom = -lineReserve * (index + 1);
+            top = -lineReserve * index - gap;
+        }
+
+        /// <summary>
+        /// The box for cell <paramref name="index"/> of <paramref name="cellCount"/> equal cells, in row fractions.
         /// </summary>
         internal static ReportCellRect Solve(
             in ReportCellLayoutTuning tuning,
             float rowWidth,
             float rowHeight,
             int cellCount,
-            int gradeIndex,
             int index)
         {
             int count = cellCount > 1 ? cellCount : 1;
@@ -169,18 +270,11 @@ namespace Y4NGZCompany.Contracts._Shared
             float height = rowHeight > 1f ? rowHeight : 1f;
 
             float gap = GapFor(tuning, width, height, count);
-            float totalMultiplier = MultiplierBefore(tuning, count, gradeIndex);
-            float unit = totalMultiplier > 0f
-                ? (width - gap * (count - 1)) / totalMultiplier
-                : width;
-            if (unit < 1f)
-                unit = 1f;
-
-            float cellLeft = unit * MultiplierBefore(tuning, index, gradeIndex) + gap * index;
-            float cellWidth = unit * (index == gradeIndex ? tuning.GradeWidthMultiplier : 1f);
+            float cellWidth = CellWidth(width, gap, count);
+            float cellLeft = (cellWidth + gap) * index;
 
             float band = BandHeight(tuning, height);
-            float natural = tuning.CellWidthPerCellHeight > 0f ? unit / tuning.CellWidthPerCellHeight : band;
+            float natural = tuning.CellWidthPerCellHeight > 0f ? cellWidth / tuning.CellWidthPerCellHeight : band;
             float cellHeight = natural > 0f && natural < band ? natural : band;
             float minY = (height - cellHeight) * 0.5f / height;
 
@@ -205,30 +299,28 @@ namespace Y4NGZCompany.Contracts._Shared
         internal static float RowHeightForWidth(
             in ReportCellLayoutTuning tuning,
             float rowWidth,
-            int cellCount,
-            int gradeIndex)
+            int cellCount)
         {
             if (cellCount <= 0 || tuning.CellWidthPerCellHeight <= 0f)
                 return 0f;
 
             float width = rowWidth > 1f ? rowWidth : 1f;
-            float totalMultiplier = MultiplierBefore(tuning, cellCount, gradeIndex);
-            if (totalMultiplier <= 0f)
-                return 0f;
-
             float height = width;
             for (int pass = 0; pass < 3; pass++)
             {
                 float gap = GapFor(tuning, width, height, cellCount);
-                float unit = (width - gap * (cellCount - 1)) / totalMultiplier;
-                if (unit < 1f)
-                    unit = 1f;
-
-                float cellHeight = unit / tuning.CellWidthPerCellHeight;
+                float cellHeight = CellWidth(width, gap, cellCount) / tuning.CellWidthPerCellHeight;
                 height = cellHeight + 2f * VerticalMargin(tuning, height);
             }
 
             return height;
+        }
+
+        // One equal cell's width: the row less its gaps, shared out, never under a unit.
+        private static float CellWidth(float rowWidth, float gap, int cellCount)
+        {
+            float cellWidth = (rowWidth - gap * (cellCount - 1)) / cellCount;
+            return cellWidth > 1f ? cellWidth : 1f;
         }
 
         /// <summary>
@@ -271,21 +363,6 @@ namespace Y4NGZCompany.Contracts._Shared
                 gap = ceiling / (cellCount - 1);
 
             return gap;
-        }
-
-        /// <summary>
-        /// Total width multiplier of the first <paramref name="cells"/> cells. Called with the
-        /// cell count it is the row's total; called with an index it is everything left of
-        /// that cell.
-        /// </summary>
-        private static float MultiplierBefore(in ReportCellLayoutTuning tuning, int cells, int gradeIndex)
-        {
-            if (cells <= 0)
-                return 0f;
-
-            return gradeIndex >= 0 && gradeIndex < cells
-                ? cells - 1f + tuning.GradeWidthMultiplier
-                : cells;
         }
 
         private static float Clamp(float value, float min, float max)

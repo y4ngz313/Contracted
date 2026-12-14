@@ -1,25 +1,16 @@
 using System;
 using System.Collections;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
-using UnityEngine.AI;
 
 namespace Y4NGZCompany.Escalations.Bundy.AI;
 
 public abstract partial class BundyAIBase
 {
-    // #321 (C8): long enough for the DoFinisher transition to complete on a 0.25s crossfade, short
-    // enough that the sample still lands inside the finisher rather than its exit.
-    private const float FinisherAnimatorBranchSampleDelaySeconds = 0.4f;
-
     // #716 F4: both of these describe a steady state (Y4NGZInteractions absent, or a variant the
     // bundle cannot play), not an event. They fired at Warning on every single finisher; once per
     // Bundy is enough to diagnose either.
@@ -28,60 +19,27 @@ public abstract partial class BundyAIBase
 
     protected bool BeginChainsawFinisherVictim(PlayerControllerB victim, int bodyIndex)
     {
-        if (BundyVictimInteractionsBridge.ConfigEnabled)
-        {
-            if (BundyVictimInteractionsBridge.IsAvailable &&
-                BeginChainsawFinisherVictimInteractions(victim, bodyIndex))
-            {
-                return true;
-            }
+        if (BundyVictimInteractionsBridge.IsAvailable && BeginChainsawFinisherVictimInteractions(victim, bodyIndex))
+            return true;
 
-            WarnOnce(
-                ref _warnedChainsawInteractionsUnavailable,
-                $"Chainsaw victim Interactions path unavailable for {PlayerLabel(victim)}; " +
-                $"bodyIndex={bodyIndex}. Falling back to legacy victim presentation mode. " +
-                "Logged once per Bundy.");
-        }
-
+        WarnOnce(
+            ref _warnedChainsawInteractionsUnavailable,
+            $"Chainsaw victim Interactions path unavailable for {PlayerLabel(victim)}; " +
+            $"bodyIndex={bodyIndex}. No paired finisher; the Stranger's hit lands as a plain attack. " +
+            "Logged once per Bundy.");
         _activeChainsawFinisherUsesInteractions = false;
-        return BeginPairedVictimSequence(
-            victim,
-            new[] { GetChainsawFinisherVictimClipId(bodyIndex) },
-            BundyVictimAnchorMode.SourcePairRoot,
-            ChainsawFinisherActionId(bodyIndex),
-            startAttackerPlayable: false);
+        return false;
     }
 
+    /// <summary>Preload's per-variant verdict, so a variant whose clip cannot load is never selected.</summary>
     protected bool IsChainsawFinisherVictimReady(int bodyIndex)
     {
-        if (BundyVictimInteractionsBridge.ConfigEnabled && BundyVictimInteractionsBridge.IsAvailable)
-        {
-            // #321 (C6): readiness used to be unconditionally true on the Interactions path, so a
-            // body index whose clip never made it into the animationbundle was still selected and
-            // then animated nothing. Preload gives a real per-variant verdict; fall back to the
-            // legacy clip registry only when that variant is proven dead.
-            if (BundyVictimInteractionsBridge.IsVariantAvailable(bodyIndex))
-                return true;
-
-            return BundyVictimPlayableController.IsClipReady(GetChainsawFinisherVictimClipId(bodyIndex));
-        }
-
-        return BundyVictimPlayableController.IsClipReady(GetChainsawFinisherVictimClipId(bodyIndex));
+        return BundyVictimInteractionsBridge.IsAvailable && BundyVictimInteractionsBridge.IsVariantAvailable(bodyIndex);
     }
 
     protected bool IsChainsawFinisherVictimPoolReady()
     {
-        if (BundyVictimInteractionsBridge.ConfigEnabled &&
-            BundyVictimInteractionsBridge.IsAvailable &&
-            BundyVictimInteractionsBridge.IsAnyVariantAvailable())
-        {
-            return true;
-        }
-
-        return BundyVictimPlayableController.IsClipSequenceReady(
-            BundyVictimClipId.ChainsawNeckSlash,
-            BundyVictimClipId.ChainsawSawMiddle,
-            BundyVictimClipId.ChainsawStabLift);
+        return BundyVictimInteractionsBridge.IsAvailable && BundyVictimInteractionsBridge.IsAnyVariantAvailable();
     }
 
     /// <summary>
@@ -132,39 +90,41 @@ public abstract partial class BundyAIBase
         if (victim == null || victim.isPlayerDead)
             return false;
 
+        // What actually started on this client: the bridge's own tracking, not a local bool set
+        // before any client reported back. Tracking (not API liveness) is the question, so a
+        // session that reached its natural end just before the release RPC still counts.
         if (_activeChainsawFinisherUsesInteractions)
-        {
-            // #321 (B3): this used to short-circuit on a local bool that was set before any client
-            // reported back, so a failed TryStartInteraction still claimed an active victim
-            // animation and the lethal impact fired over a T-pose. Consult what actually started:
-            // the bridge's own tracking, or the legacy playable if this client fell back to it.
-            // Tracking (not API liveness) is the question, so a session that reached its natural
-            // end just before the release RPC does not abort the finisher.
-            if (BundyVictimInteractionsBridge.IsVictimFinisherTracked(victim, bodyIndex))
-                return true;
+            return BundyVictimInteractionsBridge.IsVictimFinisherTracked(victim, bodyIndex);
 
-            if (_chainsawFinisherVictimFallbackLocal &&
-                IsPairedVictimPlayableActive(victim, GetChainsawFinisherVictimClipId(bodyIndex)))
-            {
-                return true;
-            }
-
-            return false;
-        }
-
-        return BundyVictimInteractionsBridge.IsVictimFinisherActive(victim, bodyIndex) ||
-            IsPairedVictimPlayableActive(victim, GetChainsawFinisherVictimClipId(bodyIndex));
+        return BundyVictimInteractionsBridge.IsVictimFinisherActive(victim, bodyIndex);
     }
 
     protected void ReleaseChainsawFinisherVictim(PlayerControllerB victim, int bodyIndex, string reason)
     {
-        if (_activeChainsawFinisherUsesInteractions)
-        {
-            ReleaseChainsawFinisherVictimInteractions(victim, bodyIndex, reason);
+        int playerIndex = GetPlayerIndex(victim);
+        if (playerIndex < 0)
             return;
+
+        string releaseReason = string.IsNullOrEmpty(reason) ? "Bundy chainsaw finisher release" : reason;
+        bool interrupted = IsInterruptedReleaseReason(releaseReason);
+        if (IsServer)
+        {
+            uint generation = _finisherSnapshot.Value.Generation;
+            ReleaseChainsawVictimInteractionsClientRpc(generation, releaseReason, interrupted);
+            // After the RPC: receivers tear down with its reason; the snapshot backs up a missed one.
+            ReleaseFinisherSnapshotServer(releaseReason);
+        }
+        else
+        {
+            ReleaseFinisherPresentationLocal(releaseReason, interrupted);
         }
 
-        ReleasePairedVictimPlayable(victim, GetChainsawFinisherVictimClipId(bodyIndex), reason);
+        _activeChainsawFinisherUsesInteractions = false;
+        if (inSpecialAnimationWithPlayer == victim)
+        {
+            inSpecialAnimationWithPlayer = null;
+            inSpecialAnimation = false;
+        }
     }
 
     private bool BeginChainsawFinisherVictimInteractions(PlayerControllerB victim, int bodyIndex)
@@ -173,16 +133,14 @@ public abstract partial class BundyAIBase
         if (playerIndex < 0 || victim == null || victim.isPlayerDead)
             return false;
 
-        BundyVictimClipId clipId = GetChainsawFinisherVictimClipId(bodyIndex);
-        double startTime = NetworkManager.Singleton != null
-            ? NetworkManager.Singleton.ServerTime.Time
-            : Time.timeAsDouble;
-        Quaternion pairedRotation = GetPairedVictimRotation(victim, clipId);
-        Vector3 pairedOrigin = GetPairedVictimOrigin(victim, clipId, pairedRotation);
+        // #1702 S11 D1: the start BeginTimedAction captured for this finisher. The snapshot, the
+        // begin RPC and the local begin all reuse it; nothing re-reads the clock here.
+        double startTime = _finisherTimeline.Start;
+        Quaternion pairedRotation = GetPairedVictimRotation(victim);
+        Vector3 pairedOrigin = GetPairedVictimOrigin(victim, pairedRotation);
         string pairedActionId = ChainsawFinisherActionId(bodyIndex);
-        // The legacy proxy applied ChainsawFinisherVictimYawOffset (180 = face Bundy) inside the
-        // playable controller; the Interactions lock positions the real player directly, so the
-        // yaw offset must be folded into the lock rotation here or the victim faces away.
+        // The Interactions lock positions the real player directly, so ChainsawFinisherVictimYawOffset
+        // (180 = face Bundy) is folded into the lock rotation here or the victim faces away.
         float victimYawOffset = BundyPlugin.ModConfig?.ChainsawFinisherVictimYawOffset?.Value ?? 180f;
         Quaternion victimLockRotation = pairedRotation * Quaternion.Euler(0f, victimYawOffset, 0f);
 
@@ -197,8 +155,24 @@ public abstract partial class BundyAIBase
             $"bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, action='{pairedActionId}', " +
             $"origin={FormatVector(pairedOrigin)}, yaw={pairedRotation.eulerAngles.y:F1}, networkStart={startTime:F3}.");
 
+        WriteFinisherPlaytestLine(
+            $"BundyFinisherPair resolved: player={PlayerLabel(victim)}, bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, " +
+            $"pairScale={GetChainsawFinisherRigScale():F2}, pairDistance={GetChainsawFinisherVictimLocalOffset().z:F2}m.");
+
+        BundyFinisherSnapshot snapshot = BundyFinisherSnapshot.Active(
+            0,
+            playerIndex,
+            bodyIndex,
+            startTime,
+            pairedOrigin,
+            victimLockRotation,
+            transform.position,
+            pairedRotation);
         if (IsServer)
         {
+            // #1702 S11 D3: Active before the begin RPC, so a client that misses the RPC or joins
+            // mid-action reconciles to this same finisher.
+            uint generation = WriteFinisherSnapshotActiveServer(snapshot);
             BeginChainsawVictimInteractionsClientRpc(
                 playerIndex,
                 Mathf.Clamp(bodyIndex, 0, 2),
@@ -207,83 +181,20 @@ public abstract partial class BundyAIBase
                 victimLockRotation,
                 transform.position,
                 pairedRotation,
-                pairedActionId);
+                generation);
+            return true;
         }
-        else
+
+        // A non-server owner: local-only (no snapshot, no generation), same timeline and the same
+        // begin every receiver runs.
+        if (!BeginFinisherPresentationLocal(snapshot, "local owner begin"))
         {
-            BeginPairedActionRootLock(transform.position, pairedRotation);
-            // #321 (A1): suppress before the animation starts, so the very first pinned frame
-            // cannot generate a contact impulse between Bundy's capsule and the victim controller.
-            BundyFinisherCollisionSuppressor.Suppress(this, victim, $"chainsaw finisher begin ({pairedActionId})");
-            if (!TryStartChainsawVictimInteractionsLocal(victim, bodyIndex, startTime, pairedOrigin, victimLockRotation, pairedActionId))
-            {
-                BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, "chainsaw finisher local start failed");
-                EndFinisherGoreBloodFX("chainsaw finisher local start failed"); // #322
-                _activeChainsawFinisherUsesInteractions = false;
-                return false;
-            }
-
-            // #321: the pair holds its authored separation for the whole action, not just the entry
-            // frame. Armed after the victim lock exists so the first correction has a pin to move.
-            BeginPairedFinisherAlignment(victim, pairedOrigin, pairedActionId, bodyIndex);
-
-            // #297/#323: the server path arms this inside the ClientRpc instead.
-            BeginSawCuttingLocal(Mathf.Clamp(bodyIndex, 0, 2), pairedActionId, victim);
+            RunFinisherLocalTeardown("chainsaw finisher local start failed");
+            _activeChainsawFinisherUsesInteractions = false;
+            return false;
         }
 
         return true;
-    }
-
-    private void ReleaseChainsawFinisherVictimInteractions(PlayerControllerB victim, int bodyIndex, string reason)
-    {
-        int playerIndex = GetPlayerIndex(victim);
-        if (playerIndex < 0)
-            return;
-
-        string releaseReason = string.IsNullOrEmpty(reason) ? "Bundy chainsaw finisher release" : reason;
-        bool interrupted = IsInterruptedReleaseReason(releaseReason);
-        if (IsServer)
-        {
-            ReleaseChainsawVictimInteractionsClientRpc(
-                playerIndex,
-                Mathf.Clamp(bodyIndex, 0, 2),
-                releaseReason,
-                interrupted,
-                endAttacker: true);
-        }
-        else
-        {
-            StopChainsawVictimInteractionsLocal(victim, bodyIndex, releaseReason, interrupted);
-            if (_chainsawFinisherVictimFallbackLocal)
-                BundyVictimPlayableController.End(victim, GetChainsawFinisherVictimClipId(bodyIndex), releaseReason);
-            BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, $"chainsaw finisher release: {releaseReason}");
-            EndFinisherGoreBloodFX($"chainsaw finisher release: {releaseReason}"); // #322
-            BundyAttackerPlayableController.EndActive(this, releaseReason);
-            ClearPairedActionRootLock();
-            // #297/#323: the server path disarms inside the ClientRpc instead.
-            EndSawCuttingLocal($"chainsaw finisher release: {releaseReason}", interrupted);
-        }
-
-        _activeChainsawFinisherUsesInteractions = false;
-        _chainsawFinisherVictimFallbackLocal = false;
-        if (inSpecialAnimationWithPlayer == victim)
-        {
-            inSpecialAnimationWithPlayer = null;
-            inSpecialAnimation = false;
-        }
-    }
-
-    private static BundyVictimClipId GetChainsawFinisherVictimClipId(int bodyIndex)
-    {
-        switch (Mathf.Clamp(bodyIndex, 0, 2))
-        {
-            case 0:
-                return BundyVictimClipId.ChainsawNeckSlash;
-            case 1:
-                return BundyVictimClipId.ChainsawSawMiddle;
-            default:
-                return BundyVictimClipId.ChainsawStabLift;
-        }
     }
 
     private static string ChainsawFinisherActionId(int bodyIndex)
@@ -326,320 +237,53 @@ public abstract partial class BundyAIBase
             : 0;
     }
 
-    private bool BeginPairedVictimSequence(
-        PlayerControllerB victim,
-        BundyVictimClipId[] clipIds,
-        BundyVictimAnchorMode anchorMode,
-        string pairedActionId = null,
-        bool startAttackerPlayable = true)
+    private Vector3 GetPairedVictimOrigin(PlayerControllerB victim, Quaternion pairedRotation)
     {
-        int playerIndex = GetPlayerIndex(victim);
-        if (playerIndex < 0)
-            return false;
-
-        if (!BundyVictimPlayableController.IsClipSequenceReady(clipIds))
-        {
-            LogAnimEvent(nameof(BeginPairedVictimSequence), $"victim playable not registered; sequence={FormatClipSequence(clipIds)}");
-            return false;
-        }
-
-        double startTime = NetworkManager.Singleton != null
-            ? NetworkManager.Singleton.ServerTime.Time
-            : Time.timeAsDouble;
-        BundyVictimClipId firstClip = clipIds != null && clipIds.Length > 0 ? clipIds[0] : BundyVictimClipId.PressUpThrow;
-        Quaternion pairedRotation = GetPairedVictimRotation(victim, firstClip);
-        Vector3 pairedOrigin = GetPairedVictimOrigin(victim, firstClip, pairedRotation);
-        transform.rotation = pairedRotation;
-        inSpecialAnimation = true;
-        inSpecialAnimationWithPlayer = victim;
-        bool shouldStartAttackerPlayable = startAttackerPlayable && !IsChainsawFinisherActionId(pairedActionId);
-        bool attackerPlayableStarted = shouldStartAttackerPlayable &&
-            BundyAttackerPlayableController.Begin(this, pairedActionId, startTime);
-        _activePairedActionId = !string.IsNullOrEmpty(pairedActionId) ? pairedActionId : null;
-        // #716 F5: the arguments (clip-sequence formatting, the attacker debug-state dump) were
-        // built before LogInfo could refuse them, so this ran in full with diagnostics off.
-        if (ShouldLog(BundyLogCategory.Core, BundyLogGate.DefaultVerbosity))
-            LogInfo(
-            $"BundyFinisherFlow BeginPairedVictimSequence: player={PlayerLabel(victim)}, action='{pairedActionId ?? "<none>"}', " +
-            $"clipIds={FormatClipSequence(clipIds)}, attackerPlayableRequested={shouldStartAttackerPlayable}, " +
-            $"BundyAttackerPlayableController.Begin returned {attackerPlayableStarted}, " +
-            $"attackerPlayable={BundyAttackerPlayableController.GetDebugState(this)}, " +
-            $"attackerRoot={FormatVector(transform.position)}, attackerYaw={transform.eulerAngles.y:F1}, " +
-            $"victimRoot={FormatVector(victim.transform.position)}, victimYaw={victim.transform.eulerAngles.y:F1}, " +
-            $"pairedOrigin={FormatVector(pairedOrigin)}, pairedYaw={pairedRotation.eulerAngles.y:F1}, networkStart={startTime:F3}.");
-
-        if (IsServer)
-            BeginPairedVictimSequenceClientRpc(
-                playerIndex,
-                clipIds.Length > 0 ? (int)clipIds[0] : -1,
-                clipIds.Length > 1 ? (int)clipIds[1] : -1,
-                clipIds.Length > 2 ? (int)clipIds[2] : -1,
-                Mathf.Clamp(clipIds.Length, 0, 3),
-                (int)anchorMode,
-                startTime,
-                pairedOrigin,
-                pairedRotation,
-                transform.position,
-                pairedRotation,
-                pairedActionId ?? string.Empty,
-                shouldStartAttackerPlayable);
-        else
-        {
-            BeginPairedActionRootLock(transform.position, pairedRotation);
-            BundyVictimPlayableController.Begin(victim, this, clipIds, anchorMode, startTime, pairedOrigin, pairedRotation);
-        }
-
-        LogInfo(
-            $"Paired sequence begin: player={PlayerLabel(victim)}, action='{pairedActionId ?? "<none>"}', " +
-            $"clips={FormatClipSequence(clipIds)}, attackerPlayableRequested={shouldStartAttackerPlayable}, " +
-            $"attackerPlayable={attackerPlayableStarted}, " +
-            $"attackerRoot={FormatVector(transform.position)}, victimOrigin={FormatVector(pairedOrigin)}, " +
-            $"yaw={pairedRotation.eulerAngles.y:F1}.");
-        if (SyncDebugLogs)
-        {
-            LogDiagnostic(
-                $"BundySyncDebug paired begin: player={PlayerLabel(victim)}, action='{pairedActionId ?? "<none>"}', " +
-                $"clips={FormatClipSequence(clipIds)}, anchorMode={anchorMode}, " +
-                $"attackerPlayableRequested={shouldStartAttackerPlayable}, attackerPlayable={attackerPlayableStarted}, " +
-                $"attackerRoot={FormatVector(transform.position)}, victimRoot={FormatVector(victim.transform.position)}, " +
-                $"victimOrigin={FormatVector(pairedOrigin)}, yaw={pairedRotation.eulerAngles.y:F1}, " +
-                $"networkStart={startTime:F3}.");
-        }
-
-        return true;
+        return GetPairedVictimOrigin(victim, pairedRotation, transform.position);
     }
 
-    private static string FormatClipSequence(BundyVictimClipId[] clipIds)
+    private Vector3 GetPairedVictimOrigin(PlayerControllerB victim, Quaternion pairedRotation, Vector3 attackerRoot)
     {
-        if (clipIds == null || clipIds.Length == 0)
-            return "<empty>";
-
-        return string.Join(" -> ", clipIds.Select(clipId => clipId.ToString()).ToArray());
+        return ResolveGroundedPairedRoot(attackerRoot + pairedRotation * GetChainsawFinisherVictimLocalOffset(), victim);
     }
 
-    private Vector3 GetPairedVictimOrigin(PlayerControllerB victim, BundyVictimClipId clipId, Quaternion pairedRotation)
+    private float GetChainsawFinisherRigScale()
     {
-        if (IsChainsawFinisherVictimClip(clipId))
-            return ResolveGroundedPairedRoot(transform.position + pairedRotation * GetChainsawFinisherVictimLocalOffset(), victim);
-
-        Vector3 localOffset = Vector3.zero;
-        if (clipId == BundyVictimClipId.PressUpThrow)
-            localOffset.z = PressUpThrowDefaultVictimForwardOffset;
-
-        if (BundyPlugin.ModConfig != null && clipId == BundyVictimClipId.PressUpThrow)
-        {
-            localOffset += new Vector3(
-                BundyPlugin.ModConfig.PressUpThrowVictimOffsetX.Value,
-                BundyPlugin.ModConfig.PressUpThrowVictimOffsetY.Value,
-                BundyPlugin.ModConfig.PressUpThrowVictimOffsetZ.Value);
-        }
-
-        return transform.position + pairedRotation * localOffset;
+        return BundyFinisherPairFrame.ResolveRigScale(
+            creatureAnimator != null ? creatureAnimator.transform.lossyScale.x : 1f);
     }
 
-    private static Vector3 GetChainsawFinisherVictimLocalOffset()
+    private Vector3 GetChainsawFinisherVictimLocalOffset()
     {
-        if (BundyPlugin.ModConfig == null)
-            return new Vector3(0f, 0f, 1.15f);
-
-        return new Vector3(
-            BundyPlugin.ModConfig.ChainsawFinisherVictimOffsetX.Value,
-            BundyPlugin.ModConfig.ChainsawFinisherVictimOffsetY.Value,
-            BundyPlugin.ModConfig.ChainsawFinisherVictimOffsetZ.Value);
+        BundyConfig config = BundyPlugin.ModConfig;
+        // #1746 SP7, PAIR-FK-FINDINGS.md: Visual's 1.75x scale must also scale the pair,
+        // not just Bundy's bones. Height remains a world-space ground adjustment.
+        var offset = BundyFinisherPairFrame.ScalePlanar(
+            config?.ChainsawFinisherVictimOffsetX.Value ?? 0f,
+            config?.ChainsawFinisherVictimOffsetY.Value ?? 0f,
+            config?.ChainsawFinisherVictimOffsetZ.Value ?? 1.15f,
+            GetChainsawFinisherRigScale());
+        return new Vector3(offset.X, offset.Y, offset.Z);
     }
 
-    private Quaternion GetPairedVictimRotation(PlayerControllerB victim, BundyVictimClipId clipId)
+    private Quaternion GetPairedVictimRotation(PlayerControllerB victim)
+    {
+        return GetPairedVictimRotation(victim, transform.position, transform.forward);
+    }
+
+    private Quaternion GetPairedVictimRotation(PlayerControllerB victim, Vector3 attackerRoot, Vector3 attackerForward)
     {
         Vector3 direction;
         if (IsLivingPlayer(victim))
-            direction = victim.transform.position - transform.position;
+            direction = victim.transform.position - attackerRoot;
         else
-            direction = transform.forward;
+            direction = attackerForward;
 
         direction.y = 0f;
         if (direction.sqrMagnitude < 0.001f)
-            direction = transform.forward;
+            direction = attackerForward;
 
-        Quaternion rotation = Quaternion.LookRotation(direction.normalized, Vector3.up);
-        if (BundyPlugin.ModConfig != null && clipId == BundyVictimClipId.PressUpThrow)
-        {
-            rotation *= Quaternion.Euler(
-                0f,
-                BundyPlugin.ModConfig.PressUpThrowVictimEulerY.Value,
-                0f);
-        }
-
-        return rotation;
-    }
-
-    private static bool IsChainsawFinisherVictimClip(BundyVictimClipId clipId)
-    {
-        return clipId == BundyVictimClipId.ChainsawNeckSlash
-            || clipId == BundyVictimClipId.ChainsawSawMiddle
-            || clipId == BundyVictimClipId.ChainsawStabLift;
-    }
-
-    private static Vector3 SamplePairedAnchorDelta(
-        BundyPairedActionDefinition action,
-        float elapsed,
-        float fallbackSequenceLength)
-    {
-        if (action == null || action.samples == null || action.samples.Length == 0)
-            return Vector3.zero;
-
-        BundyPairedActionSample[] samples = action.samples;
-        float clampedElapsed = Mathf.Clamp(
-            elapsed,
-            0f,
-            Mathf.Max(0.01f, action.duration > 0f ? action.duration : fallbackSequenceLength));
-
-        BundyPairedActionSample first = samples[0];
-        if (first == null || clampedElapsed <= first.time)
-            return ToVector3(first?.anchorDelta);
-
-        for (int i = 1; i < samples.Length; i++)
-        {
-            BundyPairedActionSample previous = samples[i - 1];
-            BundyPairedActionSample current = samples[i];
-            if (previous == null || current == null)
-                continue;
-
-            if (clampedElapsed <= current.time)
-            {
-                float t = Mathf.InverseLerp(previous.time, current.time, clampedElapsed);
-                return Vector3.LerpUnclamped(
-                    ToVector3(previous.anchorDelta),
-                    ToVector3(current.anchorDelta),
-                    t);
-            }
-        }
-
-        return ToVector3(samples[samples.Length - 1]?.anchorDelta);
-    }
-
-    private static Vector3 ToVector3(BundyVector3Data value)
-    {
-        return value != null
-            ? new Vector3(value.x, value.y, value.z)
-            : Vector3.zero;
-    }
-
-    private void ReleasePairedVictimPlayable(PlayerControllerB victim, BundyVictimClipId clipId, string reason)
-    {
-        int playerIndex = GetPlayerIndex(victim);
-        if (playerIndex < 0)
-            return;
-
-        string releaseReason = string.IsNullOrEmpty(reason) ? "Bundy action release" : reason;
-        bool keepAttackerUntilRecover =
-            _actionKind == ActionKind.Attack &&
-            releaseReason.IndexOf("throw impact", StringComparison.OrdinalIgnoreCase) >= 0;
-        if (IsServer)
-        {
-            ReleasePairedVictimPlayableClientRpc(playerIndex, (int)clipId, releaseReason, !keepAttackerUntilRecover);
-        }
-        else
-        {
-            BundyVictimPlayableController.End(victim, clipId, releaseReason);
-            if (!keepAttackerUntilRecover)
-            {
-                BundyAttackerPlayableController.EndActive(this, releaseReason);
-                ClearPairedActionRootLock();
-            }
-        }
-
-        if (inSpecialAnimationWithPlayer == victim)
-        {
-            inSpecialAnimationWithPlayer = null;
-            inSpecialAnimation = false;
-        }
-    }
-
-    private bool IsPairedVictimPlayableActive(PlayerControllerB victim, BundyVictimClipId clipId)
-    {
-        int playerIndex = GetPlayerIndex(victim);
-        return playerIndex >= 0 && BundyVictimPlayableController.IsActive(victim, clipId);
-    }
-
-    [ClientRpc]
-    public void BeginPairedVictimSequenceClientRpc(
-        int playerIndex,
-        int clipId0,
-        int clipId1,
-        int clipId2,
-        int clipCount,
-        int anchorMode,
-        double networkStartTime,
-        Vector3 pairedOrigin,
-        Quaternion pairedRotation,
-        Vector3 attackerRootPosition,
-        Quaternion attackerRootRotation,
-        string pairedActionId,
-        bool startAttackerPlayable)
-    {
-        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-        if (players == null || playerIndex < 0 || playerIndex >= players.Length)
-            return;
-
-        int count = Mathf.Clamp(clipCount, 0, 3);
-        if (count <= 0 || clipId0 < 0)
-            return;
-
-        var sequence = new List<BundyVictimClipId>(count)
-        {
-            (BundyVictimClipId)clipId0,
-        };
-        if (count > 1 && clipId1 >= 0)
-            sequence.Add((BundyVictimClipId)clipId1);
-        if (count > 2 && clipId2 >= 0)
-            sequence.Add((BundyVictimClipId)clipId2);
-
-        _activePairedActionId = !string.IsNullOrEmpty(pairedActionId) ? pairedActionId : null;
-        BeginPairedActionRootLock(attackerRootPosition, attackerRootRotation);
-        // #321 (A1): the legacy path pins the real body too whenever it retargets it, so the same
-        // collider fight applies. Scoped to finishers — the throw/press actions want their contacts.
-        if (IsChainsawFinisherActionId(pairedActionId))
-        {
-            BundyFinisherCollisionSuppressor.Suppress(this, players[playerIndex], $"legacy paired finisher begin ({pairedActionId})");
-            // The legacy path arms no cut, so BeginSawCuttingLocal's backstop never covers it — but
-            // it establishes the same client-local suppression, and the same lost release RPC would
-            // strand it. Disarmed by the release's EndSawCuttingLocal like every other path.
-            _finisherLocalTeardownAt = Time.time + FinisherLocalTeardownBackstopSeconds;
-        }
-        bool shouldStartAttackerPlayable = startAttackerPlayable && !IsChainsawFinisherActionId(pairedActionId);
-        bool attackerPlayableStarted = shouldStartAttackerPlayable &&
-            BundyAttackerPlayableController.Begin(this, pairedActionId, networkStartTime);
-        if (!shouldStartAttackerPlayable && !IsServer && IsChainsawFinisherActionId(pairedActionId))
-            PlayFinisherAnimation(0, GetChainsawFinisherBodyIndexFromActionId(pairedActionId));
-        // #277: routine success, downgraded from warning to gated info.
-        // #716 F5: gate the call site too - sequence.ToArray() and the attacker debug-state dump
-        // were evaluated before LogInfo's own gate could drop the line.
-        if (ShouldLog(BundyLogCategory.Anim, 1))
-            LogInfo(BundyLogCategory.Anim, 1,
-            $"Paired action client root lock: playerIndex={playerIndex}, sequence={FormatClipSequence(sequence.ToArray())}, " +
-            $"attackerRoot={FormatVector(attackerRootPosition)}, victimOrigin={FormatVector(pairedOrigin)}, " +
-            $"yaw={attackerRootRotation.eulerAngles.y:F1}, action='{pairedActionId}', " +
-            $"attackerPlayableRequested={shouldStartAttackerPlayable}, attackerPlayable={attackerPlayableStarted}, " +
-            $"attackerPlayableState={BundyAttackerPlayableController.GetDebugState(this)}.");
-        if (SyncDebugLogs)
-        {
-            LogDiagnostic(
-                $"BundySyncDebug paired client-begin: player={PlayerLabel(players[playerIndex])}, action='{pairedActionId}', " +
-                $"sequence={FormatClipSequence(sequence.ToArray())}, anchorMode={(BundyVictimAnchorMode)anchorMode}, " +
-                $"attackerPlayableRequested={shouldStartAttackerPlayable}, attackerPlayable={attackerPlayableStarted}, " +
-                $"attackerRoot={FormatVector(attackerRootPosition)}, " +
-                $"victimRoot={FormatVector(players[playerIndex].transform.position)}, victimOrigin={FormatVector(pairedOrigin)}, " +
-                $"yaw={attackerRootRotation.eulerAngles.y:F1}, networkStart={networkStartTime:F3}.");
-        }
-
-        BundyVictimPlayableController.Begin(
-            players[playerIndex],
-            this,
-            sequence.ToArray(),
-            (BundyVictimAnchorMode)anchorMode,
-            networkStartTime,
-            pairedOrigin,
-            pairedRotation);
+        return Quaternion.LookRotation(direction.normalized, Vector3.up);
     }
 
     [ClientRpc]
@@ -651,130 +295,413 @@ public abstract partial class BundyAIBase
         Quaternion pairedRotation,
         Vector3 attackerRootPosition,
         Quaternion attackerRootRotation,
-        string pairedActionId)
+        uint generation)
     {
-        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-        if (players == null || playerIndex < 0 || playerIndex >= players.Length)
+        ApplyFinisherSnapshot(
+            BundyFinisherSnapshot.Active(
+                generation,
+                playerIndex,
+                bodyIndex,
+                networkStartTime,
+                pairedOrigin,
+                pairedRotation,
+                attackerRootPosition,
+                attackerRootRotation),
+            "begin rpc");
+    }
+
+    [ClientRpc]
+    public void ReleaseChainsawVictimInteractionsClientRpc(uint generation, string reason, bool interrupted)
+    {
+        ReceiveFinisherRelease(generation, reason, interrupted);
+    }
+
+    // ---- #1702 S11: one local apply per finisher generation ------------------------------------
+
+    /// <summary>Server: issue the next generation and publish it Active. Call BEFORE the begin RPC.</summary>
+    private uint WriteFinisherSnapshotActiveServer(BundyFinisherSnapshot snapshot)
+    {
+        uint generation = Math.Max(_finisherGenerationCounter, _finisherSnapshot.Value.Generation) + 1u;
+        _finisherGenerationCounter = generation;
+        snapshot.Generation = generation;
+        snapshot.Phase = BundyFinisherSnapshot.PhaseActive;
+        // The host applies its own presentation from here (OnValueChanged fires on the writer), so
+        // the begin RPC it also receives is a no-op there.
+        _finisherSnapshot.Value = snapshot;
+        LogInfo(
+            $"BundyFinisherFlow snapshot active: generation={generation}, victimIndex={snapshot.VictimIndex}, " +
+            $"bodyIndex={snapshot.BodyIndex}, start={snapshot.Start:F3}.");
+        return generation;
+    }
+
+    /// <summary>
+    /// Server: the current generation was issued its kill. Returns the generation the kill RPC
+    /// carries; 0 (ungated) when no paired chainsaw finisher is live.
+    /// </summary>
+    private uint MarkFinisherSnapshotKilledServer()
+    {
+        BundyFinisherSnapshot snapshot = _finisherSnapshot.Value;
+        uint generation = LiveFinisherGenerationServer;
+        if (generation == 0 || snapshot.Phase != BundyFinisherSnapshot.PhaseActive)
+            return generation;
+
+        snapshot.Phase = BundyFinisherSnapshot.PhaseKilled;
+        _finisherSnapshot.Value = snapshot;
+        LogInfo($"BundyFinisherFlow snapshot killed: generation={generation}.");
+        return generation;
+    }
+
+    /// <summary>Server: the generation of the live (Active or Killed) finisher, else 0.</summary>
+    private uint LiveFinisherGenerationServer
+    {
+        get
+        {
+            BundyFinisherSnapshot snapshot = _finisherSnapshot.Value;
+            return IsServer &&
+                (snapshot.Phase == BundyFinisherSnapshot.PhaseActive || snapshot.Phase == BundyFinisherSnapshot.PhaseKilled)
+                ? snapshot.Generation
+                : 0u;
+        }
+    }
+
+    /// <summary>
+    /// Server: the current generation is over - completion, interruption, enemy death, despawn
+    /// (the round-end reset). Same generation, idempotent. After any release RPC, so receivers
+    /// tear down with that RPC's reason and this only backs up a missed one.
+    /// </summary>
+    private void ReleaseFinisherSnapshotServer(string reason)
+    {
+        if (!IsServer || !IsSpawned)
             return;
 
-        PlayerControllerB victim = players[playerIndex];
-        _activePairedActionId = !string.IsNullOrEmpty(pairedActionId) ? pairedActionId : null;
-        _activeChainsawFinisherUsesInteractions = true;
-        _chainsawFinisherVictimFallbackLocal = false;
-        BeginPairedActionRootLock(attackerRootPosition, attackerRootRotation);
-        // #321 (A1): every client owns its own physics, so the ignore-pairs must be established on
-        // every client, not just the server. This is the begin half; ReleaseChainsawVictimInteractions
-        // ClientRpc / KillFinisherVictimClientRpc / action cleanup are the restore halves.
-        BundyFinisherCollisionSuppressor.Suppress(this, victim, $"chainsaw finisher begin ({pairedActionId})");
-        // #297: the blade is about to be in a body — every client arms the saw's cutting state
-        // (engine bog + resistance texture) off the same RPC that starts the choreography.
-        // #323 rides the same call: the RPC carries the action id and bodyIndex, and every client
-        // has the paired-action catalog, so each one schedules the gore phases itself from the
-        // exact frame its own copy of the choreography starts on. No extra traffic, no drift.
-        BeginSawCuttingLocal(Mathf.Clamp(bodyIndex, 0, 2), pairedActionId, victim);
-        if (!IsServer)
-            PlayFinisherAnimation(0, Mathf.Clamp(bodyIndex, 0, 2));
+        BundyFinisherSnapshot snapshot = _finisherSnapshot.Value;
+        if (snapshot.Generation == 0 || snapshot.Phase == BundyFinisherSnapshot.PhaseReleased)
+            return;
 
+        snapshot.Phase = BundyFinisherSnapshot.PhaseReleased;
+        try
+        {
+            _finisherSnapshot.Value = snapshot;
+        }
+        catch (Exception e)
+        {
+            // Netcode can already be gone on a shutdown despawn; the local teardown still runs.
+            LogWarning($"BundyFinisherFlow snapshot release skipped ({reason}): {e.GetType().Name}: {e.Message}");
+            return;
+        }
+
+        LogInfo($"BundyFinisherFlow snapshot released: generation={snapshot.Generation}, reason={reason}.");
+    }
+
+    private bool IsFinisherGenerationCurrentServer(uint generation) =>
+        generation == 0 || _finisherSnapshot.Value.Generation == generation;
+
+    private void OnFinisherSnapshotChanged(BundyFinisherSnapshot previous, BundyFinisherSnapshot current)
+    {
+        ApplyFinisherSnapshot(current, "snapshot change");
+    }
+
+    /// <summary>
+    /// The one local apply for a replicated finisher: the begin RPC, a snapshot change and spawn
+    /// reconciliation land here, and the generation gate makes every repeat a no-op. A snapshot
+    /// whose victim this client cannot resolve yet (late join) stays pending and is retried from
+    /// Update until its timeline has nothing left to present.
+    /// </summary>
+    private void ApplyFinisherSnapshot(BundyFinisherSnapshot snapshot, string source)
+    {
+        if (snapshot.Generation == 0)
+            return;
+
+        if (snapshot.Phase == BundyFinisherSnapshot.PhaseActive || snapshot.Phase == BundyFinisherSnapshot.PhaseKilled)
+        {
+            if (snapshot.Generation <= _finisherGate.Newest)
+            {
+                _finisherReconcilePending = false;
+                return;
+            }
+
+            BundyFinisherTimeline timeline = ResolveFinisherTimeline(snapshot.BodyIndex, snapshot.Start);
+            if (timeline.IsPresentationOver(FinisherClockNow()))
+            {
+                // D3: past recover nothing is left to present - no lock, root lock, sampler or audio.
+                // The generation is recorded begun and ended, so its begin RPC or a later snapshot
+                // change is a no-op, while a kill for it still lands (an end is not a release).
+                _finisherReconcilePending = false;
+                if (_finisherGate.TryBegin(snapshot.Generation))
+                {
+                    _finisherGate.EndPresentation(snapshot.Generation);
+                    ReleaseFinisherPresentationLocal("superseded by a newer finisher", interrupted: true);
+                    LogInfo(
+                        $"BundyFinisherFlow apply past recover: generation={snapshot.Generation}, source={source}, " +
+                        $"elapsed={FinisherClockNow() - snapshot.Start:F2}s; nothing left to present.");
+                }
+
+                return;
+            }
+
+            // A joining client is ready once its own player is bound; until then, and until the
+            // victim's slot exists, the apply waits (retried from Update).
+            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
+            if (players == null || StartOfRound.Instance.localPlayerController == null ||
+                snapshot.VictimIndex < 0 || snapshot.VictimIndex >= players.Length ||
+                players[snapshot.VictimIndex] == null)
+            {
+                if (!_finisherReconcilePending)
+                    LogInfo($"BundyFinisherFlow apply deferred: generation={snapshot.Generation}, source={source}; victim not resolvable yet.");
+                _finisherReconcilePending = true;
+                return;
+            }
+
+            _finisherReconcilePending = false;
+            if (_finisherGate.TryBegin(snapshot.Generation))
+                BeginFinisherPresentationLocal(snapshot, source);
+            return;
+        }
+
+        _finisherReconcilePending = false;
+        if (_finisherGate.TryRelease(snapshot.Generation))
+        {
+            // A snapshot release backs up a missed release RPC. Before the kill time it was an
+            // interruption; after it, the normal end.
+            bool interrupted = !_finisherLocalTimeline.IsDue(FinisherClockNow(), BundyFinisherMilestone.Kill);
+            ReleaseFinisherPresentationLocal($"finisher snapshot released ({source})", interrupted);
+        }
+    }
+
+    private void ReceiveFinisherRelease(uint generation, string reason, bool interrupted)
+    {
+        if (!_finisherGate.TryRelease(generation))
+        {
+            LogDiagnostic($"BundyFinisherFlow release ignored: generation={generation}, newest={_finisherGate.Newest}, reason={reason}.");
+            return;
+        }
+
+        _finisherReconcilePending = false;
+        ReleaseFinisherPresentationLocal(reason, interrupted);
+    }
+
+    /// <summary>
+    /// #1702 S11 D2/D3: THE local begin of a paired chainsaw finisher on this client, for every
+    /// source (the begin RPC, a snapshot change, spawn reconciliation, the non-server owner's
+    /// local begin). Everything runs off <see cref="BundyFinisherSnapshot.Start"/>; a client that
+    /// arrives late starts only what remains. Returns whether a victim presentation started.
+    /// </summary>
+    private bool BeginFinisherPresentationLocal(BundyFinisherSnapshot snapshot, string source)
+    {
+        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
+        PlayerControllerB victim = players != null && snapshot.VictimIndex >= 0 && snapshot.VictimIndex < players.Length
+            ? players[snapshot.VictimIndex]
+            : null;
+        int bodyIndex = Mathf.Clamp(snapshot.BodyIndex, 0, 2);
+        string pairedActionId = ChainsawFinisherActionId(bodyIndex);
+        BundyFinisherTimeline timeline = ResolveFinisherTimeline(bodyIndex, snapshot.Start);
+        double now = FinisherClockNow();
+
+        // A presentation whose release never reached this client ends before the next one starts.
+        ReleaseFinisherPresentationLocal("superseded by a newer finisher", interrupted: true);
+
+        _finisherLocalPresentationActive = true;
+        _finisherLocalSnapshot = snapshot;
+        _finisherLocalTimeline = timeline;
+        _finisherBloodVisualPlayedLocal = false;
+        _activePairedActionId = pairedActionId;
+        _activeChainsawFinisherUsesInteractions = true;
+        BeginPairedActionRootLock(snapshot.AttackerRootPosition, snapshot.PairedRotation);
+        StartFinisherAttackerPlayback(bodyIndex, timeline, now);
+
+        // Never lock, camera or cut a dead victim, or one past the kill: a late joiner gets only the
+        // attacker's remaining choreography.
+        bool victimPresentable = victim != null && !victim.isPlayerDead &&
+            snapshot.Phase == BundyFinisherSnapshot.PhaseActive &&
+            !timeline.IsDue(now, BundyFinisherMilestone.Kill);
+        if (!victimPresentable)
+        {
+            LogInfo(
+                $"BundyFinisherFlow attacker-only presentation: generation={snapshot.Generation}, source={source}, " +
+                $"victim={PlayerLabel(victim)}, phase={timeline.PhaseAt(now)}, elapsed={now - snapshot.Start:F2}s.");
+            return false;
+        }
+
+        // #321 (A1): every client owns its own physics, so the ignore-pairs must be established on
+        // every client, not just the server. ReleaseFinisherPresentationLocal / KillLocalVictim /
+        // action cleanup are the restore halves.
+        BundyFinisherCollisionSuppressor.Suppress(this, victim, $"chainsaw finisher begin ({pairedActionId})");
+
+        // #297: the blade is about to be in a body — every client arms the saw's cutting state
+        // (engine bog + resistance texture) off the same begin that starts the choreography.
+        // #323 rides the same call: every client has the paired-action catalog, so each one
+        // schedules the gore phases itself — #1702 S11 on this finisher's server-clock timeline.
+        BeginSawCuttingLocal(timeline, bodyIndex, pairedActionId, victim);
         bool started = TryStartChainsawVictimInteractionsLocal(
             victim,
             bodyIndex,
-            networkStartTime,
-            pairedOrigin,
-            pairedRotation,
+            snapshot.Start,
+            snapshot.PairedOrigin,
+            snapshot.VictimLockRotation,
             pairedActionId);
         if (!started)
         {
-            // #321 (B3): the fallback engages per client. _activeChainsawFinisherUsesInteractions
-            // must NOT be cleared here — on the host it also selects the release path for the whole
-            // lobby, and clearing it would send remote clients that DID start the Interactions
-            // choreography down the legacy release instead. ReleaseChainsawVictimInteractionsClientRpc
-            // already ends both presentations, so a per-client flag is all the fallback needs.
-            _chainsawFinisherVictimFallbackLocal = true;
-            EndPairedFinisherAlignment("legacy victim playable fallback");
-            BundyVictimClipId fallbackClip = GetChainsawFinisherVictimClipId(bodyIndex);
+            EndPairedFinisherAlignment("victim start failed");
             LogWarning(
                 $"Chainsaw victim Interactions client start failed for {PlayerLabel(victim)}; " +
-                $"bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, action='{pairedActionId}', " +
+                $"bodyIndex={bodyIndex}, action='{pairedActionId}', " +
                 $"interaction='{BundyVictimInteractionsBridge.DescribeInteractionId(bodyIndex)}'. " +
-                "Engaging legacy victim playable fallback on this client.");
-            // The proxy path moves the real body itself; a lock left over from an earlier finisher
-            // would fight it every LateUpdate and keep inSpecialInteractAnimation asserted, so drop
-            // ours before handing the body over.
-            BundyVictimInteractionsBridge.ReleaseStaleVictimLock(victim, "legacy victim playable fallback");
-            BundyVictimPlayableController.Begin(
-                victim,
-                this,
-                new[] { fallbackClip },
-                BundyVictimAnchorMode.SourcePairRoot,
-                networkStartTime,
-                pairedOrigin,
-                pairedRotation);
+                "No victim animation on this client; the victim is released at the finisher's end " +
+                "and dies from the server's kill.");
+            // A lock left over from an earlier finisher would freeze the body for this one and keep
+            // inSpecialInteractAnimation asserted, so drop it.
+            BundyVictimInteractionsBridge.ReleaseStaleVictimLock(victim, "victim start failed");
         }
 
         // #321: arm the per-frame separation hold once the lock this client will retarget exists.
         if (started)
-            BeginPairedFinisherAlignment(victim, pairedOrigin, pairedActionId, bodyIndex);
+            BeginPairedFinisherAlignment(victim, snapshot.PairedOrigin, pairedActionId, bodyIndex);
 
         // #321 (C7): one line per finisher per client. Together with the bridge's start-rejection
         // warning this is the acceptance evidence that all three variants play.
         LogInfo(
-            $"BundyFinisherVariant: bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, " +
+            $"BundyFinisherVariant: bodyIndex={bodyIndex}, " +
             $"interaction='{BundyVictimInteractionsBridge.DescribeInteractionId(bodyIndex)}', " +
-            $"clip={GetChainsawFinisherVictimClipId(bodyIndex)}, action='{pairedActionId}', " +
-            $"apiStarted={started}, legacyFallback={_chainsawFinisherVictimFallbackLocal}, " +
-            $"victim={PlayerLabel(victim)}, isServer={IsServer}.");
-        VerifyFinisherAnimatorBranch(Mathf.Clamp(bodyIndex, 0, 2));
+            $"action='{pairedActionId}', apiStarted={started}, " +
+            $"victim={PlayerLabel(victim)}, isServer={IsServer}, generation={snapshot.Generation}, source={source}.");
+        return started;
     }
 
-    [ClientRpc]
-    public void ReleasePairedVictimPlayableClientRpc(int playerIndex, int clipId, string reason, bool endAttacker)
+    /// <summary>
+    /// #1702 S11: THE local end of this client's finisher presentation. The release RPC, a
+    /// Released snapshot, the timeline end at recover and every teardown path run this body. A
+    /// no-op when nothing is presented.
+    /// </summary>
+    private void ReleaseFinisherPresentationLocal(string reason, bool interrupted)
     {
-        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-        if (players == null || playerIndex < 0 || playerIndex >= players.Length)
+        if (!_finisherLocalPresentationActive)
             return;
 
-        BundyVictimPlayableController.End(players[playerIndex], (BundyVictimClipId)clipId, reason);
-        BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, $"legacy paired release: {reason}");
-        EndFinisherGoreBloodFX($"legacy paired release: {reason}"); // #322
-        // #323: the legacy playable path is a real finisher release on every client, so the gore
-        // phases and the engine muffle end here too — otherwise a fallback finisher would leave a
-        // muffled saw and a ringing bed behind until the max-duration backstop caught it.
-        EndSawCuttingLocal($"legacy paired release: {reason}", IsInterruptedReleaseReason(reason));
-        if (endAttacker)
-        {
-            BundyAttackerPlayableController.EndActive(this, reason);
-            ClearPairedActionRootLock();
-        }
-    }
-
-    [ClientRpc]
-    public void ReleaseChainsawVictimInteractionsClientRpc(
-        int playerIndex,
-        int bodyIndex,
-        string reason,
-        bool interrupted,
-        bool endAttacker)
-    {
+        _finisherLocalPresentationActive = false;
+        int bodyIndex = Mathf.Clamp(_finisherLocalSnapshot.BodyIndex, 0, 2);
         PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-        if (players == null || playerIndex < 0 || playerIndex >= players.Length)
-            return;
+        int playerIndex = _finisherLocalSnapshot.VictimIndex;
+        PlayerControllerB victim = players != null && playerIndex >= 0 && playerIndex < players.Length
+            ? players[playerIndex]
+            : null;
+        if (victim != null)
+            StopChainsawVictimInteractionsLocal(victim, bodyIndex, reason, interrupted);
 
-        PlayerControllerB victim = players[playerIndex];
-        StopChainsawVictimInteractionsLocal(victim, bodyIndex, reason, interrupted);
-        BundyVictimPlayableController.End(victim, GetChainsawFinisherVictimClipId(bodyIndex), reason);
-        // #321 (A1): restore on every client, and use RestoreAllForBundy rather than the single
-        // pair so a victim who died and respawned (or whose index moved) cannot strand an entry.
+        // #321 (A1): RestoreAllForBundy rather than the single pair, so a victim who died and
+        // respawned (or whose index moved) cannot strand an entry.
         BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, $"chainsaw finisher release: {reason}");
         EndFinisherGoreBloodFX($"chainsaw finisher release: {reason}"); // #322
-        if (endAttacker)
+        StopFinisherAttackerPlayback(reason);
+        ClearPairedActionRootLock();
+        _activeChainsawFinisherUsesInteractions = false;
+        EndSawCuttingLocal($"chainsaw finisher release: {reason}", interrupted); // #297/#323
+        LogInfo(
+            $"BundyFinisherFlow presentation released: generation={_finisherLocalSnapshot.Generation}, " +
+            $"reason={reason}, interrupted={interrupted}.");
+    }
+
+    /// <summary>
+    /// D2: the attacker's one writer on this client. The ServerTime sampler when it binds; only
+    /// when it cannot, one explicit trigger - and never once the kill has passed, where a trigger
+    /// would restart the whole clip.
+    /// </summary>
+    private void StartFinisherAttackerPlayback(int bodyIndex, BundyFinisherTimeline timeline, double now)
+    {
+        StopFinisherAttackerPlayback("re-entry");
+        if (BundyFinisherPlaybackSync.TryCreateAttacker(creatureAnimator, bodyIndex, timeline.Start,
+                out _finisherAttackerSampler, out string reason))
         {
-            BundyAttackerPlayableController.EndActive(this, reason);
-            ClearPairedActionRootLock();
+            // The one writer for the whole clip, kill included; at its end the controller's own
+            // 0.98 exit takes the attacker out, as for an untouched clip.
+            _finisherAttackerSampleUntil = timeline.Start + timeline.Duration;
+            LogInfo($"BundyFinisherClock attacker bound: {reason}, start={timeline.Start:F3}, elapsed={now - timeline.Start:F2}s.");
+            TickFinisherAttackerPlayback(now);
+            return;
         }
 
-        _activeChainsawFinisherUsesInteractions = false;
-        _chainsawFinisherVictimFallbackLocal = false;
-        EndSawCuttingLocal($"chainsaw finisher release: {reason}", interrupted); // #297/#323
+        if (timeline.IsDue(now, BundyFinisherMilestone.Kill))
+        {
+            LogWarning($"BundyFinisherClock attacker unavailable past the kill; no trigger replay: {reason}");
+            return;
+        }
+
+        LogWarning($"BundyFinisherClock attacker unavailable; one trigger fallback: {reason}");
+        PlayFinisherAnimation(Mathf.Max(0, _activeFinisherEntryIndex), bodyIndex);
+    }
+
+    private void TickFinisherAttackerPlayback(double now)
+    {
+        if (_finisherAttackerSampler == null)
+            return;
+
+        if (!_finisherAttackerSampler.Tick(now))
+        {
+            StopFinisherAttackerPlayback("attacker animator no longer ours");
+            return;
+        }
+
+        if (now >= _finisherAttackerSampleUntil)
+            StopFinisherAttackerPlayback("clip end");
+    }
+
+    private void StopFinisherAttackerPlayback(string reason)
+    {
+        if (_finisherAttackerSampler == null)
+            return;
+
+        _finisherAttackerSampler = null;
+        LogDiagnostic($"BundyFinisherClock attacker released: {reason}.");
+    }
+
+    /// <summary>Per frame, every client (Core Update, before the owner gate).</summary>
+    private void UpdateFinisherLocalTimeline()
+    {
+        if (_finisherReconcilePending)
+            ApplyFinisherSnapshot(_finisherSnapshot.Value, "late-join reconcile");
+
+        double now = FinisherClockNow();
+        TickFinisherAttackerPlayback(now);
+        if (!_finisherLocalPresentationActive)
+            return;
+
+        // #1702 S11 D1: the presented finisher's timed cues, on every client off the same clock.
+        TryPresentFinisherBloodOnsetLocal(now, "timeline", hint: false);
+        UpdateFinisherKillCueLocal(now);
+        // D3: the presentation ends on recover's own frame - its normal end, never an interruption,
+        // and not a release: the gate keeps accepting this generation's kill, so a kill RPC that
+        // reaches a high-latency client after its own recover still kills a living victim once. The
+        // peer running the finisher's action leaves the end to that action's completion (this same
+        // frame, later in Update), which sends the release RPC and the Released snapshot; on every
+        // other client those arrive after this end and change nothing.
+        if (!_finisherLocalTimeline.EndsPresentationLocally(now, runsAction: IsOwner && _actionKind == ActionKind.Finisher))
+            return;
+
+        _finisherGate.EndPresentation(_finisherLocalSnapshot.Generation);
+        ReleaseFinisherPresentationLocal("finisher timeline end", interrupted: false);
+    }
+
+    /// <summary>The finisher clock: the server's, on every peer.</summary>
+    private static double FinisherClockNow()
+    {
+        return NetworkManager.Singleton != null
+            ? NetworkManager.Singleton.ServerTime.Time
+            : Time.timeAsDouble;
+    }
+
+    /// <summary>
+    /// The same timeline the server's action runs, from this client's catalog copy and the
+    /// replicated snapshot's body index.
+    /// </summary>
+    private static BundyFinisherTimeline ResolveFinisherTimeline(int bodyIndex, double start)
+    {
+        return BundyPairedActionCatalog.TryGet(ChainsawFinisherActionId(bodyIndex), out BundyPairedActionDefinition action) &&
+            action != null
+            ? BundyFinisherTimeline.FromCatalog(start, action.duration, bodyIndex)
+            : BundyFinisherTimeline.Unpaired(
+                start,
+                BundyFinisherTimeline.FallbackDurationSeconds,
+                BundyFinisherTimeline.FallbackRecoverSeconds,
+                BundyFinisherTimeline.GrabFallbackSeconds);
     }
 
     private bool TryStartChainsawVictimInteractionsLocal(
@@ -811,7 +738,6 @@ public abstract partial class BundyAIBase
         bool interrupted)
     {
         bool stopped = BundyVictimInteractionsBridge.TryStopVictimFinisher(victim, bodyIndex, interrupted);
-        BundyVictimDeathCam.End(victim, this, reason);
         LogInfo(
             $"Chainsaw victim Interactions local stop: player={PlayerLabel(victim)}, " +
             $"bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, stopped={stopped}, interrupted={interrupted}, reason={reason}.");
@@ -832,24 +758,38 @@ public abstract partial class BundyAIBase
     }
 
     [ClientRpc]
-    public void KillFinisherVictimClientRpc(int playerIndex, Vector3 force)
+    public void KillFinisherVictimClientRpc(int playerIndex, Vector3 force, uint generation, byte bodyIndex)
     {
-        KillLocalVictim(playerIndex, force);
+        // #1702 S11 D3: one kill per generation. The server's retry of an applied kill (Repeat) only
+        // re-kills a still-living victim on its owner, without a second round of visuals; a kill
+        // older than the newest generation, or for one released first (interrupted), is dropped.
+        // D4: bodyIndex is the kill's generation's variant, captured with the kill on the server.
+        BundyFinisherKillVerdict verdict = generation == 0
+            ? BundyFinisherKillVerdict.First
+            : _finisherGate.TryKill(generation);
+        if (verdict == BundyFinisherKillVerdict.Reject)
+        {
+            LogInfo($"BundyFinisherFlow kill rejected: generation={generation}, newest={_finisherGate.Newest}, playerIndex={playerIndex}.");
+            return;
+        }
+
+        KillLocalVictim(playerIndex, force, repeat: verdict == BundyFinisherKillVerdict.Repeat, generation, bodyIndex);
     }
 
     /// <summary>
     /// #322: <paramref name="bodyIndex"/> rides along so every client picks the same wound band and
     /// chute weight as the server did. It is not read from <c>_activeFinisherBodyIndex</c> on the
     /// receiving end because a remote client can see the blood RPC before (or after) its own paired
-    /// action state has settled.
+    /// action state has settled. #1702 S11 D1/D3: for the generation this client presents it is only
+    /// a hint; the onset is that presentation's timeline's (<see cref="ReceiveFinisherBloodHint"/>).
     /// </summary>
     [ClientRpc]
-    public void PlayFinisherBloodClientRpc(int playerIndex, int bodyIndex)
+    public void PlayFinisherBloodClientRpc(int playerIndex, int bodyIndex, uint generation)
     {
-        PlayFinisherBloodLocal(playerIndex, bodyIndex);
+        ReceiveFinisherBloodHint(playerIndex, bodyIndex, generation, "blood RPC");
     }
 
-    private bool TryStartFinisherBlood(PlayerControllerB victim, string reason)
+    private bool TryStartFinisherBlood(PlayerControllerB victim)
     {
         if (_finisherBloodVisualStarted || victim == null)
             return false;
@@ -860,40 +800,118 @@ public abstract partial class BundyAIBase
 
         if (IsServer && playerIndex >= 0)
         {
-            PlayFinisherBloodClientRpc(playerIndex, bodyIndex);
+            uint generation = LiveFinisherGenerationServer;
+            PlayFinisherBloodClientRpc(playerIndex, bodyIndex, generation);
             if (IsHost)
-                PlayFinisherBloodLocal(playerIndex, bodyIndex);
+                ReceiveFinisherBloodHint(playerIndex, bodyIndex, generation, "host");
         }
         else if (playerIndex >= 0)
         {
-            PlayFinisherBloodLocal(playerIndex, bodyIndex);
+            ReceiveFinisherBloodHint(playerIndex, bodyIndex, 0u, "local owner");
         }
         else
         {
             _finisherBloodVisualPlayedLocal = true;
-            ApplyFinisherBloodVisuals(victim, this, bodyIndex);
+            ApplyFinisherBloodVisuals(victim, this, bodyIndex, bursts: true);
         }
 
-        LogFinisherSyncPhase("blood-start", victim, reason);
         return true;
     }
 
+    /// <summary>
+    /// #1702 S11 D1: the server's blood RPC, and the host's or a non-server owner's own call, as a
+    /// hint. For the finisher this client presents, the onset belongs to that presentation's
+    /// timeline and the hint only stands in where the timeline has no blood milestone. Generation 0
+    /// with nothing presented (an unpaired finisher) plays at once; any other
+    /// generation is stale or was never begun here.
+    /// </summary>
+    private void ReceiveFinisherBloodHint(int playerIndex, int bodyIndex, uint generation, string source)
+    {
+        if (_finisherLocalPresentationActive && _finisherLocalSnapshot.Generation == generation)
+        {
+            TryPresentFinisherBloodOnsetLocal(FinisherClockNow(), source, hint: true);
+            return;
+        }
+
+        if (generation != 0)
+        {
+            LogDiagnostic(
+                $"BundyFinisherFlow blood hint ignored: generation={generation}, newest={_finisherGate.Newest}, " +
+                $"presenting={_finisherLocalPresentationActive}, source={source}.");
+            return;
+        }
+
+        PlayFinisherBloodLocal(playerIndex, bodyIndex);
+    }
+
+    /// <summary>
+    /// #1702 S11 D1: this client's blood onset for the finisher it presents, at its timeline's Blood
+    /// time: per frame from the local timeline, or from a hint. One onset per generation per client:
+    /// the timeline, the hint and the kill's 'no blood yet' fallback share one claim — the generation
+    /// gate's for a gated generation, the presentation's own flag for generation 0 (a non-server
+    /// owner's local finisher). Within the one-shot grace it plays in full; later but before the kill
+    /// only the sustained wound opens; from the kill on, or for a presentation begun after the kill
+    /// was issued, the onset is spent without playing.
+    /// </summary>
+    private void TryPresentFinisherBloodOnsetLocal(double now, string source, bool hint)
+    {
+        if (!_finisherLocalPresentationActive || _finisherBloodVisualPlayedLocal)
+            return;
+
+        double bloodAt = _finisherLocalTimeline.At(BundyFinisherMilestone.Blood);
+        // A timeline with no blood milestone (a catalog this client could not resolve) takes the
+        // server's hint as its onset.
+        if (hint && double.IsPositiveInfinity(bloodAt))
+            bloodAt = now;
+
+        BundyFinisherBloodOnset onset = _finisherLocalSnapshot.Phase == BundyFinisherSnapshot.PhaseKilled
+            ? BundyFinisherBloodOnset.Skip
+            : BundyFinisherClock.BloodOnset(
+                now,
+                bloodAt,
+                _finisherLocalTimeline.At(BundyFinisherMilestone.Kill),
+                BundyFinisherClock.OneShotGraceSeconds);
+        if (onset == BundyFinisherBloodOnset.NotYet)
+            return;
+
+        uint generation = _finisherLocalSnapshot.Generation;
+        _finisherBloodVisualPlayedLocal = true;
+        bool claimed = generation == 0 || _finisherGate.TryBlood(generation);
+        bool presented = claimed &&
+            onset != BundyFinisherBloodOnset.Skip &&
+            PresentFinisherBloodLocal(
+                _finisherLocalSnapshot.VictimIndex,
+                _finisherLocalSnapshot.BodyIndex,
+                bursts: onset == BundyFinisherBloodOnset.Full);
+        LogInfo(
+            $"BundyFinisherFlow blood onset: generation={generation}, source={source}, onset={onset}, " +
+            $"claimed={claimed}, presented={presented}, late={now - bloodAt:F2}s.");
+    }
+
+    /// <summary>The blood onset's visuals on this client; false when the victim is gone or dead.</summary>
+    private bool PresentFinisherBloodLocal(int playerIndex, int bodyIndex, bool bursts)
+    {
+        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
+        if (players == null || playerIndex < 0 || playerIndex >= players.Length)
+            return false;
+
+        PlayerControllerB victim = players[playerIndex];
+        if (victim == null || victim.isPlayerDead)
+            return false;
+
+        _finisherBloodVisualPlayedLocal = true;
+        ApplyFinisherBloodVisuals(victim, this, bodyIndex, bursts);
+        return true;
+    }
+
+    /// <summary>Generation 0 (ungated): the full onset, unless this client already played one.</summary>
     private void PlayFinisherBloodLocal(int playerIndex, int bodyIndex)
     {
         if (_finisherBloodVisualPlayedLocal)
             return;
 
-        PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-        if (players == null || playerIndex < 0 || playerIndex >= players.Length)
-            return;
-
-        PlayerControllerB victim = players[playerIndex];
-        if (victim == null || victim.isPlayerDead)
-            return;
-
-        _finisherBloodVisualStarted = true;
-        _finisherBloodVisualPlayedLocal = true;
-        ApplyFinisherBloodVisuals(victim, this, bodyIndex);
+        if (PresentFinisherBloodLocal(playerIndex, bodyIndex, bursts: true))
+            _finisherBloodVisualStarted = true;
     }
 
     // ----------------------------------------------------------------- #322 gore chute
@@ -977,49 +995,28 @@ public abstract partial class BundyAIBase
 
     // ---- client-local finisher teardown ---------------------------------------------------------
     //
-    // #321/#322/#323 all establish per-client state from the begin RPC (ignored collider pairs, the
-    // gore chute, the cut's audio phases + engine muffle) and all three used to be undone only by a
-    // release RPC or by the server's own CompleteAction. Neither reaches a client whose release was
-    // dropped, and neither reaches ANY client when Bundy dies mid-finisher — Update early-returns on
-    // isEnemyDead and CompleteAction never runs. This is the one trio every such path calls.
-
-    /// <summary>Time this client gives up waiting for a release RPC. Armed from
-    /// <c>BeginSawCuttingLocal</c>, disarmed by <c>EndSawCuttingLocal</c>.</summary>
-    private float _finisherLocalTeardownAt = float.PositiveInfinity;
-
-    // One second past the saw-cutting bog's own 12s ceiling, so the ordinary audio backstops resolve
-    // first and this only ever catches what they do not own.
-    private const float FinisherLocalTeardownBackstopSeconds = SawCuttingMaxSeconds + 1f;
+    // #321/#322/#323 all establish per-client state from the begin (ignored collider pairs, the
+    // gore chute, the cut's audio phases + engine muffle). ANY client when Bundy dies mid-finisher
+    // (Update early-returns on isEnemyDead and CompleteAction never runs) still has to undo them;
+    // a dropped release is covered by the presentation's own end at recover (#1702 S11 D3). This is
+    // the one teardown every interruption path calls.
 
     /// <summary>
-    /// Undo everything the finisher established on THIS client. A no-op when nothing is in flight,
-    /// so every teardown site can call it unconditionally.
+    /// Undo everything the finisher established on THIS client: #1702 S11 the same full teardown a
+    /// release RPC runs, then the trio for anything armed outside a presentation. A no-op when
+    /// nothing is in flight, so every teardown site can call it unconditionally.
     /// </summary>
     /// <param name="stopAudioImmediately">Destruction paths get no further Update, so the bed cannot
     /// be left to fade out under the per-frame driver.</param>
     private void RunFinisherLocalTeardown(string reason, bool stopAudioImmediately = false)
     {
-        _finisherLocalTeardownAt = float.PositiveInfinity;
+        ReleaseFinisherPresentationLocal(reason, interrupted: true);
+        _finisherReconcilePending = false;
         BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, reason); // #321
         EndFinisherGoreBloodFX(reason);                                    // #322
         EndSawCuttingLocal(reason, interrupted: true);                     // #297/#323
         if (stopAudioImmediately)
             StopFinisherGoreAudioNow(reason);
-    }
-
-    /// <summary>
-    /// Backstop for a lost release RPC on a remote client: without it the suppression, the chute and
-    /// the muffle stay armed until the next action cleanup — which, on a client, never comes.
-    /// </summary>
-    private void UpdateFinisherLocalTeardownBackstop()
-    {
-        if (Time.time < _finisherLocalTeardownAt)
-            return;
-
-        LogWarning(
-            $"Finisher local teardown backstop fired after {FinisherLocalTeardownBackstopSeconds:F0}s; " +
-            $"no release reached this client (action='{_activePairedActionId ?? "<none>"}').");
-        RunFinisherLocalTeardown("finisher local teardown backstop");
     }
 
     /// <summary>Live wound pose for the chute. False ends it.</summary>
@@ -1051,7 +1048,7 @@ public abstract partial class BundyAIBase
         }
     }
 
-    private void KillLocalVictim(int playerIndex, Vector3 force)
+    private void KillLocalVictim(int playerIndex, Vector3 force, bool repeat, uint generation, int bodyIndex)
     {
         PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
         if (players == null || playerIndex < 0 || playerIndex >= players.Length)
@@ -1061,32 +1058,138 @@ public abstract partial class BundyAIBase
         if (victim == null || victim.isPlayerDead)
             return;
 
-        // Blood visuals: run on ALL clients so every player sees the burst.
-        // #322: _activeFinisherBodyIndex is server-only state (the action start sets it), so a
-        // remote client reaching this fallback would pass -1 and clamp every variant to the throat
-        // band. The action id IS replicated — by both begin RPCs — so derive from it there.
-        if (!_finisherBloodVisualPlayedLocal)
-            PlayFinisherBloodLocal(playerIndex, ResolveLocalFinisherBodyIndex());
+        // #1863 D5: what each step of the kill frame costs on this client, logged once per kill
+        // below. A step this client does not run (a repeat, a non-owner's gib and kill) reads 0.
+        long costStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        long bloodTicks = 0, poseTicks = 0, stopTicks = 0, restoreTicks = 0, goreTicks = 0, clearTicks = 0, gibTicks = 0, killTicks = 0;
 
-        BundyVictimInteractionsBridge.TryStopVictimFinisher(victim, _activeFinisherBodyIndex, interrupted: false);
-        BundyVictimDeathCam.End(victim, this, "finisher victim death");
-        // #321 (A1): the ragdoll swap destroys the player's colliders, so the ignore-pairs must be
-        // dropped here as well as on release — otherwise a finisher that ends in death (the normal
-        // case) leaves Bundy's registry holding a dead pair until the next action cleanup.
-        BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, "finisher victim death");
-        // #322: the chute ends here and BloodFX's own KillPlayerClientRpc patch takes over with the
-        // death burst and floor puddle.
-        EndFinisherGoreBloodFX("finisher victim death");
-        // #321 (A2): the lock asserts inSpecialInteractAnimation every LateUpdate; dying with it
-        // set survives the ragdoll swap and leaves the respawn unable to interact. Clear it (and
-        // any lock still re-asserting it) before KillPlayer rather than after.
-        BundyVictimInteractionsBridge.ClearVictimSpecialAnimationForDeath(victim, "finisher victim death");
+        // #1702 S11: a Repeat kill re-kills on the owner only; the visuals and teardown below
+        // already ran on this client for this generation.
+        if (!repeat)
+        {
+            long costStep = costStarted;
+            // Blood visuals: the 'no blood yet' fallback, on ALL clients so every player sees it.
+            // #322 / #1702 S11 D4: the band, like the gib below, is the kill's own variant (bodyIndex
+            // travels with the kill), never the action's fields: _activeFinisherBodyIndex is server-only
+            // and CompleteAction clears it before the server's retry.
+            // #1702 S11: the fallback takes the same per-generation claim as the timeline onset and the
+            // blood hint, so an onset this client already played - or spent as past its time - is
+            // never doubled here, and a presentation that ended at recover (or a snapshot first
+            // applied past it) never reopens the wound: the kill still lands below, the blood does not.
+            // A gated generation's claim is the gate's (this kill was just accepted for it);
+            // generation 0 keeps the presentation flag.
+            if (generation == 0)
+                PlayFinisherBloodLocal(playerIndex, bodyIndex);
+            else if (_finisherGate.TryKillBlood(generation))
+                PresentFinisherBloodLocal(playerIndex, bodyIndex, bursts: true);
+            costStep = LapFinisherKillCost(costStep, out bloodTicks);
 
-        if (!victim.IsOwner)
+            // #1746 SP7 (Q1a): the stop below restores the session-entry standing pose, which the
+            // corpse would copy on its first Start; keep the clip pose the body holds now for the
+            // corpse instead. A victim whose animation never started on this client holds no clip
+            // pose, so it keeps nothing.
+            if (BundyVictimInteractionsBridge.IsVictimPresentationLive(victim))
+                BundyFinisherDeathPose.Capture(victim, playerIndex);
+            costStep = LapFinisherKillCost(costStep, out poseTicks);
+            // A11-F8: on 3rd-party observers (!victim.IsOwner), defer stopping the victim finisher
+            // animation until SpawnDeadBody (or 2s fallback) so the remote player does not snap back
+            // to an upright standing pose during the RTT before KillPlayerClientRpc arrives.
+            bool deferRemoteStop = !victim.IsOwner && !victim.isPlayerDead;
+            if (deferRemoteStop)
+                BundyVictimInteractionsBridge.DeferStopUntilDeathOrTimeout(victim, bodyIndex, 2.0f);
+            else
+                BundyVictimInteractionsBridge.TryStopVictimFinisher(victim, bodyIndex, interrupted: false);
+            costStep = LapFinisherKillCost(costStep, out stopTicks);
+            // #321 (A1): the ragdoll swap destroys the player's colliders, so the ignore-pairs must be
+            // dropped here as well as on release — otherwise a finisher that ends in death (the normal
+            // case) leaves Bundy's registry holding a dead pair until the next action cleanup.
+            BundyFinisherCollisionSuppressor.RestoreAllForBundy(this, "finisher victim death");
+            costStep = LapFinisherKillCost(costStep, out restoreTicks);
+            // #322: the chute ends here and BloodFX's own KillPlayerClientRpc patch takes over with the
+            // death burst and floor puddle.
+            EndFinisherGoreBloodFX("finisher victim death");
+            costStep = LapFinisherKillCost(costStep, out goreTicks);
+            // #321 (A2): the lock asserts inSpecialInteractAnimation every LateUpdate; dying with it
+            // set survives the ragdoll swap and leaves the respawn unable to interact. Clear it (and
+            // any lock still re-asserting it) before KillPlayer rather than after.
+            if (!deferRemoteStop)
+                BundyVictimInteractionsBridge.ClearVictimSpecialAnimationForDeath(victim, "finisher victim death");
+            LapFinisherKillCost(costStep, out clearTicks);
+        }
+
+        // The cost line reports the frame and ownership the kill ran under, read before KillPlayer.
+        int costFrame = Time.frameCount;
+        bool owner = victim.IsOwner;
+        if (!owner)
+        {
+            LogFinisherKillCost(costFrame, victim, bodyIndex, owner, repeat, costStarted,
+                bloodTicks, poseTicks, stopTicks, restoreTicks, goreTicks, clearTicks, gibTicks, killTicks);
             return;
+        }
 
+        long costGibStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // #1702 S11 D4: the victim's owner (the host for a controlled dummy) tags this death as a
+        // BloodFX gib right before KillPlayer resolves it. A failing BloodFX never blocks the death.
+        // The variant is the kill's generation's, the same on the first kill and the server's retry.
+        if (ChainsawFinisherUsesBloodFX)
+        {
+            int gibBodyIndex = Mathf.Clamp(bodyIndex, 0, 2);
+            bool gibAccepted = BundyBloodFXBridge.RequestFinisherGib(victim, gibBodyIndex, out int gibKind, out string gibFailure);
+            LogInfo(
+                $"BundyFinisherFlow gib request: victim={PlayerLabel(victim)}, bodyIndex={gibBodyIndex}, " +
+                $"kind={gibKind}, accepted={gibAccepted}, repeat={repeat}" +
+                (gibFailure != null ? $", failure={gibFailure}." : "."));
+        }
+
+        long costKillStarted = LapFinisherKillCost(costGibStarted, out gibTicks);
         victim.KillPlayer(force, true, CauseOfDeath.Mauling, 0, Vector3.zero);
+        LapFinisherKillCost(costKillStarted, out killTicks);
+        LogFinisherKillCost(costFrame, victim, bodyIndex, owner, repeat, costStarted,
+            bloodTicks, poseTicks, stopTicks, restoreTicks, goreTicks, clearTicks, gibTicks, killTicks);
     }
+
+    private static long LapFinisherKillCost(long since, out long ticks)
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        ticks = now - since;
+        return now;
+    }
+
+    /// <summary>
+    /// #1863 D5: one line per kill per client with the kill frame's cost by step, so a gib-frame
+    /// spike can be attributed in a Pilot run. Frame and ownership are the values read before
+    /// KillPlayer; total runs from the first step to this line.
+    /// Ungated like the other [BundyFinisherPlaytest] lines, so Lawson's logs carry it with debug logs off.
+    /// </summary>
+    private void LogFinisherKillCost(
+        int frame,
+        PlayerControllerB victim,
+        int bodyIndex,
+        bool owner,
+        bool repeat,
+        long started,
+        long bloodTicks,
+        long poseTicks,
+        long stopTicks,
+        long restoreTicks,
+        long goreTicks,
+        long clearTicks,
+        long gibTicks,
+        long killTicks)
+    {
+        long totalTicks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        WriteFinisherPlaytestLine(
+            $"BundyFinisherFlow kill cost: frame={frame} victim={PlayerLabel(victim)} bodyIndex={bodyIndex} " +
+            $"owner={owner} repeat={repeat} blood={FinisherCostMilliseconds(bloodTicks)}ms " +
+            $"pose={FinisherCostMilliseconds(poseTicks)}ms stop={FinisherCostMilliseconds(stopTicks)}ms " +
+            $"restore={FinisherCostMilliseconds(restoreTicks)}ms gore={FinisherCostMilliseconds(goreTicks)}ms " +
+            $"clear={FinisherCostMilliseconds(clearTicks)}ms gib={FinisherCostMilliseconds(gibTicks)}ms " +
+            $"killPlayer={FinisherCostMilliseconds(killTicks)}ms total={FinisherCostMilliseconds(totalTicks)}ms");
+    }
+
+    private static string FinisherCostMilliseconds(long ticks) =>
+        (ticks * 1000d / System.Diagnostics.Stopwatch.Frequency).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
 
     private IEnumerator GuardPlayerKnockback(
         PlayerControllerB victim,
@@ -1216,85 +1319,6 @@ public abstract partial class BundyAIBase
     private static string ColliderLabel(Collider collider)
     {
         return collider != null ? collider.name : "<null>";
-    }
-
-    // #321 (C8): body index -> the Base Layer state the shipped controller actually entered after
-    // SetInteger(FinisherBody, n) + SetTrigger(DoFinisher). The controller lives inside
-    // runtime-assets/bundy.bundle and cannot be edited here, but it CAN be proven at runtime: if two
-    // different body indices land in the same state with the same clip, the controller has a single
-    // finisher state and "only one finisher ever plays" is an authoring defect, not a code defect.
-    private static readonly Dictionary<int, string> ObservedFinisherStates = new Dictionary<int, string>();
-    private static bool _finisherAnimatorBranchVerdictLogged;
-
-    private void VerifyFinisherAnimatorBranch(int bodyIndex)
-    {
-        if (creatureAnimator == null || !isActiveAndEnabled || !gameObject.activeInHierarchy)
-            return;
-
-        StartCoroutine(VerifyFinisherAnimatorBranchRoutine(Mathf.Clamp(bodyIndex, 0, 2)));
-    }
-
-    private IEnumerator VerifyFinisherAnimatorBranchRoutine(int bodyIndex)
-    {
-        // The trigger is consumed on the next animator evaluation and the transition needs a beat to
-        // land, so sampling on the trigger frame would only ever report the outgoing state.
-        yield return null;
-        yield return new WaitForSeconds(FinisherAnimatorBranchSampleDelaySeconds);
-
-        Animator animator = creatureAnimator;
-        if (animator == null || animator.runtimeAnimatorController == null)
-            yield break;
-
-        AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-        string clipName = "<none>";
-        AnimatorClipInfo[] clips = animator.GetCurrentAnimatorClipInfo(0);
-        if (clips != null && clips.Length > 0 && clips[0].clip != null)
-            clipName = clips[0].clip.name;
-
-        int authoredBody;
-        try
-        {
-            authoredBody = animator.GetInteger(BundyAnimatorParams.FinisherBody);
-        }
-        catch
-        {
-            // A controller built before FinisherBody existed throws rather than returning 0.
-            authoredBody = int.MinValue;
-        }
-
-        string signature = $"{state.shortNameHash}|{clipName}";
-        LogInfo(
-            $"BundyFinisherAnimatorBranch: bodyIndex={bodyIndex}, " +
-            $"FinisherBody={(authoredBody == int.MinValue ? "<parameter missing>" : authoredBody.ToString())}, " +
-            $"stateHash={state.shortNameHash}, clip='{clipName}', stateLength={state.length:F2}s.");
-
-        if (authoredBody == int.MinValue)
-        {
-            LogWarning(
-                "Bundy's shipped animator controller has no FinisherBody integer parameter; every finisher " +
-                "will play the same state regardless of the selected body index. The controller ships inside " +
-                "runtime-assets/bundy.bundle and must be re-authored to branch on it.");
-            yield break;
-        }
-
-        foreach (KeyValuePair<int, string> observed in ObservedFinisherStates)
-        {
-            if (observed.Key == bodyIndex || !string.Equals(observed.Value, signature, StringComparison.Ordinal))
-                continue;
-
-            if (_finisherAnimatorBranchVerdictLogged)
-                yield break;
-
-            _finisherAnimatorBranchVerdictLogged = true;
-            LogWarning(
-                $"Bundy's shipped animator controller does NOT branch on FinisherBody: bodyIndex={observed.Key} " +
-                $"and bodyIndex={bodyIndex} both entered stateHash={state.shortNameHash} clip='{clipName}'. " +
-                "The attacker side plays one finisher for every variant; only the victim side varies. " +
-                "Fixing this requires re-authoring runtime-assets/bundy.bundle.");
-            yield break;
-        }
-
-        ObservedFinisherStates[bodyIndex] = signature;
     }
 
     private static int GetPlayerIndex(PlayerControllerB player)

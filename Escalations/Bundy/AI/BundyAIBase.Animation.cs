@@ -1,15 +1,14 @@
 ﻿using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
+using System.Reflection;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Escalations.Bundy.HitReactions;
-using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
 using Unity.Netcode;
+using Unity.Netcode.Components;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -60,22 +59,26 @@ public abstract partial class BundyAIBase
         _lastBatterySiegeSwingAttackIndex = attackIndex;
         _batterySiegeSwingPoseActive = true;
 
+        float impactDelay = GetBasicAttackImpactDelay(attackIndex);
         PlayBatterySiegeSwingClientRpc(attackIndex, socketWorldPosition);
         PlayRandomVocal(BundyAudioCue.AttackVocal);
-        PlayRandomBundyAudio(BundyAudioCue.ChainsawWallImpact, ChainsawAudioVolume, 0.92f, 1.06f);
+        // #2210 D6: schedule the wall impact sound for the swing's actual contact delay instead of
+        // frame 0; cancels cleanly on death, siege stop, interrupting actions, or a new swing pulse.
+        _pendingBatterySiegeWallImpactAt = BundyGameplayPolishPolicy.ScheduleBatterySiegeImpact(Time.time, impactDelay);
         if (UsesMovementLoopSwingModulation && !_sawStalled)
-            PulseChainsawSwellClientRpc(GetBasicAttackImpactDelay(attackIndex) + 0.3f);
+            PulseChainsawSwellClientRpc(impactDelay + 0.3f);
 
         if (DebugLogs)
         {
             LogInfo(
                 $"[BundySiege] swing pulse socket={FormatVector(socketWorldPosition)}, " +
-                $"attackIndex={attackIndex}");
+                $"attackIndex={attackIndex}, impactDelay={impactDelay:F2}s");
         }
     }
 
     public void OnBatterySiegeAnimationStopped()
     {
+        CancelPendingBatterySiegeWallImpact();
         if (!IsServer || !_batterySiegeSwingPoseActive)
             return;
 
@@ -84,6 +87,28 @@ public abstract partial class BundyAIBase
             !_pairedActionRootLockActive;
         StopBatterySiegeAnimationClientRpc(resetAnimator);
         _batterySiegeSwingPoseActive = false;
+    }
+
+    private void CancelPendingBatterySiegeWallImpact()
+    {
+        _pendingBatterySiegeWallImpactAt = BundyGameplayPolishPolicy.CancelBatterySiegeImpact();
+    }
+
+    private void UpdatePendingBatterySiegeWallImpact()
+    {
+        bool interrupted = IsActionLocked() || IsTurnClipRootLockActive() || _pairedActionRootLockActive;
+        if (!BundyGameplayPolishPolicy.TryConsumeDueBatterySiegeImpact(
+                ref _pendingBatterySiegeWallImpactAt,
+                Time.time,
+                IsServer,
+                isEnemyDead,
+                _batterySiegeSwingPoseActive,
+                interrupted))
+        {
+            return;
+        }
+
+        PlayRandomBundyAudio(BundyAudioCue.ChainsawWallImpact, ChainsawAudioVolume, 0.92f, 1.06f);
     }
 
     [ClientRpc]
@@ -105,24 +130,42 @@ public abstract partial class BundyAIBase
             return;
 
         creatureAnimator.ResetTrigger(BundyAnimatorParams.DoAttack);
-        creatureAnimator.CrossFade(
+        creatureAnimator.CrossFadeInFixedTime(
             BaseLayerIdleStateHash,
             Mathf.Max(0.01f, BasicAttackVisualExitBlendSeconds),
             0,
             0f);
     }
 
-    // #281: state hashes for the chain attack's crossfade rep handoff. Short-name hashes, resolved
-    // once, same shape as BaseLayerIdleStateHash.
+    // State hashes for the cross-faded rep handoff of the chain and spin attacks. Short-name hashes,
+    // resolved once, same shape as BaseLayerIdleStateHash.
     private static readonly int ChainAttackLeftSwingStateHash = Animator.StringToHash("Atk_Attack_LeftSwing");
     private static readonly int ChainAttackRightSwingStateHash = Animator.StringToHash("Atk_Attack_RightSwing");
+    private static readonly int ChainAttackFullSpinStateHash = Animator.StringToHash("Atk_Attack_FullSpinSwing");
+    // Plain idle and locomotion: a peer showing one of these may rejoin the spin.
+    private static readonly int IdleStateHash = Animator.StringToHash("Idle");
+    private static readonly int WalkForwardStateHash = Animator.StringToHash("WalkForward");
+    private static readonly int RunForwardStateHash = Animator.StringToHash("RunForward");
+    // NetworkAnimator compares full-path hashes, so marking the spin as reported needs this one.
+    private static readonly int ChainAttackFullSpinFullPathHash = Animator.StringToHash("Base Layer.Atk_Attack_FullSpinSwing");
+
+    // NetworkAnimator's per-layer record of the last script cross-fade it reported, resolved once.
+    private static FieldInfo _networkAnimatorTransitionHashField;
+    private static bool _networkAnimatorTransitionHashResolved;
+    private static bool _spinCrossFadeMarkWarned;
+    private NetworkAnimator _rootNetworkAnimator;
+    private bool _rootNetworkAnimatorResolved;
 
     /// <summary>
-    /// #281: enters the next chain swing by BLENDING from wherever the previous swing currently is,
-    /// partway into the new clip, instead of re-entering it from AnyState at frame 0 (which snapped
-    /// him back to the neutral guard pose mid follow-through). Animator.CrossFade* is a local call
-    /// that NetworkAnimator does NOT replicate, so the server fans it out here and every peer — host
-    /// included — runs the identical blend.
+    /// Enters the next chain swing or spin revolution by BLENDING from wherever the previous rep
+    /// currently is, partway into the new clip, instead of re-entering it from AnyState at frame 0
+    /// (which snaps him back to the clip's opening pose mid-motion). The server fans the blend out
+    /// here so every peer, host included, runs it with the same timing. NetworkAnimator also sees a
+    /// script cross-fade on the server and re-sends it to clients as its own CrossFade with the wrong
+    /// timing: it reads the blend length as a fraction of the clip and starts the clip at the blend's
+    /// progress. For spin revolutions the server marks the blend as already reported
+    /// (MarkSpinCrossFadeReported), so clients follow only this RPC. Chain swings are not marked, so
+    /// clients also receive NetworkAnimator's CrossFade for them.
     /// </summary>
     [ClientRpc]
     private void PlayChainAttackSwingCrossFadeClientRpc(int attackIndex, float blendSeconds, float entryOffsetSeconds)
@@ -130,25 +173,114 @@ public abstract partial class BundyAIBase
         ApplyChainAttackSwingCrossFade(attackIndex, blendSeconds, entryOffsetSeconds);
     }
 
-    /// <summary>Local half of the chain rep handoff. The server invokes it through the RPC above
+    /// <summary>Local half of the rep handoff. The server invokes it through the RPC above
     /// (which also runs here on the host); a non-server owner still drives its own animator.</summary>
     protected void ApplyChainAttackSwingCrossFade(int attackIndex, float blendSeconds, float entryOffsetSeconds)
     {
         if (creatureAnimator == null)
             return;
 
+        bool spinRevolution = attackIndex == SpinLoopAttackIndex;
+        if (spinRevolution)
+        {
+            string blocker = GetSpinRevolutionBlendBlocker();
+            if (blocker != null)
+            {
+                if (ShouldLog(BundyLogCategory.Combat, 1))
+                    LogDiagnostic(BundyLogCategory.Combat, 1, $"BundySpinLoop blend skipped: {blocker}, state={GetCurrentAnimatorStateName()}.");
+                return;
+            }
+        }
+
         // A DoAttack still queued from the opener (or from a trigger that never consumed) would let
         // the AnyState transition drive the same state from frame 0 and fight this blend.
         creatureAnimator.ResetTrigger(BundyAnimatorParams.DoAttack);
 
-        int stateHash = attackIndex == 1
-            ? ChainAttackRightSwingStateHash
-            : ChainAttackLeftSwingStateHash;
+        int stateHash = spinRevolution
+            ? ChainAttackFullSpinStateHash
+            : attackIndex == 1
+                ? ChainAttackRightSwingStateHash
+                : ChainAttackLeftSwingStateHash;
         creatureAnimator.CrossFadeInFixedTime(
             stateHash,
             Mathf.Max(0.01f, blendSeconds),
             0,
             Mathf.Max(0f, entryOffsetSeconds));
+
+        if (spinRevolution && IsServer)
+            MarkSpinCrossFadeReported();
+    }
+
+    // The root NetworkAnimator drives creatureAnimator and reports a script cross-fade once per
+    // destination, latched in m_TransitionHash. Latching the spin there right after the server's own
+    // cross-fade keeps it from re-sending the blend; the blend itself has already run.
+    private void MarkSpinCrossFadeReported()
+    {
+        if (!_networkAnimatorTransitionHashResolved)
+        {
+            _networkAnimatorTransitionHashResolved = true;
+            _networkAnimatorTransitionHashField = typeof(NetworkAnimator).GetField(
+                "m_TransitionHash",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+        }
+
+        if (!_rootNetworkAnimatorResolved)
+        {
+            _rootNetworkAnimatorResolved = true;
+            _rootNetworkAnimator = GetComponent<NetworkAnimator>();
+        }
+
+        int[] transitionHash = _networkAnimatorTransitionHashField != null &&
+            _rootNetworkAnimator != null &&
+            _rootNetworkAnimator.Animator == creatureAnimator
+                ? _networkAnimatorTransitionHashField.GetValue(_rootNetworkAnimator) as int[]
+                : null;
+        if (transitionHash != null && transitionHash.Length > 0)
+        {
+            transitionHash[0] = ChainAttackFullSpinFullPathHash;
+            return;
+        }
+
+        if (!_spinCrossFadeMarkWarned)
+        {
+            WarnOnce(
+                ref _spinCrossFadeMarkWarned,
+                $"Spin revolutions are not marked as reported to NetworkAnimator (component={_rootNetworkAnimator != null}, " +
+                $"m_TransitionHash={_networkAnimatorTransitionHashField != null}, " +
+                $"drivesBody={_rootNetworkAnimator != null && _rootNetworkAnimator.Animator == creatureAnimator}, " +
+                $"latchLength={transitionHash?.Length ?? -1}); clients also get its own cross-fade.");
+        }
+    }
+
+    // Why this peer cannot blend a spin revolution right now, or null when it can. The blend runs from
+    // the spin itself or from plain idle/locomotion, so a peer that drifted out of the spin (a local
+    // reaction that already ended, an RPC that landed after the clip's exit, a late join) rejoins it at
+    // the revolution's clip time. Death, a queued stagger, a running knockdown and every other state
+    // (another reaction, a finisher) keep the animator. Literal reasons: nothing is built here.
+    private string GetSpinRevolutionBlendBlocker()
+    {
+        if (creatureAnimator == null)
+            return "no animator";
+        if (isEnemyDead)
+            return "dead";
+        if (_staggerKnockdownActive)
+            return "knockdown running";
+        if (creatureAnimator.GetBool(BundyAnimatorParams.DoStagger))
+            return "stagger pending";
+        if (!IsSpinRejoinState(creatureAnimator.GetCurrentAnimatorStateInfo(0).shortNameHash))
+            return "current state is neither the spin nor idle/locomotion";
+        if (creatureAnimator.IsInTransition(0) &&
+            !IsSpinRejoinState(creatureAnimator.GetNextAnimatorStateInfo(0).shortNameHash))
+            return "transition leads to neither the spin nor idle/locomotion";
+        return null;
+    }
+
+    private static bool IsSpinRejoinState(int shortNameHash)
+    {
+        return shortNameHash == ChainAttackFullSpinStateHash ||
+            shortNameHash == IdleStateHash ||
+            shortNameHash == WalkForwardStateHash ||
+            shortNameHash == RunForwardStateHash;
     }
 
     private static bool IsFiniteVector(Vector3 value)
@@ -185,7 +317,7 @@ public abstract partial class BundyAIBase
         }
         if (!isEnemyDead)
         {
-            if (IsOwner)
+            if (IsOwner && !_isAfterlifePossessed)
                 TryEnterNonTargetInterruptFromAttack(playerWhoHit);
             // #288 tier 1: EVERY registered hit flinches, on every client, before the stagger
             // decision below gets a vote. It is additive and never touches the animator state
@@ -197,43 +329,135 @@ public abstract partial class BundyAIBase
             // C3.2/C3.3: the Hurt pool belongs to the two NON-knockdown staggers only. A hit that
             // triggers (or lands during) the real knockdown must not bark Hurt on top of the
             // KnockdownScream — the stagger decision therefore runs first and gates the vocal.
-            bool knockdown = TriggerStaggerFromDamage(force, playerWhoHit, fromStun: false);
+            bool knockdown = TriggerStaggerFromDamage(force, playerWhoHit);
             if (IsServer && !knockdown && !_staggerKnockdownActive)
                 PlayRandomVocal(BundyAudioCue.Hurt);
         }
     }
 
+    // A stun grenade or zap gun is decided on the server and fanned out (BeginStunHoldClientRpc), so
+    // its refusals run in one place and no peer can split from another. Once the rig has captured him
+    // every stun is the rig's: the policy never refuses it, and it stays vanilla's stun on every peer,
+    // since the rig paces specimens off stunNormalizedTimer and the capture already put him down.
+    // Ending a stun is vanilla bookkeeping on every peer.
     public override void SetEnemyStunned(bool setToStunned, float setToStunTime = 1f, PlayerControllerB setStunnedByPlayer = null)
     {
-        // #288: vanilla can REJECT a stun outright — EnemyAI.SetEnemyStunned drops it when the type
-        // is not stunnable at all, or when the 0.5s post-stun invincibility from the previous stun
-        // has not expired. Sample the gate BEFORE the base call consumes it. Both inputs tick
-        // identically on every client, so this stays a deterministic decision; without it a zap gun
-        // held on him would leak 30 bar per rejected re-stun and walk him into a knockdown that
-        // never actually stunned him.
-        bool stunAccepted = enemyType != null &&
-            enemyType.canBeStunned &&
-            postStunInvincibilityTimer <= 0f;
-        base.SetEnemyStunned(setToStunned, setToStunTime, setStunnedByPlayer);
-        if (setToStunned && !isEnemyDead && stunAccepted)
+        if (!setToStunned)
         {
-            if (IsOwner)
-                TryEnterNonTargetInterruptFromAttack(setStunnedByPlayer);
-            // #288: a stun device flinches like anything else, then takes the stun tier — never the
-            // knockdown (TriggerStaggerFromDamage clamps the bar to 1 for fromStun hits). Force 1 is
-            // the flinch weight only; the bar cost is StaggerBarStunDeviceCost.
-            PlayProceduralFlinch(1, setStunnedByPlayer);
-            TriggerStaggerFromDamage(0, setStunnedByPlayer, fromStun: true);
+            base.SetEnemyStunned(false, setToStunTime, setStunnedByPlayer);
+            return;
         }
+
+        bool fromRig = _rigCaptured; // the capture marks him on every peer before the rig's stun
+        // A client's own grenade or zap gun call does nothing; the server's fan-out drives it. A re-stun
+        // vanilla would drop (the post-stun invincibility of a stun still running) is dropped here too.
+        if (!fromRig && (isEnemyDead || !IsServer || enemyType == null || !enemyType.canBeStunned || postStunInvincibilityTimer >= 0f))
+            return;
+
+        // The paired finisher and the sprint-arrival chain come from the replicated mirror, like every
+        // other reaction guard.
+        bool immunity = !_staggerKnockdownActive && Time.time < _knockdownImmunityUntil;
+        bool paired = IsReactionSuppressed(ReactionSuppression.PairedAction);
+        bool sprintArrival = IsReactionSuppressed(ReactionSuppression.SprintArrivalAttack);
+        bool portal = PortalSequenceActive;
+        if (!BundyStalkerPolicy.AcceptStun(fromRig, immunity, paired, _staggerKnockdownActive, sprintArrival, portalActive: portal))
+        {
+            LogInfo(
+                BundyLogCategory.Combat, 1,
+                $"[BundyStun] refused seconds={setToStunTime:F2} source={PlayerLabel(setStunnedByPlayer)} " +
+                $"immunity={immunity} paired={paired} knockdown={_staggerKnockdownActive} sprintArrival={sprintArrival} portal={portal}");
+            return;
+        }
+
+        // Vanilla on every peer: the rig paces specimens off stunNormalizedTimer.
+        if (fromRig)
+        {
+            base.SetEnemyStunned(true, setToStunTime, setStunnedByPlayer);
+            return;
+        }
+
+        BeginStunHoldClientRpc(setToStunTime, GetPlayerIndex(setStunnedByPlayer));
+    }
+
+    // Every peer, from the server's accepted stun: vanilla's stun timers and stun sound, the stun's bar
+    // cost, the flinch and the small stagger. A stun banks its cost but never empties the bar, so the
+    // next real hit earns the knockdown. The owner then holds him while vanilla's stun runs.
+    [ClientRpc]
+    private void BeginStunHoldClientRpc(float stunSeconds, int stunnerPlayerIndex)
+    {
+        if (isEnemyDead || _rigCaptured)
+            return;
+
+        PlayerControllerB stunner = ResolvePlayerByIndex(stunnerPlayerIndex);
+        base.SetEnemyStunned(true, stunSeconds, stunner);
+        if (IsOwner && !_isAfterlifePossessed)
+            TryEnterNonTargetInterruptFromAttack(stunner);
+        UpdateStaggerBarRegen();
+        _staggerBar = Mathf.Max(1f, _staggerBar - Mathf.Max(0f, StaggerBarStunDeviceCost));
+        _lastStaggerBarDamageAt = Time.time;
+        PlayProceduralFlinch(1, stunner);
+        // A peer whose own knockdown is still running keeps it; the onset stagger would yank him upright.
+        if (!StaggersEnabled || creatureAnimator == null || _staggerKnockdownActive)
+            return;
+
+        int staggerType = _lastSmallStaggerType = _lastSmallStaggerType == StaggerSmall01Type ? StaggerSmall02Type : StaggerSmall01Type;
+        BeginStaggerInternal(staggerType, large: false);
+        if (!IsOwner)
+            return;
+
+        _stunHoldActive = true;
+        SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
+        LogInfo(
+            BundyLogCategory.Combat, 1,
+            $"[BundyStun] hold begin seconds={stunSeconds:F2} source={PlayerLabel(stunner)} staggerBar={_staggerBar:F0}");
+    }
+
+    // Owner, before UpdateActionFallbacks: while vanilla's stun runs here (its timer, or a zap gun still
+    // on him) the stagger action stays open, the agent stays held and the pose stays idle. The first
+    // frame it is over the action's own window closes (never before the onset stagger's), and the
+    // normal action end resumes the hunt. A knockdown or any other action replaces the hold.
+    private void MaintainStunHold()
+    {
+        if (!_stunHoldActive)
+            return;
+
+        if (_actionKind != ActionKind.Stagger || _staggerKnockdownActive)
+        {
+            EndStunHold(_staggerKnockdownActive ? "knockdown" : "action replaced");
+            return;
+        }
+
+        if (stunNormalizedTimer <= 0f && stunnedIndefinitely <= 0)
+        {
+            EndStunHold("stun over");
+            return;
+        }
+
+        HoldAgentForStagger();
+        SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
+        _actionRecoverFallbackAt = Mathf.Max(_actionRecoverFallbackAt, Time.time + StunHoldActionWindowLeadSeconds);
+    }
+
+    private void EndStunHold(string reason)
+    {
+        if (!_stunHoldActive)
+            return;
+
+        _stunHoldActive = false;
+        LogInfo(
+            BundyLogCategory.Combat, 1,
+            $"[BundyStun] hold end reason={reason} stunTimer={stunNormalizedTimer:F2} zapped={stunnedIndefinitely}");
     }
 
     public override void DetectNoise(Vector3 noisePosition, float noiseLoudness, int timesPlayedInOneSpot = 0, int noiseID = 0)
     {
         base.DetectNoise(noisePosition, noiseLoudness, timesPlayedInOneSpot, noiseID);
         if (!IsOwner ||
+            _isAfterlifePossessed ||
+            PortalSequenceActive ||
             !_strangerTargetingActive ||
             _pursuitMode == PursuitMode.NonTargetInterrupt ||
-            _actionKind == ActionKind.Stagger ||
+            !BundyGameplayPolishPolicy.PerceptionTicksDuringAction(ToPerceptionActionKind(_actionKind)) ||
             noiseLoudness < StrangerPlayerNoiseMinLoudness ||
             !IsLivingPlayer(_strangerTarget) ||
             Vector3.Distance(transform.position, noisePosition) > HearingRadiusMeters)
@@ -271,14 +495,15 @@ public abstract partial class BundyAIBase
     // ---- #288 reaction-suppression mirror ------------------------------------------------------
     // The problem this exists to solve: vanilla dispatches HitEnemy to EVERY client and each one
     // drives its own animator, but the state that says "this hit must not produce a reaction"
-    // (_actionKind, _activeBasicVictimPaired, _sprintArrivalAttackActive) is owner-only and reads as
+    // (_actionKind, _sprintArrivalAttackActive) is owner-only and reads as
     // None/false everywhere else. A guard reading it directly therefore suppresses on exactly one
     // machine. Two visible consequences, both of which defeat the ruling they implement:
     //   - the player being run down by a sprint arrival swing watched Bundy recoil out of it on his
     //     own screen while the swing still hit him (#208);
     //   - the victim locked into a paired finisher's first-person camera got additive spine/head
-    //     offsets on top of the choreographed pose, and the attacker playable graph evaluates before
-    //     LateUpdate so nothing downstream could correct it.
+    //     offsets on top of the choreographed pose; that camera rides his body animator, which
+    //     Y4NGZInteractions drives through a swapped controller evaluated before LateUpdate, so
+    //     nothing downstream could correct it.
     // Vehicle: the #281 PlayChainAttackSwingCrossFadeClientRpc precedent — the owner computes, the
     // server fans out, every peer (host included) ends up holding the identical mask.
     //
@@ -288,8 +513,7 @@ public abstract partial class BundyAIBase
     private ReactionSuppression ComputeLocalReactionSuppression()
     {
         ReactionSuppression mask = ReactionSuppression.None;
-        if (_actionKind == ActionKind.Finisher ||
-            (_actionKind == ActionKind.Attack && _activeBasicVictimPaired))
+        if (_actionKind == ActionKind.Finisher)
         {
             mask |= ReactionSuppression.PairedAction;
         }
@@ -326,12 +550,12 @@ public abstract partial class BundyAIBase
 
     private bool IsReactionSuppressed(ReactionSuppression flag) => (_reactionSuppression & flag) != 0;
 
-    // #288: the tier 2/3 half of the hit reaction. Tier 1 (the additive procedural flinch) already
-    // played in HitEnemy/SetEnemyStunned and is unconditional; this decides whether the hit ALSO
-    // earns a small stagger (bar at or under the stun threshold) or the fall-to-ground knockdown
-    // (bar empty). Returns true when this call started (or restarted) the real knockdown, so
-    // HitEnemy can keep the Hurt pool off the knockdown's scream.
-    private bool TriggerStaggerFromDamage(int force, PlayerControllerB source, bool fromStun)
+    // The tier 2/3 half of the hit reaction. Tier 1 (the additive procedural flinch) already played in
+    // HitEnemy and is unconditional; this decides whether the hit ALSO earns a small stagger (bar at or
+    // under the stun threshold) or the fall-to-ground knockdown (bar empty). Returns true when this call
+    // started (or restarted) the real knockdown, so HitEnemy can keep the Hurt pool off the knockdown's
+    // scream.
+    private bool TriggerStaggerFromDamage(int force, PlayerControllerB source)
     {
         if (!StaggersEnabled || creatureAnimator == null)
             return false;
@@ -342,21 +566,16 @@ public abstract partial class BundyAIBase
         UpdateStaggerBarRegen();
 
         float barBefore = _staggerBar;
-        float cost = fromStun
-            ? Mathf.Max(0f, StaggerBarStunDeviceCost)
-            : Mathf.Clamp(Mathf.Max(0, force) * StaggerBarDamagePerForce, StaggerBarDamageMin, StaggerBarDamageMax);
+        float cost = Mathf.Clamp(Mathf.Max(0, force) * StaggerBarDamagePerForce, StaggerBarDamageMin, StaggerBarDamageMax);
         _staggerBar = Mathf.Max(0f, _staggerBar - cost);
         _lastStaggerBarDamageAt = Time.time;
 
-        // Two floors on the bar, both of which say "this damage counts, but it may not be the hit
-        // that puts him down":
-        //  - stun devices (grenade / zap gun) are a stun tier by rule, never a knockdown;
-        //  - the post-recovery immunity window suppresses tiers 2 AND 3 (below), so letting the bar
-        //    sit at 0 through it would fire the knockdown on the very frame it lapsed.
-        // Clamping to 1 rather than refilling keeps the banked damage: the next real hit lands the
-        // knockdown immediately.
+        // The post-recovery immunity window and a portal sequence suppress tiers 2 AND 3 (below), so letting the bar
+        // sit at 0 through them would fire the knockdown on the very frame they lapsed. Clamping to 1 rather than
+        // refilling keeps the banked damage: the next real hit lands the knockdown immediately.
         bool immune = !_staggerKnockdownActive && Time.time < _knockdownImmunityUntil;
-        if ((fromStun || immune) && _staggerBar <= 0f)
+        bool portal = PortalSequenceActive;
+        if ((immune || portal) && _staggerBar <= 0f)
             _staggerBar = 1f;
 
         bool large = _staggerBar <= 0f;
@@ -376,19 +595,19 @@ public abstract partial class BundyAIBase
                 {
                     LogInfo(
                         $"[BundyStagger] bar={barBefore:F0}->{barAfterDrain:F0}/{StaggerBarMax:F0} force={force} " +
-                        $"decision=absorbed-during-knockdown phase={_knockdownPhase} fromStun={fromStun}");
+                        $"decision=absorbed-during-knockdown phase={_knockdownPhase}");
                 }
                 return false;
             }
 
             ResetStaggerBar();
-            RestartKnockdownHold(force, fromStun);
+            RestartKnockdownHold(force);
             return true;
         }
 
         // DETERMINISM GATE. Everything below this line may return early on OWNER-ONLY state
-        // (_actionKind / _activeBasicVictimPaired are written only behind IsOwner gates and are
-        // permanently None/false on remotes), so every mutation of the SHARED, all-clients-simulated
+        // (_actionKind is written only behind IsOwner gates and is permanently None on
+        // remotes), so every mutation of the SHARED, all-clients-simulated
         // stagger bar has to be finished before we reach it. Consuming the earned knockdown here is
         // what the old accumulator did for the same reason ("consume the decision before owner-only
         // action checks so every client keeps the accumulator identical"), and dropping that
@@ -406,9 +625,7 @@ public abstract partial class BundyAIBase
         {
             // Tier 2 gates. A hit that fails any of them has already produced its tier 1 flinch, so
             // it is never a "nothing happened" hit.
-            // Stun devices always take the stun tier — that is the whole point of the device — so
-            // only real damage is held to the bar threshold.
-            if (!fromStun && _staggerBar > StaggerBarStunThreshold)
+            if (_staggerBar > StaggerBarStunThreshold)
             {
                 if (DebugLogs)
                 {
@@ -449,10 +666,11 @@ public abstract partial class BundyAIBase
                 return false;
             }
         }
-        // Never interrupt a paired finisher / paired basic attack — it would break the locked actor
+        // Never interrupt a paired finisher — it would break the locked actor
         // pairing. Replicated mirror again: the pairing's victim is on another machine, and it was
-        // his view of the choreography this has always been protecting.
-        if (IsReactionSuppressed(ReactionSuppression.PairedAction))
+        // his view of the choreography this has always been protecting. Nor a portal sequence: its
+        // scripted walk owns his root, and players cannot stop him leaving.
+        if (portal || IsReactionSuppressed(ReactionSuppression.PairedAction))
             return false;
 
         bool fromBehind = source != null &&
@@ -477,7 +695,7 @@ public abstract partial class BundyAIBase
                 StaggerKnockdownSlowdownStartFraction < 1f;
             LogInfo(
                 $"[BundyStagger] bar={barBefore:F0}->{barAfterDrain:F0}/{StaggerBarMax:F0} force={force} cost={cost:F0} " +
-                $"decision={(large ? "knockdown" : "stun")} type={staggerType} fromStun={fromStun} " +
+                $"decision={(large ? "knockdown" : "stun")} type={staggerType} " +
                 $"fromBehind={fromBehind} slowdownApplied={slowdownWillApply} lock={StaggerMovementLockEnabled}");
         }
 
@@ -539,12 +757,11 @@ public abstract partial class BundyAIBase
         PlayStaggerAnimation(staggerType);
     }
 
-    // ---- #318 spike roof trap ------------------------------------------------------------------
-    // Vanilla SpikeRoofTrap.OnTriggerStay calls KillEnemyOnOwnerClient on anything with canDie, and
-    // Bundy has no death representation: vanilla KillEnemy sets isEnemyDead, disables the agent and
-    // drives animator params his controller does not have, leaving a frozen walking corpse. The trap
-    // is suppressed in BundySpikeTrapPatch and lands here instead — a real registered hit plus a
-    // knockdown he has to climb out of.
+    // ---- Spike roof trap -----------------------------------------------------------------------
+    // Vanilla SpikeRoofTrap.OnTriggerStay calls KillEnemyOnOwnerClient on anything with canDie, every
+    // physics frame of the overlap; KillEnemy would turn that into a bare knockdown. The trap is
+    // suppressed in BundySpikeTrapPatch and lands here instead — a real registered hit plus a
+    // knockdown he has to climb out of, one per slam.
     //
     // OWNER ONLY. The patch enforces it (the vanilla gate it replaces was owner-gated too), and the
     // work below is a fan-out from the owner: the hit goes through vanilla's own hit RPC and the
@@ -571,15 +788,17 @@ public abstract partial class BundyAIBase
         HitEnemyOnLocalClient(SpikeTrapHitForce, Vector3.down, null, playHitSFX: true, hitID: -1);
 
         // A paired finisher owns both actors' poses; flooring him mid-pairing would strand the victim
-        // in a choreography with no partner. The damage above still lands — only the knockdown is
-        // skipped, matching the tier 2/3 ruling in TriggerStaggerFromDamage. A variant with no
-        // stagger set at all takes the damage-only branch for the same reason.
-        if (!StaggersEnabled || IsReactionSuppressed(ReactionSuppression.PairedAction))
+        // in a choreography with no partner. A portal sequence's scripted walk owns his root the same
+        // way. The damage above still lands — only the knockdown is skipped, matching the tier 2/3
+        // ruling in TriggerStaggerFromDamage. A variant with no stagger set at all takes the
+        // damage-only branch for the same reason.
+        bool portal = PortalSequenceActive;
+        if (!StaggersEnabled || IsReactionSuppressed(ReactionSuppression.PairedAction) || portal)
         {
             LogInfo(
                 BundyLogCategory.Combat, 1,
                 $"[BundySpikeTrap] slam trap={trapId} force={SpikeTrapHitForce} knockdown=skipped " +
-                $"staggersEnabled={StaggersEnabled} paired={IsReactionSuppressed(ReactionSuppression.PairedAction)}");
+                $"staggersEnabled={StaggersEnabled} paired={IsReactionSuppressed(ReactionSuppression.PairedAction)} portal={portal}");
             return;
         }
 
@@ -609,11 +828,11 @@ public abstract partial class BundyAIBase
     [ClientRpc]
     private void ForceKnockdownClientRpc(int staggerType)
     {
-        if (!StaggersEnabled || creatureAnimator == null || isEnemyDead)
+        if (!StaggersEnabled || creatureAnimator == null || isEnemyDead || _rigCaptured)
             return;
 
-        // Deliberately bypasses the bar threshold AND _knockdownImmunityUntil: being caught under a
-        // slamming spike trap floors him regardless of how recently he last got up.
+        // Deliberately bypasses the bar threshold AND _knockdownImmunityUntil: a slamming spike trap or a
+        // converted kill floors him regardless of how recently he last got up.
         ResetStaggerBar();
 
         // Already down (the hit above can have earned its own knockdown a moment earlier, or a
@@ -621,11 +840,47 @@ public abstract partial class BundyAIBase
         // ground pose.
         if (_staggerKnockdownActive)
         {
-            RestartKnockdownHold(SpikeTrapHitForce, fromStun: false);
+            RestartKnockdownHold(SpikeTrapHitForce);
             return;
         }
 
         BeginStaggerInternal(staggerType, large: true);
+    }
+
+    // ---- Pest Control rig capture --------------------------------------------------------------
+    // Every peer, from the rig's zap RPC and before its stun. The capture is the one mark that lets the
+    // rig's kill through (KillEnemy); until that kill he lies in the knockdown and nothing but the rig
+    // ends it. A finisher in flight is released in full first, so its victim walks free. A peer that
+    // joined after the zap has no mark: the rig's kill is a no-op there and the despawn removes him.
+    internal void BeginPestControlCapture()
+    {
+        if (isEnemyDead || _rigCaptured)
+            return;
+
+        _rigCaptured = true;
+        if (IsServer)
+            EndSawContact("pest control capture");
+        const string reason = "interrupted by pest control capture";
+        // The owner's finisher action ends through the one action-exit seam, which also sends the
+        // paired release and frees the victim's locks. The rest is the teardown a death runs, on every
+        // peer, and is a no-op when no finisher is in flight.
+        if (IsOwner && _actionKind == ActionKind.Finisher)
+            CompleteAction(reason);
+        ClearForcedCriticalFinisherStateOnTeardown(reason);
+        ReleaseFinisherSnapshotServer(reason);
+        RunFinisherLocalTeardown(reason);
+        BundyVictimInteractionsBridge.EndForBundy(this, reason);
+        BundyVictimInteractionsBridge.ClearLocksHeldBy(this);
+        EndStunHold(reason);
+        ResetStaggerBar();
+        bool alreadyDown = _staggerKnockdownActive;
+        if (!alreadyDown && StaggersEnabled && creatureAnimator != null)
+            BeginStaggerInternal(StaggerLargeType, large: true);
+        if (IsServer)
+            PlayKnockdownScream();
+        LogInfo(
+            BundyLogCategory.Combat, 1,
+            $"[BundyStalker] pest control capture alreadyDown={alreadyDown} phase={_knockdownPhase} IsServer={IsServer}");
     }
 
     // #288 tier 1. All clients, every registered hit, before any tier 2/3 decision. Suppressed while
@@ -640,9 +895,10 @@ public abstract partial class BundyAIBase
         // _staggerKnockdownActive is client-simulated (set inside the all-clients `if (large)` block),
         // so it is safe to read directly. The paired half must come from the replicated mirror: the
         // victim of a paired finisher is on another machine, watching the pose from a first-person
-        // camera driven by a playable graph that evaluates BEFORE LateUpdate — an additive offset
-        // applied there is uncorrectable, and reading _actionKind would only ever have suppressed it
-        // on the owner. Suppression is a gate on NEW flinches; a live one still blends out.
+        // camera that rides his body animator, which Y4NGZInteractions drives through a swapped
+        // controller evaluated BEFORE LateUpdate — an additive offset applied in LateUpdate is
+        // uncorrectable, and reading _actionKind would only ever have suppressed it on the owner.
+        // Suppression is a gate on NEW flinches; a live one still blends out.
         if (_staggerKnockdownActive || IsReactionSuppressed(ReactionSuppression.PairedAction))
             return;
 
@@ -707,7 +963,7 @@ public abstract partial class BundyAIBase
     // ---- Knockdown root pin (#188) -------------------------------------------------------------
     // A downed Bundy is furniture: nothing may move him until he stands. The old hold set only
     // `agent.isStopped` and left `updatePosition`/`updateRotation` on, so the root could still be
-    // displaced during a hold that runs up to 12 s — and once the root and `agent.nextPosition`
+    // displaced during a knockdown that runs up to 18 s — and once the root and `agent.nextPosition`
     // diverged (or the root left the NavMesh), the get-up handed him to a recovery Warp:
     // `UnlockAgentForMovement` warps on any desync past 0.5 m, and `EnsureAgentOnNavMesh` warps up to
     // 35 m. That is the ~15 m jump Lawson saw, and the same hole is why a player could shove the body.
@@ -733,6 +989,14 @@ public abstract partial class BundyAIBase
         if (_knockdownRootPinActive || !KnockdownRootPinEnabled)
             return;
 
+        bool interruptedPossessedJump = false;
+        if (_possessedJumpActive)
+        {
+            interruptedPossessedJump = true;
+            _possessedJumpActive = false;
+            SetFallingAnimatorFlag(false);
+        }
+
         // Sample the graph once, here: a pin that sits on the NavMesh keeps `agent.isOnNavMesh` true
         // for the whole hold, which is what stops EnsureAgentOnNavMesh from ever looking at him.
         Vector3 pin = transform.position;
@@ -746,7 +1010,7 @@ public abstract partial class BundyAIBase
         _knockdownRootPinPosition = pin;
         _knockdownRootPinRotation = transform.rotation;
 
-        if (agent != null && agent.enabled)
+        if (!interruptedPossessedJump && agent != null && agent.enabled)
         {
             _knockdownPinSavedAgentUpdatePosition = agent.updatePosition;
             _knockdownPinSavedAgentUpdateRotation = agent.updateRotation;
@@ -819,7 +1083,10 @@ public abstract partial class BundyAIBase
         if (agent.isOnNavMesh)
             agent.nextPosition = _knockdownRootPinPosition;
         else
+        {
             agent.Warp(_knockdownRootPinPosition);
+            ResetDirectionalLocomotionSmoothing();
+        }
 
         LogInfo(
             BundyLogCategory.Combat, 1,
@@ -832,8 +1099,8 @@ public abstract partial class BundyAIBase
     // All clients drive the same phase machine off their own animator (animation events are dead
     // on Bundy clips — r40 rebake — so ALL timing comes from normalized state time and timers):
     //   Fall  — the clip plays; the existing impact slowdown weights the landing.
-    //   Down  — animator frozen at the ground pose; he screams (KnockdownScream); the hold length
-    //           IS the server-chosen scream clip's length (replicated), fallback const otherwise.
+    //   Down  — animator crawling at the ground pose; he screams (KnockdownScream); the hold is
+    //           8-10 s, chosen by the server and replicated.
     //   GetUp — animator resumes at a slowed speed while KnockdownRecover plays; the agent stays
     //           hard-held the whole time (Core.Update re-applies HoldAgentForStagger every frame
     //           while _actionKind == Stagger), so he cannot translate during the rise.
@@ -841,36 +1108,39 @@ public abstract partial class BundyAIBase
     // fallback so UpdateActionFallbacks -> CompleteAction("fallback end") -> ResumeMovementAfterAction
     // runs the same frame. No new exit seam; the post-action BUG SIGNAL must stay at 0.
     //
-    // Wave 2: the four tunables promoted to Combat-section config (defaults preserved exactly).
     private static float KnockdownDownPoseNormalizedTime =>         // ground-pose moment in the clip
         Mathf.Clamp(BundyPlugin.ModConfig?.KnockdownDownPoseFraction?.Value ?? 0.60f, 0.05f, 0.95f);
     private const float KnockdownGetUpCompleteNormalizedTime = 0.99f;
-    // #188: was a hard 0 — a freeze-frame, which reads as a paused game rather than a stunned man.
-    // A crawl keeps the ground pose alive; KnockdownHoldMaxCreepNormalizedTime caps how far it may
-    // travel so even a 6 s hold cannot advance the clip into its own get-up.
+    // A crawl rather than a freeze keeps the ground pose alive; KnockdownHoldMaxCreepNormalizedTime caps
+    // how far it may travel so even a 10 s hold cannot advance the clip into its own get-up.
     private static float KnockdownHoldAnimatorSpeed =>
         Mathf.Clamp(BundyPlugin.ModConfig?.KnockdownHoldAnimatorSpeed?.Value ?? 0.06f, 0f, 0.5f);
     private static float KnockdownHoldMaxCreepNormalizedTime =>
         Mathf.Clamp(BundyPlugin.ModConfig?.KnockdownHoldMaxCreepFraction?.Value ?? 0.12f, 0.01f, 0.35f);
     private static float KnockdownGetUpAnimatorSpeed =>             // slowed, labored rise
         Mathf.Clamp(BundyPlugin.ModConfig?.KnockdownGetUpSlowdown?.Value ?? 0.55f, 0.1f, 1f);
-    private static float KnockdownHoldFallbackSeconds =>            // only if the scream clip is missing
-        BundyPlugin.ModConfig?.KnockdownHoldFallbackSeconds?.Value ?? 2.6f;
-    private static float KnockdownMaxHoldSeconds =>                 // sanity clamp on clip-driven holds
-        BundyPlugin.ModConfig?.KnockdownMaxHoldSeconds?.Value ?? 6f;
-    private static float KnockdownImmunitySeconds =>                // no re-knockdown after recovery
-        BundyPlugin.ModConfig?.KnockdownImmunitySeconds?.Value ?? 30f;
-    private const float KnockdownMaxTotalSeconds = 12f;             // watchdog: whole knockdown, worst case
+    private float KnockdownImmunitySeconds =>                // no re-knockdown after recovery
+        UseSyncedHostConfig
+            ? _syncedHostConfig.Value.KnockdownImmunitySeconds
+            : (BundyPlugin.ModConfig?.KnockdownImmunitySeconds?.Value ?? 30f);
+    private const float KnockdownHoldMinSeconds = 8f;               // the server picks the hold in [min, max]
+    private const float KnockdownHoldMaxSeconds = 10f;
+    // Watchdog on the whole knockdown. Both knockdown clips are 4.0 s: the fall to the 0.60 ground pose
+    // takes 2.6 s, the hold at most 10 s, the get-up at most 2.9 s (0.60 -> 0.99 at 0.55 speed), so
+    // 15.5 s worst case. RestartKnockdownHold re-feeds the clock, so a restart never trips it.
+    private const float KnockdownMaxTotalSeconds = 18f;
     private const float KnockdownActionWindowLeadSeconds = 0.75f;   // rolling stagger-action extension
+    private const float StunHoldActionWindowLeadSeconds = 0.1f;      // the stun hold's rolling extension
+    private const float KnockdownRecoveryTauntCooldownSeconds = 8f;
 
     private enum KnockdownPhase { None, Fall, Down, GetUp }
 
     private KnockdownPhase _knockdownPhase;
     private float _knockdownDownEnteredAt = float.NegativeInfinity;
-    private float _knockdownHoldOverrideSeconds = -1f;  // server-replicated scream clip length
+    private float _knockdownHoldOverrideSeconds = -1f;  // the server's pick, replicated
     private int _knockdownStateHash;                    // which knockdown state actually played
-    private int _lastKnockdownScreamIndex = -1;
     private bool _knockdownRecoveryTauntArmed;          // C1.2: armed at knockdown start
+    private float _nextKnockdownRecoveryTauntAt;
     private float _knockdownImmunityUntil = float.NegativeInfinity; // no re-knockdown until then
 
     // All clients: animator speed control + phase machine for the knockdown. External writers
@@ -903,8 +1173,9 @@ public abstract partial class BundyAIBase
         }
 
         // Watchdog: no phase wedge may hold the animator (or, through the rolling action window,
-        // the agent) hostage. Forces the standard release rather than trusting the phase math.
-        if (Time.time - _staggerKnockdownStartedAt > KnockdownMaxTotalSeconds)
+        // the agent) hostage. Forces the standard release rather than trusting the phase math. A
+        // captured Stranger is exempt: only the rig ends his knockdown.
+        if (!_rigCaptured && Time.time - _staggerKnockdownStartedAt > KnockdownMaxTotalSeconds)
         {
             ExitStaggerKnockdown("watchdog timeout");
             return;
@@ -953,20 +1224,21 @@ public abstract partial class BundyAIBase
 
             case KnockdownPhase.Down:
                 // Re-assert every frame: a defensive RestoreStaggerAnimatorSpeed elsewhere must not
-                // silently unfreeze a man who is still supposed to be on the floor. #188: the hold is a
-                // crawl now, hard-stopped once it has crept its allowance past the ground pose — the
-                // hold length is the scream's, and the clip must not outrun it into the get-up.
+                // silently unfreeze a man who is still supposed to be on the floor. The hold is a crawl,
+                // hard-stopped once it has crept its allowance past the ground pose, so the clip cannot
+                // outrun the hold into the get-up. A captured Stranger never gets up.
                 SetStaggerAnimatorSpeed(
                     normalized >= KnockdownDownPoseNormalizedTime + KnockdownHoldMaxCreepNormalizedTime
                         ? 0f
                         : KnockdownHoldAnimatorSpeed);
-                if (Time.time >= _knockdownDownEnteredAt + CurrentKnockdownHoldSeconds())
+                if (!_rigCaptured && Time.time >= _knockdownDownEnteredAt + CurrentKnockdownHoldSeconds())
                     BeginKnockdownGetUpPhase();
                 break;
 
             case KnockdownPhase.GetUp:
-                SetStaggerAnimatorSpeed(KnockdownGetUpAnimatorSpeed);
-                if (normalized >= KnockdownGetUpCompleteNormalizedTime)
+                // A capture mid-rise holds him where the zap caught him.
+                SetStaggerAnimatorSpeed(_rigCaptured ? 0f : KnockdownGetUpAnimatorSpeed);
+                if (!_rigCaptured && normalized >= KnockdownGetUpCompleteNormalizedTime)
                     ExitStaggerKnockdown("get-up complete");
                 break;
         }
@@ -978,33 +1250,26 @@ public abstract partial class BundyAIBase
         _knockdownDownEnteredAt = Time.time;
         SetStaggerAnimatorSpeed(KnockdownHoldAnimatorSpeed);
 
-        float screamLength = -1f;
-        if (IsServer)
+        // The scream and the hold are server-authoritative and replicate through ClientRpcs; the server
+        // also sets its own pick here so its log line reads it. A captured Stranger screamed at the
+        // capture and is held until the rig removes him.
+        if (IsServer && !_rigCaptured)
         {
-            // Audio + hold length are server-authoritative and replicate through the same
-            // ClientRpc path as every other vocal. The hold IS the chosen clip's length.
-            int screamIndex = BundyAudioCatalog.PickIndex(BundyAudioCue.KnockdownScream, _lastKnockdownScreamIndex);
-            if (screamIndex >= 0)
-            {
-                _lastKnockdownScreamIndex = screamIndex;
-                AudioClip scream = BundyAudioCatalog.GetClip(BundyAudioCue.KnockdownScream, screamIndex);
-                if (scream != null && scream.length > 0.1f)
-                    screamLength = scream.length;
-                PlayBundyAudio(
-                    BundyAudioCue.KnockdownScream,
-                    screamIndex,
-                    VoiceAudioVolume * UnityEngine.Random.Range(0.95f, 1.05f),
-                    1f);
-            }
-
-            SetKnockdownHoldClientRpc(ResolveKnockdownHoldSeconds(screamLength));
+            PlayKnockdownScream();
+            _knockdownHoldOverrideSeconds = UnityEngine.Random.Range(KnockdownHoldMinSeconds, KnockdownHoldMaxSeconds);
+            SetKnockdownHoldClientRpc(_knockdownHoldOverrideSeconds);
         }
 
         LogInfo(
             BundyLogCategory.Combat, 1,
-            $"[BundyKnockdown] hold-begin holdSeconds={CurrentKnockdownHoldSeconds():F2} " +
-            $"screamClipLength={(screamLength > 0f ? screamLength.ToString("F2") + "s" : "<missing/non-server>")} " +
+            $"[BundyKnockdown] hold-begin holdSeconds={CurrentKnockdownHoldSeconds():F2} captured={_rigCaptured} " +
             $"reason={reason} sinceKnockdown={Time.time - _staggerKnockdownStartedAt:F2}s");
+    }
+
+    // Server: one knockdown scream through the replicated vocal route, unpitched.
+    private void PlayKnockdownScream()
+    {
+        PlayRandomVocal(BundyAudioCue.KnockdownScream, 0.95f, 1.05f, pitchJitter: 0f);
     }
 
     private void BeginKnockdownGetUpPhase()
@@ -1014,17 +1279,7 @@ public abstract partial class BundyAIBase
         SetStaggerAnimatorSpeed(KnockdownGetUpAnimatorSpeed);
 
         if (IsServer)
-        {
-            int recoverIndex = BundyAudioCatalog.PickIndex(BundyAudioCue.KnockdownRecover);
-            if (recoverIndex >= 0)
-            {
-                PlayBundyAudio(
-                    BundyAudioCue.KnockdownRecover,
-                    recoverIndex,
-                    VoiceAudioVolume * UnityEngine.Random.Range(0.95f, 1.05f),
-                    1f);
-            }
-        }
+            PlayRandomVocal(BundyAudioCue.KnockdownRecover, 0.95f, 1.05f, pitchJitter: 0f);
 
         LogInfo(
             BundyLogCategory.Combat, 1,
@@ -1032,11 +1287,15 @@ public abstract partial class BundyAIBase
             $"getUpSpeed={KnockdownGetUpAnimatorSpeed:F2}");
     }
 
-    // C3.3 down-hold interaction: a second earned knockdown while he is already down restarts the
-    // hold. During the fall the hold has not begun (nothing to restart); during the hold the timer
-    // and scream reset; during the get-up the animator rewinds to the ground pose first.
-    private void RestartKnockdownHold(int force, bool fromStun)
+    // A second earned or forced knockdown while he is already down restarts the hold. During the fall
+    // the hold has not begun (nothing to restart); during the hold the timer and scream reset; during
+    // the get-up the animator rewinds to the ground pose first. A captured Stranger's knockdown never
+    // restarts: only the rig ends it.
+    private void RestartKnockdownHold(int force)
     {
+        if (_rigCaptured)
+            return;
+
         _nextStaggerAllowedAt = Time.time + StaggerCooldownSeconds;
         _staggerKnockdownStartedAt = Time.time; // re-feed the watchdog for the extended stay
         _staggerKnockdownStateSeen = true;      // only reachable after the state actually played
@@ -1048,11 +1307,11 @@ public abstract partial class BundyAIBase
                 if (creatureAnimator != null && _knockdownStateHash != 0)
                     creatureAnimator.Play(_knockdownStateHash, 0, KnockdownDownPoseNormalizedTime);
                 _knockdownHoldOverrideSeconds = -1f;
-                BeginKnockdownDownPhase($"knockdown restart during get-up (force={force}, fromStun={fromStun})");
+                BeginKnockdownDownPhase($"knockdown restart during get-up (force={force})");
                 break;
             case KnockdownPhase.Down:
                 _knockdownHoldOverrideSeconds = -1f;
-                BeginKnockdownDownPhase($"knockdown restart during hold (force={force}, fromStun={fromStun})");
+                BeginKnockdownDownPhase($"knockdown restart during hold (force={force})");
                 break;
             default:
                 // Fall (or the pre-state gap): the fall is still playing and the hold will begin
@@ -1079,23 +1338,16 @@ public abstract partial class BundyAIBase
             _actionRecoverFallbackAt = minEnd;
     }
 
+    // Before the server's pick arrives, the shortest hold.
     private float CurrentKnockdownHoldSeconds()
     {
-        return _knockdownHoldOverrideSeconds > 0f
-            ? _knockdownHoldOverrideSeconds
-            : Mathf.Min(KnockdownHoldFallbackSeconds, KnockdownMaxHoldSeconds);
-    }
-
-    private static float ResolveKnockdownHoldSeconds(float screamClipLength)
-    {
-        float hold = screamClipLength > 0.1f ? screamClipLength : KnockdownHoldFallbackSeconds;
-        return Mathf.Clamp(hold, 0.5f, KnockdownMaxHoldSeconds);
+        return _knockdownHoldOverrideSeconds > 0f ? _knockdownHoldOverrideSeconds : KnockdownHoldMinSeconds;
     }
 
     [ClientRpc]
     private void SetKnockdownHoldClientRpc(float holdSeconds)
     {
-        _knockdownHoldOverrideSeconds = Mathf.Clamp(holdSeconds, 0.5f, KnockdownMaxHoldSeconds);
+        _knockdownHoldOverrideSeconds = Mathf.Clamp(holdSeconds, KnockdownHoldMinSeconds, KnockdownHoldMaxSeconds);
     }
 
     // THE knockdown exit (C1.2): every internal path that ends the knockdown funnels through here —
@@ -1176,27 +1428,24 @@ public abstract partial class BundyAIBase
         _staggerAnimatorSlowdownActive = !Mathf.Approximately(speed, 1f);
     }
 
-    // Job 2e frustration trigger: getting put on the floor and climbing back up is the loudest
-    // provocation in the fight, so he answers it. C1.2: armed at knockdown START
-    // (_knockdownRecoveryTauntArmed) and fired from FinishKnockdownExit on EVERY recovery path —
-    // including external clears — so "player keeps hitting me" can no longer disarm it. Only on a
-    // knockdown that actually played (_staggerKnockdownStateSeen) — the "DoStagger never landed"
-    // timeout is a non-event with nothing to react to. Owner-only because TryPlayPendingTaunt runs
-    // behind Core.Update's owner gate, while this method runs on every client.
+    // Getting put on the floor and climbing back up is the loudest provocation in the fight, so he
+    // answers it. Armed at knockdown START (_knockdownRecoveryTauntArmed) and fired from
+    // FinishKnockdownExit on EVERY recovery path, including external clears, so "player keeps hitting
+    // me" cannot disarm it. Only on a knockdown that actually played (_staggerKnockdownStateSeen): the
+    // "DoStagger never landed" timeout is a non-event with nothing to react to. Owner-only because
+    // TryPlayPendingTaunt runs behind Core.Update's owner gate, while this method runs on every client.
     //
-    // Shares _nextBlockedTargetTauntAt with the blocked-pursuit taunt rather than carrying its own
-    // cooldown: these fire in the same situations (a player who is winning is a player Bundy cannot
-    // reach), and a frustration cluster — stagger, recover, blocked, stagger again — would otherwise
-    // chain taunts back to back and read as a stutter instead of a threat.
+    // Its own cooldown keeps a frustration cluster (stagger, recover, stagger again) from chaining
+    // taunts back to back, which reads as a stutter instead of a threat.
     private void QueueKnockdownRecoveryTaunt()
     {
-        if (!IsOwner || !_staggerKnockdownStateSeen || !TauntsEnabled || !BasicActionsEnabled)
+        if (!IsOwner || _isAfterlifePossessed || !_staggerKnockdownStateSeen || !TauntsEnabled || !BasicActionsEnabled)
             return;
 
-        if (Time.time < _nextBlockedTargetTauntAt)
+        if (Time.time < _nextKnockdownRecoveryTauntAt)
             return;
 
-        _nextBlockedTargetTauntAt = Time.time + BlockedTargetTauntCooldownSeconds;
+        _nextKnockdownRecoveryTauntAt = Time.time + KnockdownRecoveryTauntCooldownSeconds;
         _tauntPending = true;
         // Issue #205: tag the SOURCE. _tauntPending is shared with the first-attack and fresh-kill
         // taunts, and only this one — being put on the floor and climbing back up — promotes him to
@@ -1225,41 +1474,9 @@ public abstract partial class BundyAIBase
         return true;
     }
 
-    protected bool BeginContextualAction(PlayerControllerB target, int contextType, float durationSeconds, float cooldownSeconds, string reason)
-    {
-        if (Time.time < _nextMovementContextAllowedAt || IsActionLocked())
-            return false;
-
-        BeginTimedAction(
-            ActionKind.Contextual,
-            target,
-            0f,
-            Mathf.Max(0.25f, durationSeconds),
-            Mathf.Max(0.25f, durationSeconds));
-        _nextMovementContextAllowedAt = Time.time + Mathf.Max(cooldownSeconds, durationSeconds);
-        HoldAgentWithoutReset();
-
-        SetAnimatorInteger(BundyAnimatorParams.ContextType, contextType);
-        SetAnimatorTrigger(BundyAnimatorParams.DoContextual);
-        LogInfo($"Contextual movement start: type={contextType}, reason={reason}, target={PlayerLabel(target)}.");
-        return true;
-    }
-
     protected void SetAnimatorIntegerThenTrigger(string integerParameterName, int value, string triggerParameterName)
     {
         SetAnimatorInteger(integerParameterName, value);
-        SetAnimatorTrigger(triggerParameterName);
-    }
-
-    protected void SetAnimatorIntegersThenTrigger(
-        string firstIntegerParameterName,
-        int firstValue,
-        string secondIntegerParameterName,
-        int secondValue,
-        string triggerParameterName)
-    {
-        SetAnimatorInteger(firstIntegerParameterName, firstValue);
-        SetAnimatorInteger(secondIntegerParameterName, secondValue);
         SetAnimatorTrigger(triggerParameterName);
     }
 
@@ -1281,15 +1498,6 @@ public abstract partial class BundyAIBase
 
     protected abstract void PlayFinisherAnimation(int entryIndex, int bodyIndex);
 
-    protected virtual bool TryBeginPairedBasicAttack(PlayerControllerB victim, int attackIndex)
-    {
-        return false;
-    }
-
-    protected virtual void ReleasePairedBasicAttack(PlayerControllerB victim, int attackIndex, string reason)
-    {
-    }
-
     protected virtual bool TryBeginPairedFinisher(PlayerControllerB victim, int entryIndex, int bodyIndex)
     {
         return false;
@@ -1309,21 +1517,6 @@ public abstract partial class BundyAIBase
         return _activeFinisherVictimPaired;
     }
 
-    protected virtual bool BasicAttackCountsAsGrab(int attackIndex)
-    {
-        return false;
-    }
-
-    protected virtual bool BasicAttackIsOpeningThrow(int attackIndex)
-    {
-        return false;
-    }
-
-    protected virtual bool BasicAttackDealsDamage(int attackIndex)
-    {
-        return true;
-    }
-
     protected virtual float GetBasicAttackStartRange(float baseRange)
     {
         return baseRange;
@@ -1339,18 +1532,8 @@ public abstract partial class BundyAIBase
         return AttackRecoverFallbackSeconds;
     }
 
-    protected virtual float GetBasicAttackVisualExitNormalizedTime(int attackIndex)
-    {
-        return float.PositiveInfinity;
-    }
-
     protected virtual void PlayPullStartAnimation()
     {
-    }
-
-    protected virtual bool TryBeginMovementContext(PlayerControllerB huntTarget)
-    {
-        return false;
     }
 
     public void OnAttackImpact()
@@ -1448,19 +1631,16 @@ public abstract partial class BundyAIBase
         _actionImpactResolved = true;
         ClearChainsawBladeHitboxWindow($"impact resolved: {damageSource}");
 
+        if (BundyPossessionPolicy.ShouldSuppressBasicAttackDamage(_activeActionSuppressDamage, _isAfterlifePossessed, _possessedAllowLethal))
+        {
+            PlayRandomBundyAudio(BasicAttackDamageAudioCue, BasicAttackDamageAudioVolume, 0.96f, 1.05f);
+            EnterAttackPhase(AttackPhase.Recovery, damageSource);
+            return true;
+        }
+
         float victimDistance = usingLatchedPhysicalContact
             ? _latchedBasicAttackRootDistance
             : Vector3.Distance(transform.position, victim.transform.position);
-
-        if (!BasicAttackDealsDamage(_activeAttackIndex))
-        {
-            LogAnimEvent(nameof(OnAttackImpact), $"connected without direct damage; attackIndex={_activeAttackIndex}, source={damageSource}, elapsed={elapsed:F3}s, victimDistance={victimDistance:F2}m");
-            if (BasicAttackIsOpeningThrow(_activeAttackIndex))
-                return true;
-
-            CompleteAction("non-damaging attack impact");
-            return true;
-        }
 
         Vector3 knockbackStart = victim.transform.position;
         Vector3 knockbackDirection = victim.transform.position - transform.position;
@@ -1472,6 +1652,7 @@ public abstract partial class BundyAIBase
             knockbackDirection = Vector3.forward;
         knockbackDirection.Normalize();
 
+        int forcedCriticalGeneration = _forcedCriticalGeneration;
         bool victimMayDie = victim.health <= BasicAttackDamage;
         ApplyBundyBasicAttackDamage(victim, BasicAttackDamage);
         StartCoroutine(GuardPlayerKnockback(victim, knockbackStart, knockbackDirection, KnockbackGuardSeconds, 0));
@@ -1485,6 +1666,9 @@ public abstract partial class BundyAIBase
         // Issue #210: blood follows the impact rather than joining it, offset past that clip's own
         // measured peak so the pair reads as "the hit caused this" instead of as one thicker hit.
         PlayBloodLayerForImpact(BasicAttackDamageAudioCue, impactClipIndex);
+        // A hit that opened a forced-critical window hands off to the finisher, which has its own grind.
+        if (_forcedCriticalGeneration == forcedCriticalGeneration)
+            BeginSawFleshContact(victim);
         // contactToDamage: latency between the first physical blade overlap (latch) and damage
         // application — the Task B "exact moment" verification number. 0.000 = same frame.
         float contactToDamage = usingLatchedPhysicalContact && !float.IsNegativeInfinity(_latchedBasicAttackContactAt)
@@ -1499,6 +1683,8 @@ public abstract partial class BundyAIBase
         // place one is confirmed. Sitting it beside the miss counter keeps the two readings of "did
         // that swing connect" in the same place.
         NoteLandedHitOnPlayer();
+        if (!_isAfterlifePossessed && BundyGameplayPolishPolicy.TryArmFirstAttackTaunt(hitLanded: true, ref _hasActedOnce))
+            _tauntPending = true;
         EnterAttackPhase(AttackPhase.Recovery, damageSource);
         return true;
     }
@@ -1517,7 +1703,8 @@ public abstract partial class BundyAIBase
 
             if (victim.isPlayerDead)
             {
-                _tauntPending = true; // taunt over a fresh kill
+                if (!_isAfterlifePossessed)
+                    _tauntPending = true; // taunt over a fresh kill
                 HandleKilledTarget(victim, "basic attack");
                 yield break;
             }
@@ -1559,7 +1746,7 @@ public abstract partial class BundyAIBase
 
         _actionGrabResolved = true;
         PlayerControllerB victim = ResolveLockedActionTarget(FinisherAttackRange + 0.75f);
-        if (victim != null)
+        if (BundyFinisherGenerationGate.IsFinisherOwnVictim(GetPlayerIndex(victim), GetPlayerIndex(_activeFinisherVictim)))
         {
             _actionTarget = victim;
             _grabbedTarget = victim;
@@ -1568,13 +1755,13 @@ public abstract partial class BundyAIBase
                 ? "paired victim animation active"
                 : "paired victim animation unavailable";
             LogAnimEvent(nameof(OnFinisherGrab), $"grabbed {PlayerLabel(victim)}; {pairedStatus}");
-            LogFinisherSyncPhase("grab", victim, pairedStatus);
         }
         else
         {
             _activeFinisherVictimPaired = false;
-            LogAnimEvent(nameof(OnFinisherGrab), "no valid victim; paired victim animation unavailable");
-            LogFinisherSyncPhase("grab-missed", null, "no valid victim");
+            LogAnimEvent(nameof(OnFinisherGrab), victim == null
+                ? "no valid victim; paired victim animation unavailable"
+                : $"resolved {PlayerLabel(victim)} is not this finisher's victim {PlayerLabel(_activeFinisherVictim)}; no grab, paired victim animation unavailable");
         }
     }
 
@@ -1584,35 +1771,55 @@ public abstract partial class BundyAIBase
             return;
 
         PlayerControllerB victim = ResolveLockedActionTarget(FinisherAttackRange + 1f);
-        if (_activeFinisherVictimPaired && Time.time + 0.05f < _actionImpactFallbackAt)
+        int victimIndex = GetPlayerIndex(victim);
+        int finisherVictimIndex = GetPlayerIndex(_activeFinisherVictim);
+        bool ownVictim = BundyFinisherGenerationGate.IsFinisherOwnVictim(victimIndex, finisherVictimIndex);
+        // #1702 S11 D1: an early AnimationEvent requests the kill; the server-clock timeline decides it.
+        if (_activeFinisherVictimPaired &&
+            _finisherTimeline.ShouldDeferEvent(FinisherClockNow(), BundyFinisherMilestone.Kill, out double remaining))
         {
-            TryStartFinisherBlood(victim, "early paired impact event");
-            float remaining = Mathf.Max(0f, _actionImpactFallbackAt - Time.time);
+            if (ownVictim)
+                TryStartFinisherBlood(victim);
             LogAnimEvent(nameof(OnFinisherImpact), $"early paired impact deferred for {remaining:F2}s");
-            LogFinisherSyncPhase("impact-deferred", victim, $"waiting {remaining:F2}s for paired sequence end");
             return;
         }
 
         _actionImpactResolved = true;
-        if (victim == null)
+        // #1702 S11 D3: a paired chainsaw finisher Released before its kill (interrupted) never kills.
+        bool releasedBeforeKill = IsServer &&
+            IsChainsawFinisherActionId(_activePairedActionId) &&
+            _finisherSnapshot.Value.Phase == BundyFinisherSnapshot.PhaseReleased;
+        bool victimAnimationActive = victim != null && _activeFinisherVictimPaired && IsPairedFinisherVictimActive(victim);
+        if (!BundyFinisherGenerationGate.ShouldLandFinisherKill(victimIndex, finisherVictimIndex, releasedBeforeKill, victimAnimationActive))
         {
-            LogAnimEvent(nameof(OnFinisherImpact), "missed; no valid victim in range");
-            LogFinisherSyncPhase("impact-missed", null, "no valid victim");
+            LogAnimEvent(nameof(OnFinisherImpact), victim == null
+                ? "missed; no valid victim in range"
+                : !ownVictim
+                    ? $"resolved {PlayerLabel(victim)} is not this finisher's victim {PlayerLabel(_activeFinisherVictim)}; miss"
+                    : $"lethal impact suppressed for {PlayerLabel(victim)}; finisher generation released");
             return;
         }
 
-        if (!_activeFinisherVictimPaired || !IsPairedFinisherVictimActive(victim))
-        {
-            _activeFinisherVictimPaired = false;
-            LogAnimEvent(nameof(OnFinisherImpact), $"lethal impact suppressed for {PlayerLabel(victim)}; paired victim animation inactive");
-            LogFinisherSyncPhase("impact-suppressed", victim, "paired victim inactive");
-            return;
-        }
+        if (!victimAnimationActive)
+            LogAnimEvent(nameof(OnFinisherImpact), $"lethal impact for {PlayerLabel(victim)} as a plain hit; paired victim animation inactive on this peer");
 
-        TryStartFinisherBlood(victim, "lethal impact");
+        TryStartFinisherBlood(victim);
         ApplyFinisherBlood(victim);
 
-        Vector3 force = (victim.transform.position - transform.position).normalized * 8f + Vector3.up * 4f;
+        // #1863 D2: the away direction is horizontal, so the launch is BundyFinisherLaunch.LevelSpeed
+        // (~5.5 m/s) for every pair, however the two roots differ in height, and stays a BloodVFX blast.
+        Vector3 away = victim.transform.position - transform.position;
+        away.y = 0f;
+        if (away.sqrMagnitude < 1e-4f)
+        {
+            away = transform.forward;
+            away.y = 0f;
+            if (away.sqrMagnitude < 1e-4f)
+                away = Vector3.forward;
+        }
+
+        away.Normalize();
+        Vector3 force = away * BundyFinisherLaunch.AwaySpeed + Vector3.up * BundyFinisherLaunch.UpSpeed;
         // #323: this one-shot fires at the kill frame, which is exactly where the gore soundtrack's
         // REMOVE phase already lands its pull-out. Two hits on the same frame read as one smeared
         // hit, not as two events, and the removal is the authored one — so when the phased set is
@@ -1622,42 +1829,59 @@ public abstract partial class BundyAIBase
         // that path is untouched.)
         //
         // Gated on the LIVE phase state, not on the static config+asset check: the phases are only
-        // scheduled when BeginSawCuttingLocal ran, which is the Interactions path alone. A finisher
-        // that fell back to the legacy proxy path (Interactions absent, config off, start failed)
-        // has no removal to collide with, and gating on the static flag left it with no finisher
-        // audio at all.
-        if (FinisherDamageAudioCue.HasValue && !_finisherGoreAudioActive)
-            PlayRandomBundyAudio(FinisherDamageAudioCue.Value, ChainsawAudioVolume, 0.98f, 1.02f);
-
-        int playerIndex = GetPlayerIndex(victim);
-        if (IsServer && playerIndex >= 0)
+        // scheduled when BeginSawCuttingLocal ran, which needs a presented paired finisher. A
+        // finisher with no presentation here (an unpaired finisher, or a victim never presented on
+        // this peer) has no removal to collide with, and gating on the static flag would leave it
+        // with no finisher audio at all.
+        //
+        // #1702 S11 D1: a presented, generation-gated finisher plays this cue locally on every peer —
+        // here on the AI owner at its kill, on every other client from its own timeline at the same
+        // server time (UpdateFinisherKillCueLocal) — so it is not broadcast and a listen host hears it
+        // once. Anything else keeps the broadcast.
+        if (FinisherDamageAudioCue.HasValue &&
+            !TryPlayOwnerFinisherKillCueLocal() &&
+            !_finisherGoreAudioActive)
         {
-            KillFinisherVictimClientRpc(playerIndex, force);
+            PlayRandomBundyAudio(FinisherDamageAudioCue.Value, ChainsawAudioVolume, 0.98f, 1.02f);
+        }
+
+        if (IsServer)
+        {
+            // #1702 S11 D3: Killed before the kill RPC; the generation makes a late or repeated kill
+            // RPC harmless on every receiver. D4: the kill carries its generation's variant, captured
+            // here once, so the retry after CompleteAction cleared the action's fields asks the
+            // victim's owner for the same gib.
+            uint generation = MarkFinisherSnapshotKilledServer();
+            BundyFinisherSnapshot killedSnapshot = _finisherSnapshot.Value;
+            byte bodyIndex = (byte)BundyFinisherGenerationGate.KillBodyIndex(
+                generation, killedSnapshot.Generation, killedSnapshot.BodyIndex, ResolveLocalFinisherBodyIndex());
+            KillFinisherVictimClientRpc(victimIndex, force, generation, bodyIndex);
             // KillPlayer executes on the victim owner's client, so the server must confirm the real
             // death flag before retargeting — otherwise a lagged/disconnected owner leaves a live
             // player Bundy has already stopped targeting (issue #275).
-            StartCoroutine(ConfirmFinisherKill(victim, playerIndex, force));
+            StartCoroutine(ConfirmFinisherKill(victim, victimIndex, force, generation, bodyIndex));
         }
         else
         {
-            KillLocalVictim(playerIndex, force);
+            KillLocalVictim(victimIndex, force, repeat: false, generation: 0u, ResolveLocalFinisherBodyIndex());
             HandleKilledTarget(victim, "finisher");
         }
 
         LogAnimEvent(nameof(OnFinisherImpact), $"kill issued for {PlayerLabel(victim)}");
-        LogFinisherSyncPhase("impact-kill", victim, "kill issued");
     }
 
     // Finisher counterpart of ConfirmBasicAttackKill: the kill RPC only takes effect on the victim
     // owner's client, so retarget/teardown must wait for the replicated death flag. On timeout the
     // RPC is re-issued once (covers a dropped/late delivery), then the fallback is server-visible
     // lethal damage — the victim either dies or is re-acquired, never silently ignored while alive.
-    private IEnumerator ConfirmFinisherKill(PlayerControllerB victim, int playerIndex, Vector3 force)
+    // #1702 S11: the retry and the fallback belong to one finisher generation; a newer finisher on
+    // this Bundy ends them. The 1.5 s windows are server-local retry timeouts, not milestones.
+    private IEnumerator ConfirmFinisherKill(PlayerControllerB victim, int playerIndex, Vector3 force, uint generation, byte bodyIndex)
     {
         float deadline = Time.time + 1.5f;
         while (Time.time < deadline)
         {
-            if (victim == null)
+            if (victim == null || !IsFinisherGenerationCurrentServer(generation))
                 yield break;
 
             if (victim.isPlayerDead)
@@ -1669,13 +1893,16 @@ public abstract partial class BundyAIBase
             yield return null;
         }
 
-        LogWarning($"Finisher kill unconfirmed for {PlayerLabel(victim)} after 1.5s; re-issuing kill RPC.");
-        KillFinisherVictimClientRpc(playerIndex, force);
+        if (!IsFinisherGenerationCurrentServer(generation))
+            yield break;
+
+        LogWarning($"Finisher kill unconfirmed for {PlayerLabel(victim)} after 1.5s; re-issuing kill RPC (generation={generation}).");
+        KillFinisherVictimClientRpc(playerIndex, force, generation, bodyIndex);
 
         deadline = Time.time + 1.5f;
         while (Time.time < deadline)
         {
-            if (victim == null)
+            if (victim == null || !IsFinisherGenerationCurrentServer(generation))
                 yield break;
 
             if (victim.isPlayerDead)
@@ -1690,6 +1917,9 @@ public abstract partial class BundyAIBase
         // The owner never executed the kill (lagged out or disconnected mid-finisher). Lethal
         // damage through the replicated damage path keeps the outcome server-visible; sized past
         // both current health and the 50-damage crit-save threshold so it cannot be survived.
+        if (!IsFinisherGenerationCurrentServer(generation))
+            yield break;
+
         LogWarning($"Finisher kill still unconfirmed for {PlayerLabel(victim)}; falling back to server-visible lethal damage before retargeting.");
         if (IsLivingPlayer(victim))
             ApplyBundyBasicAttackDamage(victim, Mathf.Max(100, victim.health));
@@ -1701,216 +1931,307 @@ public abstract partial class BundyAIBase
         if (_actionKind != ActionKind.Finisher || _actionRecoverResolved)
             return;
 
-        PlayerControllerB victim = _activeFinisherVictim ?? _grabbedTarget ?? _actionTarget;
-        if (_activeFinisherVictimPaired && Time.time + 0.05f < _actionRecoverFallbackAt)
+        if (_activeFinisherVictimPaired &&
+            _finisherTimeline.ShouldDeferEvent(FinisherClockNow(), BundyFinisherMilestone.Recover, out double remaining))
         {
-            float remaining = Mathf.Max(0f, _actionRecoverFallbackAt - Time.time);
             LogAnimEvent(nameof(OnFinisherEnd), $"early paired end deferred for {remaining:F2}s");
-            LogFinisherSyncPhase("end-deferred", victim, $"waiting {remaining:F2}s for paired sequence cleanup");
             return;
         }
 
         _actionRecoverResolved = true;
-        LogFinisherSyncPhase("end", victim, "finisher end event");
         CompleteAction("finisher end");
     }
 
-    // AnimationEvent entry point (kept parameterless for the animator). Everything else goes
-    // through PlayFootstepImpact so a heavier step — the taunt stomps — can ask for one.
+    // AnimationEvent entry point, kept parameterless and named for the animator: the 14 directional
+    // locomotion clips bake OnFootstep (BundyAnimationEventForwarder relays it) and
+    // EnsureLocomotionFootstepEvents adds it to the four clips that ship without. #1746 SP4: every
+    // client runs it off its own animator, so no footstep crosses the network.
     public void OnFootstep()
     {
-        PlayFootstepImpact(1f, 1f, skipWalkAttenuation: false);
-    }
-
-    private void PlayFootstepImpact(float volumeScale, float pitchScale, bool skipWalkAttenuation)
-    {
-        if (!IsOwner && !IsServer)
+        if (isEnemyDead)
             return;
 
+        PlayVanillaFootstepLocal(tauntStomp: false);
+    }
+
+    /// <summary>
+    /// #1746 SP4: vanilla <c>PlayerControllerB.PlayFootstepSound</c> (PCB:4314-4351) on Bundy's own
+    /// emitter, played locally on every client with no owner/server gate and no RPC: the surface from
+    /// <see cref="ResolveVanillaFootstepSurfaceIndex"/>, a random clip that never repeats the previous
+    /// one, pitch 0.93-1.07, 0.9 sprinting / 0.6 walking, PlayOneShot and the walkie-talkie relay. A
+    /// taunt stomp plays at the sprint volume times TauntStompVolumeScale (clamped to 1) and is pitched
+    /// down by TauntStompPitchScale.
+    /// </summary>
+    private void PlayVanillaFootstepLocal(bool tauntStomp)
+    {
+        // Per client: blend trees, crossfades and the LungeLowerBody layer can raise two events for
+        // one plant.
         if (Time.time < _nextFootstepAudioAt)
             return;
 
-        _nextFootstepAudioAt = Time.time + FootstepAudioMinInterval;
+        StartOfRound round = StartOfRound.Instance;
+        FootstepSurface[] surfaces = round != null ? round.footstepSurfaces : null;
+        if (surfaces == null || surfaces.Length == 0)
+            return;
 
-        // A stomp is not a walk step: skipping the 0.82 non-running attenuation is most of where its
-        // extra level comes from, because AudioSource volume clamps at 1 and the multiplier alone
-        // would spend nearly all of it against that ceiling.
-        bool running = _lastMotionState == BundyAnimatorParams.MotionRun;
-        float walkAttenuation = skipWalkAttenuation || running ? 1f : 0.82f;
-        float steppedVolume = Mathf.Clamp01(FootstepAudioVolume * walkAttenuation * volumeScale);
-        // Pitched slightly low for a 3.4 m heavyweight. Applied to the authored per-surface pools as
-        // well as to vanilla's clips: both are human-scale footstep libraries, so both want the same
-        // shift to read as this character rather than as a person.
-        float steppedPitch = UnityEngine.Random.Range(0.85f, 0.93f) * pitchScale;
+        // A fresh AudioSource is 2D at full volume: never play on one the vanilla profile has not reached.
+        EnsureFootstepAudioSource();
+        AudioSource source = _footstepAudioSource;
+        if (source == null || !TryApplyVanillaMovementAudioProfile())
+            return;
 
-        bool hasSurface = TryResolveFootstepSurface(out int surfaceIndex, out string surfaceTag);
-        LogFootstepSurfaceMappingOnce();
+        int surfaceIndex = ResolveVanillaFootstepSurfaceIndex(round, surfaces);
+        AudioClip[] clips = surfaces[surfaceIndex].clips;
+        if (clips == null || clips.Length == 0)
+            return;
 
-        // Issue #209: Lawson's own per-material pools come first where he has authored one. Surface
-        // detection was already here and already correct — the gap was that it only ever indexed
-        // VANILLA's clips, so his files were loaded and never played.
-        if (hasSurface && BundyAudioCatalog.TryResolveSurfaceFootstepCue(surfaceTag, out BundyAudioCue surfaceCue))
+        // PCB:4324-4328, stepping past null entries the way WhistleblowerEnemyAI.TryPlayVanillaFootstep does.
+        int clipIndex = UnityEngine.Random.Range(0, clips.Length);
+        if (clipIndex == _lastFootstepClipIndex)
+            clipIndex = (clipIndex + 1) % clips.Length;
+        AudioClip clip = null;
+        for (int attempt = 0; attempt < clips.Length && clip == null; attempt++)
         {
-            int surfaceClipIndex = BundyAudioCatalog.PickIndex(surfaceCue);
-            if (surfaceClipIndex >= 0)
+            int candidate = (clipIndex + attempt) % clips.Length;
+            if (clips[candidate] != null)
             {
-                // Through PlayBundyAudio, so clip choice, the footstep emitter and noise propagation
-                // all replicate exactly the way every other Bundy cue does — a locally-rolled clip
-                // would have remote clients hearing a different footstep from the one the owner picked.
-                PlayBundyAudio(surfaceCue, surfaceClipIndex, steppedVolume, steppedPitch);
-                return;
+                clip = clips[candidate];
+                clipIndex = candidate;
             }
         }
-
-        // 2026-07-22 round 3: fall back to the game's own player footstep set, surface-matched,
-        // exactly like vanilla (MaskedPlayerEnemy.PlayFootstepSound) — the boots pool never sat right
-        // in LC's mix, and vanilla ships more surface types than the three Lawson has authored.
-        if (hasSurface &&
-            (BundyPlugin.ModConfig?.BundyVanillaFootsteps?.Value ?? true) &&
-            TryPickVanillaFootstepClip(surfaceIndex, out int vanillaClipIndex))
-        {
-            if (IsServer)
-                PlayBundyVanillaFootstepClientRpc(surfaceIndex, vanillaClipIndex, steppedVolume, steppedPitch);
-            return;
-        }
-
-        BundyAudioCue cue = FootstepAudioCue;
-        int clipIndex = BundyAudioCatalog.PickIndex(cue, _lastFootstepClipIndex);
-        if (clipIndex < 0)
+        if (clip == null)
             return;
 
+        _nextFootstepAudioAt = Time.time + FootstepAudioMinInterval;
         _lastFootstepClipIndex = clipIndex;
-        PlayBundyAudio(
-            cue,
-            clipIndex,
-            Mathf.Clamp01(FootstepAudioVolume * volumeScale),
-            UnityEngine.Random.Range(0.96f, 1.04f) * pitchScale);
-        LogFootstepAnimEvent(cue, clipIndex);
+        float volume = tauntStomp
+            ? Mathf.Clamp01(SprintFootstepVolume * TauntStompVolumeScale)
+            : IsFootstepSprinting() ? SprintFootstepVolume : WalkFootstepVolume;
+        float pitch = UnityEngine.Random.Range(0.93f, 1.07f) * (tauntStomp ? TauntStompPitchScale : 1f);
+        source.pitch = pitch;
+        source.PlayOneShot(clip, volume);
+        WalkieTalkie.TransmitOneShotAudio(source, clip, volume);
+        EmitFootstepNoise(source.transform.position);
+
+        if (_loggedFirstLocalFootstep)
+            return;
+
+        _loggedFirstLocalFootstep = true;
+        WriteFootstepLine(
+            $"first footstep played locally ({(tauntStomp ? "taunt foot-plant" : "animation event")}, no RPC): " +
+            $"surface '{surfaces[surfaceIndex].surfaceTag}' clip '{clip.name}' volume {volume:F2} pitch {pitch:F2} " +
+            $"mixer='{(source.outputAudioMixerGroup != null ? source.outputAudioMixerGroup.name : "<none>")}' isServer={IsServer}");
     }
 
-    // Vanilla surface detection, copied from MaskedPlayerEnemy.GetMaterialStandingOn: raycast
-    // down, tag-match the collider against StartOfRound.footstepSurfaces. Keeps the last known
-    // surface when the ray misses (same as vanilla).
-    //
-    // Issue #209 split this from the clip pick. The surface answer is now needed by two consumers —
-    // Bundy's own per-material pools and vanilla's clips — and only the second of them wants an
-    // index into vanilla's arrays; the first wants the TAG.
-    private bool TryResolveFootstepSurface(out int surfaceIndex, out string surfaceTag)
+    // #1746 SP4: vanilla asks a remote player's body animator (IsTag("Sprinting"), PCB:4330). Bundy asks
+    // his own body animator's parameters, which agree on every client: MotionState is written locally on
+    // every peer (the owner's AI, observers' UpdateObservedLocomotionVisuals) and the root's NetworkAnimator
+    // drives the Visual Animator (bundy.bundle), so the owner's Sprinting bool reaches every client too.
+    private bool IsFootstepSprinting()
     {
-        surfaceIndex = _vanillaFootstepSurfaceIndex;
-        surfaceTag = null;
-
-        FootstepSurface[] surfaces = StartOfRound.Instance?.footstepSurfaces;
-        if (surfaces == null || surfaces.Length == 0)
+        if (creatureAnimator == null || creatureAnimator.runtimeAnimatorController == null)
             return false;
 
+        if (creatureAnimator.GetInteger(BundyAnimatorParams.MotionState) == BundyAnimatorParams.MotionRun)
+            return true;
+
+        return HasAnimatorBoolParameter(BundyAnimatorParams.Sprinting, ref _hasSprintingParameter) &&
+            creatureAnimator.GetBool(BundyAnimatorParams.Sprinting);
+    }
+
+    /// <summary>
+    /// #1746 SP4: vanilla <c>PlayerControllerB.GetCurrentMaterialStandingOn</c> (PCB:4251-4312) from the
+    /// Bundy root: the same 6 m ray from a metre up, walkable-surfaces mask and trigger rule; on terrain
+    /// outside the ship phase the dominant splat layer picks surface 5 or 4; otherwise the current
+    /// surface's tag is checked first, then the first CompareTag match. A miss keeps the previous
+    /// surface. Vanilla's slippery index 12 is left out on purpose: it is forced from the local
+    /// player's slipperyFloor / slimeSlipAudioVolumeSync (PCB:4316-4319), state Bundy does not have.
+    /// </summary>
+    private int ResolveVanillaFootstepSurfaceIndex(StartOfRound round, FootstepSurface[] surfaces)
+    {
         var ray = new Ray(transform.position + Vector3.up, -Vector3.up);
-        if (Physics.Raycast(ray, out RaycastHit hit, 6f, StartOfRound.Instance.walkableSurfacesMask, QueryTriggerInteraction.Ignore) &&
-            !hit.collider.CompareTag(surfaces[_vanillaFootstepSurfaceIndex].surfaceTag))
+        if (Physics.Raycast(ray, out RaycastHit hit, 6f, round.walkableSurfacesMask, QueryTriggerInteraction.Ignore))
         {
-            for (int i = 0; i < surfaces.Length; i++)
+            if (hit.collider.GetComponent<Terrain>() != null && !round.inShipPhase)
             {
-                if (hit.collider.CompareTag(surfaces[i].surfaceTag))
+                if (TryGetDominantTerrainLayer(round, hit.point, out int dominantLayer))
                 {
-                    _vanillaFootstepSurfaceIndex = i;
-                    break;
+                    // PCB:4284-4296: level 2's terrain keeps that surface on splat layer 2, every other moon on 1.
+                    int surfaceFiveLayer = round.currentLevel != null && round.currentLevel.levelID == 2 ? 2 : 1;
+                    _vanillaFootstepSurfaceIndex = dominantLayer == surfaceFiveLayer ? 5 : 4;
+                }
+            }
+            else if (!hit.collider.CompareTag(surfaces[Mathf.Clamp(_vanillaFootstepSurfaceIndex, 0, surfaces.Length - 1)].surfaceTag))
+            {
+                for (int i = 0; i < surfaces.Length; i++)
+                {
+                    if (hit.collider.CompareTag(surfaces[i].surfaceTag))
+                    {
+                        _vanillaFootstepSurfaceIndex = i;
+                        break;
+                    }
                 }
             }
         }
 
-        surfaceIndex = Mathf.Clamp(_vanillaFootstepSurfaceIndex, 0, surfaces.Length - 1);
-        surfaceTag = surfaces[surfaceIndex].surfaceTag;
+        return Mathf.Clamp(_vanillaFootstepSurfaceIndex, 0, surfaces.Length - 1);
+    }
+
+    // PCB:4265-4283 against vanilla's own once-per-round alphamap cache on StartOfRound
+    // (gotCurrentTerrainAlphamaps / currentTerrainAlphaMaps, cleared by SetShipReadyToLand back in
+    // orbit): whichever of Bundy or a player steps on terrain first fills it, and no
+    // footstep after that allocates. The bounds check stands in for the exception vanilla would throw
+    // on a point off Terrain.activeTerrain's splat map; the caller then keeps the previous surface.
+    private static bool TryGetDominantTerrainLayer(StartOfRound round, Vector3 worldPoint, out int dominantLayer)
+    {
+        dominantLayer = 0;
+        Terrain terrain = Terrain.activeTerrain;
+        TerrainData data = terrain != null ? terrain.terrainData : null;
+        if (data == null)
+            return false;
+
+        if (!round.gotCurrentTerrainAlphamaps)
+        {
+            round.gotCurrentTerrainAlphamaps = true;
+            round.currentTerrainAlphaMaps = data.GetAlphamaps(0, 0, data.alphamapWidth, data.alphamapHeight);
+        }
+
+        float[,,] alphaMaps = round.currentTerrainAlphaMaps;
+        if (alphaMaps == null)
+            return false;
+
+        // ConvertToSplatMapCoordinate (PCB:4242-4249).
+        Vector3 origin = terrain.transform.position;
+        int x = (int)((worldPoint.x - origin.x) / data.size.x * data.alphamapWidth);
+        int z = (int)((worldPoint.z - origin.z) / data.size.z * data.alphamapHeight);
+        if (z < 0 || z >= alphaMaps.GetLength(0) || x < 0 || x >= alphaMaps.GetLength(1))
+            return false;
+
+        float strongest = 0f;
+        int layers = alphaMaps.GetLength(2);
+        for (int i = 0; i < layers; i++)
+        {
+            if (strongest < alphaMaps[z, x, i])
+            {
+                strongest = alphaMaps[z, x, i];
+                dominantLayer = i;
+            }
+        }
+
         return true;
     }
 
-    private bool TryPickVanillaFootstepClip(int surfaceIndex, out int clipIndex)
+    // #1746 SP4: the four locomotion clips bundy.bundle ships without OnFootstep events, as fractions
+    // of clip length: the steady-state plants the replaced per-frame replay produced, as confirmed in
+    // game. Its walk 0.090 and run 0.096 entries re-fired the previous cycle's last plant and the 0.18 s
+    // debounce always ate them, so they are gone. The sprint plants come from author_bundy_sprint_set.py:
+    // the loop's two stride_phase contacts, and the intro's one audible plant (its right foot; the
+    // left's first contact is a standing pose and its next one is the loop's own first plant).
+    private static readonly float[] WalkForwardFootstepFractions = { 0.525f, 0.960f };
+    private static readonly float[] RunForwardFootstepFractions = { 0.504f, 0.912f };
+    private static readonly float[] SprintLoopFootstepFractions = { 0.020f, 0.520f };
+    private static readonly float[] SprintIntroFootstepFractions = { 0.646f };
+
+    // Process-wide: the clips are shared bundle assets, so one pass per clip serves every spawn.
+    private static readonly HashSet<int> FootstepEventPreparedClipIds = new HashSet<int>();
+
+    private static float[] GetMissingFootstepEventFractions(string clipName)
     {
-        clipIndex = -1;
-        FootstepSurface[] surfaces = StartOfRound.Instance?.footstepSurfaces;
-        if (surfaces == null || surfaceIndex < 0 || surfaceIndex >= surfaces.Length)
-            return false;
-
-        AudioClip[] clips = surfaces[surfaceIndex].clips;
-        if (clips == null || clips.Length == 0)
-            return false;
-
-        clipIndex = UnityEngine.Random.Range(0, clips.Length);
-        if (clipIndex == _lastFootstepClipIndex && clips.Length > 1)
-            clipIndex = (clipIndex + 1) % clips.Length;
-        _lastFootstepClipIndex = clipIndex;
-        return true;
+        switch (clipName)
+        {
+            case "Chainsaw_WalkForward":
+                return WalkForwardFootstepFractions;
+            case "Chainsaw_RunForward":
+                return RunForwardFootstepFractions;
+            case "Chainsaw_Sprint_Overhead_Loop":
+                return SprintLoopFootstepFractions;
+            case "Chainsaw_Sprint_Overhead_Intro":
+                return SprintIntroFootstepFractions;
+            default:
+                return null;
+        }
     }
 
     /// <summary>
-    /// Issue #209: dump every vanilla footstep surface and which of Bundy's authored pools it
-    /// resolved to, once per session.
-    ///
-    /// The tag list is serialized prefab data — it cannot be read outside a running game, so the
-    /// mapping in <c>BundyAudioCatalog.TryResolveSurfaceFootstepCue</c> is substring matching against
-    /// names rather than a table of indices. This line is what turns "grass never plays" from a
-    /// silent mystery into one grep: an unmapped surface prints as <c>-&gt; vanilla</c> next to its
-    /// real tag, which is the exact string the mapping needs adding.
+    /// #1746 SP4: adds the missing OnFootstep events once per clip per process (the
+    /// BlacksiteSoldierAI.PrepareControllerAnimationEvents pattern). A clip that already carries one is
+    /// left alone, so the directional clips keep their baked events and a bundle that bakes these four
+    /// wins. Called from ResolveRuntimeReferences; the per-spawn controller latch keeps it to one walk.
     /// </summary>
-    private void LogFootstepSurfaceMappingOnce()
+    private void EnsureLocomotionFootstepEvents()
     {
-        if (_loggedFootstepSurfaceMapping || !ShouldLog(BundyLogCategory.Audio, 1))
+        // Null when the animator has no controller yet.
+        RuntimeAnimatorController controller = creatureAnimator != null ? creatureAnimator.runtimeAnimatorController : null;
+        if (controller == null || ReferenceEquals(controller, _footstepEventsController))
             return;
 
-        FootstepSurface[] surfaces = StartOfRound.Instance?.footstepSurfaces;
-        if (surfaces == null || surfaces.Length == 0)
-            return;
-
-        _loggedFootstepSurfaceMapping = true;
-        var sb = new StringBuilder();
-        sb.Append("[BundyFootsteps] vanilla surfaces -> Bundy pools: ");
-        for (int i = 0; i < surfaces.Length; i++)
+        _footstepEventsController = controller;
+        StringBuilder added = null;
+        int addedEvents = 0;
+        AnimationClip[] clips = controller.animationClips;
+        for (int i = 0; i < clips.Length; i++)
         {
-            if (i > 0)
-                sb.Append(", ");
-            string tag = surfaces[i].surfaceTag;
-            sb.Append(i).Append(':').Append(string.IsNullOrEmpty(tag) ? "<none>" : tag).Append("->");
-            sb.Append(BundyAudioCatalog.TryResolveSurfaceFootstepCue(tag, out BundyAudioCue cue)
-                ? cue.ToString()
-                : "vanilla");
+            AnimationClip clip = clips[i];
+            float[] fractions = clip != null ? GetMissingFootstepEventFractions(clip.name) : null;
+            if (fractions == null || !FootstepEventPreparedClipIds.Add(clip.GetInstanceID()) || ClipHasFootstepEvent(clip))
+                continue;
+
+            int clipEvents = 0;
+            try
+            {
+                float length = Mathf.Max(clip.length, 0.1f);
+                for (int f = 0; f < fractions.Length; f++)
+                {
+                    clip.AddEvent(new AnimationEvent
+                    {
+                        functionName = nameof(BundyAnimationEventForwarder.OnFootstep),
+                        time = Mathf.Clamp(length * fractions[f], 0.01f, Mathf.Max(0.01f, length - 0.01f)),
+                    });
+                    clipEvents++;
+                }
+            }
+            catch (Exception e)
+            {
+                LogWarning($"[BundyFootsteps] OnFootstep event injection failed on '{clip.name}' after {clipEvents} event(s): {e.Message}");
+            }
+
+            if (clipEvents == 0)
+                continue;
+
+            added ??= new StringBuilder();
+            if (added.Length > 0)
+                added.Append(", ");
+            added.Append(clip.name).Append(" x").Append(clipEvents);
+            addedEvents += clipEvents;
         }
 
-        LogInfo(BundyLogCategory.Audio, 1, sb.ToString());
+        if (added != null)
+            WriteFootstepLine($"OnFootstep AnimationEvents added at runtime (once per session): {added} ({addedEvents} events).");
     }
 
-    [ClientRpc]
-    public void PlayBundyVanillaFootstepClientRpc(int surfaceIndex, int clipIndex, float volume, float pitch)
+    private static bool ClipHasFootstepEvent(AnimationClip clip)
     {
-        FootstepSurface[] surfaces = StartOfRound.Instance?.footstepSurfaces;
-        if (surfaces == null || surfaceIndex < 0 || surfaceIndex >= surfaces.Length)
-            return;
+        AnimationEvent[] events = clip.events;
+        if (events == null)
+            return false;
 
-        AudioClip[] clips = surfaces[surfaceIndex].clips;
-        if (clips == null || clipIndex < 0 || clipIndex >= clips.Length)
-            return;
+        for (int i = 0; i < events.Length; i++)
+        {
+            if (events[i] != null && events[i].functionName == nameof(BundyAnimationEventForwarder.OnFootstep))
+                return true;
+        }
 
-        ResolveRuntimeReferences();
-        AudioSource source = _footstepAudioSource ?? creatureSFX ?? creatureVoice;
-        if (source == null)
-            return;
-
-        AudioClip clip = clips[clipIndex];
-        source.pitch = Mathf.Clamp(pitch, 0.5f, 1.5f);
-        source.PlayOneShot(clip, Mathf.Clamp01(volume));
-        WalkieTalkie.TransmitOneShotAudio(source, clip, Mathf.Clamp01(volume));
-        // #212: was a hardcoded (8 m, 0.4) here against PlayBundyAudio's (8 m, 0.35) for the same
-        // event. One emitter now, so both paths propagate identically and #213's sprint/taunt lift
-        // applies whichever clip set is playing.
-        EmitFootstepNoise(source.transform.position);
+        return false;
     }
 
-    public void OnEmoteBeat()
+    // #1746 SP4: the footstep playtest lines are ungated on purpose and each fires once (per spawn, or
+    // per session for the event injection), so Lawson's log shows which path ran with DebugLogs off.
+    private void WriteFootstepLine(string message)
     {
-        LogAnimEvent(nameof(OnEmoteBeat), "mimicry punish window not implemented");
-    }
-
-    public void OnContextHit()
-    {
-        LogAnimEvent(nameof(OnContextHit), "contextual world interaction not implemented");
+        if (BundyPlugin.Log != null)
+            BundyPlugin.Log.LogInfo($"[{VariantName}] [BundyFootsteps] {message}");
+        else
+            Debug.Log($"[{VariantName}] [BundyFootsteps] {message}", this);
     }
 
     public void OnPullStartDone()
@@ -1925,6 +2246,10 @@ public abstract partial class BundyAIBase
     {
         // Dead in production (r40 rebake stripped all animation events) but kept wired: if events
         // ever return, this must still route through the ONE knockdown exit (C1.2).
+        // A stun hold or the rig's capture outlasts the clip, so neither ends here.
+        if (_rigCaptured || _stunHoldActive)
+            return;
+
         ExitStaggerKnockdown("stagger end anim event");
         if (_actionKind != ActionKind.Stagger)
             return;
@@ -1940,25 +2265,5 @@ public abstract partial class BundyAIBase
         LogWarning($"AnimationEvent {eventName}: {message}");
     }
 
-    private void LogFootstepAnimEvent(BundyAudioCue cue, int clipIndex)
-    {
-        if (!DebugLogs)
-            return;
-
-        if (Time.unscaledTime < _nextFootstepAnimEventLogAt)
-        {
-            _suppressedFootstepAnimEventLogs++;
-            return;
-        }
-
-        int suppressed = _suppressedFootstepAnimEventLogs;
-        _suppressedFootstepAnimEventLogs = 0;
-        _nextFootstepAnimEventLogAt = Time.unscaledTime + 2f;
-
-        string suffix = suppressed > 0 ? $"; suppressed={suppressed}" : string.Empty;
-        LogInfo($"AnimationEvent {nameof(OnFootstep)}: played footstep cue={cue}, clipIndex={clipIndex}{suffix}");
-    }
-
     private bool DebugLogs => BundyPlugin.DebugLogsEnabled;
-    private bool SyncDebugLogs => DebugLogs;
 }

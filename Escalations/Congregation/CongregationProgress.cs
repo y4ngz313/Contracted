@@ -49,10 +49,16 @@ namespace Y4NGZCompany.Escalations.Congregation
 
         /// <summary>PrayLoop clip length: one completed cycle per praying congregant.</summary>
         internal const float PrayLoopSeconds = 4f;
+        internal const double PrayEnterSeconds = 104d / 30d;
+        internal static bool PrayerEntered(double startedAt, double now) =>
+            startedAt >= 0d && now >= startedAt + PrayEnterSeconds;
         /// <summary>One strike every 2.000 s of drum-loop content time; the loop starts on a strike.</summary>
         internal const double DrumBeatSeconds = 2.0;
         /// <summary>The loops enter as the third sacred blow decays.</summary>
         internal const double LoopEntrySeconds = 11.6;
+        internal const double FirstSwingSeconds = 36d / 30d;
+        internal static bool SwingDue(double started, double now) =>
+            started >= 0d && now >= started + LoopEntrySeconds - FirstSwingSeconds;
         /// <summary>Length of the blows clip; a late joiner past it does not hear them.</summary>
         internal const double BlowsSeconds = 11.98;
         /// <summary>Window of the exponential moving average behind the ETA.</summary>

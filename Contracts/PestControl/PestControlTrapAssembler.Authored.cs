@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Facility.Interior;
@@ -38,7 +39,11 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// itself overhangs the fence, so the inner samples are the fallback that keeps a lamp
         /// attached to geometry the placement check already proved exists over the platform.
         /// </summary>
-        private static readonly float[] CeilingProbeInsets = { 1f, 0.8f, 0.6f };
+        private static readonly float[] CeilingProbeInsets = { 1f, 0.82f, 0.64f, 0.45f, 0.25f, 0f };
+        private const float CeilingLampMaxRayMeters = 16f;
+        private const float CeilingLampLumens = 2400f;
+        private const float CeilingLampInnerSpotPercent = 58f;
+        private const float CeilingLampSpotAngle = 66f;
 
         private static bool _loggedMissingArtKit;
         private static bool _loggedAuthoredFailure;
@@ -54,6 +59,9 @@ namespace Y4NGZCompany.Contracts.PestControl
             float postHeight,
             float ceilingClearance,
             bool interactive,
+            bool withLever,
+            Vector3 leverPosition,
+            float leverYaw,
             out PestControlTrapPreview preview)
         {
             preview = null;
@@ -146,33 +154,41 @@ namespace Y4NGZCompany.Contracts.PestControl
                     ropes[i] = BuildAuthoredRope(authoredRoot.transform, "Rope" + i, pulley.position, anchor.position);
                 }
 
-                bool leverValidated = TryResolveLeverPose(center, yaw, side, out Vector3 leverPosition, out Quaternion leverRotation);
-                var lever = new GameObject("Lever");
-                lever.transform.SetParent(authoredRoot.transform, true);
-                lever.transform.SetPositionAndRotation(leverPosition, leverRotation);
-                CloneArtPart(parts["PestTrap_LeverBase"], lever.transform, "LeverBase",
-                    Vector3.zero, Quaternion.identity, Vector3.one, Vector2.one);
-                Transform leverArm = new GameObject("LeverArmPivot").transform;
-                leverArm.SetParent(lever.transform, false);
-                leverArm.localPosition = new Vector3(0f, LeverAxleHeight, 0f);
-                CloneArtPart(parts["PestTrap_LeverArm"], leverArm, "LeverArm",
-                    Vector3.zero, Quaternion.identity, Vector3.one, Vector2.one);
-
+                // The lever goes at the pose it was given, never one solved here; see BuildLever.
                 InteractTrigger trigger = null;
+                Transform leverArm = null;
+                if (withLever)
+                {
+                    var lever = new GameObject("Lever");
+                    lever.transform.SetParent(authoredRoot.transform, true);
+                    lever.transform.SetPositionAndRotation(leverPosition, Quaternion.Euler(0f, leverYaw, 0f));
+                    CloneArtPart(parts["PestTrap_LeverBase"], lever.transform, "LeverBase",
+                        Vector3.zero, Quaternion.identity, Vector3.one, Vector2.one);
+                    leverArm = new GameObject("LeverArmPivot").transform;
+                    leverArm.SetParent(lever.transform, false);
+                    leverArm.localPosition = new Vector3(0f, LeverAxleHeight, 0f);
+                    CloneArtPart(parts["PestTrap_LeverArm"], leverArm, "LeverArm",
+                        Vector3.zero, Quaternion.identity, Vector3.one, Vector2.one);
+
+                    if (interactive)
+                    {
+                        trigger = BuildLeverTrigger(lever.transform);
+                        BuildLeverScanNode(lever.transform);
+                        // The lever's art parts are still empty hosts at this point, so everything this
+                        // walk finds is code-owned: the interact box and the scan sphere. Collecting it
+                        // here is what lets the post-drain sweep destroy the art kit's colliders wholesale.
+                        foreach (Collider leverCollider in lever.GetComponentsInChildren<Collider>(true))
+                            keptColliders.Add(leverCollider);
+                    }
+                }
+
                 if (interactive)
                 {
-                    trigger = BuildLeverTrigger(lever.transform);
-                    BuildLeverScanNode(lever.transform);
-                    // The lever's art parts are still empty hosts at this point, so everything this
-                    // walk finds is code-owned: the interact box and the scan sphere. Collecting it
-                    // here is what lets the post-drain sweep destroy the art kit's colliders wholesale.
-                    foreach (Collider leverCollider in lever.GetComponentsInChildren<Collider>(true))
-                        keptColliders.Add(leverCollider);
                     for (int i = 0; i < sealColliders.Count; i++)
                         keptColliders.Add(sealColliders[i]);
                 }
 
-                externalLights = BuildAuthoredCeilingLights(parts, center, yaw, side, ceilingClearance);
+                externalLights = BuildAuthoredCeilingLights(parts, center, yaw, side, halfFence, postHeight, ceilingClearance);
 
                 preview = root.AddComponent<PestControlTrapPreview>();
                 preview.Initialize(fence.transform, ropes, ropeAnchors, sealColliders, sealObstacles, trigger, restBottom, leverArm);
@@ -181,8 +197,8 @@ namespace Y4NGZCompany.Contracts.PestControl
                 preview.CageHeightMeters = panelHeight;
                 preview.RestBottomMeters = restBottom;
                 preview.PanelsPerSide = panelsPerSide;
-                preview.LeverPosition = leverPosition;
-                preview.LeverValidated = leverValidated;
+                if (withLever)
+                    preview.LeverPosition = leverPosition;
 
                 List<DeferredArtPart> queued = TakeDeferredArtParts();
                 if (queued != null && queued.Count > 0)
@@ -329,97 +345,141 @@ namespace Y4NGZCompany.Contracts.PestControl
             Vector3 center,
             float yaw,
             float side,
+            float halfFence,
+            float postHeight,
             float ceilingClearance)
         {
             var root = new GameObject("PestControlTrapCeilingLights");
             Quaternion rotation = Quaternion.Euler(0f, yaw, 0f);
             Vector3[] axes = { rotation * Vector3.forward, rotation * Vector3.back, rotation * Vector3.right, rotation * Vector3.left };
+            Vector3[] gantryCornerDirs =
+            {
+                rotation * new Vector3(halfFence, 0f, halfFence),
+                rotation * new Vector3(-halfFence, 0f, -halfFence),
+                rotation * new Vector3(halfFence, 0f, -halfFence),
+                rotation * new Vector3(-halfFence, 0f, halfFence)
+            };
             float ring = side * 0.5f + CeilingLampOutsetMeters;
             StartOfRound start = StartOfRound.Instance;
             int mask = start != null ? start.collidersAndRoomMaskAndDefault : ~0;
+            int expandedMask = mask | (1 << 0);
+            float minCeilingY = center.y + Mathf.Max(3.0f, PestControlTrapPlacer.MinCeilingMeters - 0.5f);
+
+            int ceilingMounted = 0;
+            int gantryFallback = 0;
             for (int i = 0; i < axes.Length; i++)
             {
-                // The ring sits CeilingLampOutsetMeters OUTSIDE the fence, so a trap that cleared
-                // its own headroom check can still have spokes reaching past the roofed area - at
-                // a room edge, or under a gap. The probe then found nothing and the fallback
-                // height was used anyway, hanging a lamp in open air with no ceiling above it.
-                // Walk the probe back toward the centre until it finds real geometry: the inner
-                // samples land over the platform, which placement already proved is roofed.
-                Vector3 mount = center + axes[i] * ring
-                    + Vector3.up * Mathf.Max(PestControlTrapPlacer.MinCeilingMeters, ceilingClearance);
-                bool mounted = false;
-                for (int p = 0; p < CeilingProbeInsets.Length && !mounted; p++)
-                {
-                    Vector3 probe = center + axes[i] * (ring * CeilingProbeInsets[p]);
-                    InteriorAnchorService.RecordPhysicsQuery();
-                    if (!Physics.Raycast(probe + Vector3.up * 0.1f, Vector3.up, out RaycastHit hit, 12f, mask, QueryTriggerInteraction.Ignore))
-                        continue;
-
-                    mount = hit.point;
-                    mounted = true;
-                }
+                // Walk the ceiling probe inward toward the platform center until it strikes a real
+                // downward-facing ceiling above the gantry headroom. If the standard room mask misses
+                // on a modded interior whose ceiling sits on Default, retry with Default included.
+                Vector3 mount = Vector3.zero;
+                Vector3 ceilingNormal = Vector3.down;
+                bool mounted = TryProbeCeilingMount(center, axes[i], ring, minCeilingY, mask, out mount, out ceilingNormal)
+                    || (expandedMask != mask && TryProbeCeilingMount(center, axes[i], ring, minCeilingY, expandedMask, out mount, out ceilingNormal));
 
                 var fixture = new GameObject("CeilingLamp" + i);
                 fixture.transform.SetParent(root.transform, false);
-                fixture.transform.position = mount;
 
-                // No ceiling anywhere along the spoke. Light the trap anyway - it still has to
-                // read at night - but do not hang a housing off nothing.
-                if (!mounted && !_loggedOpenCeilingLamp)
+                Vector3 headPosition;
+                if (mounted)
                 {
-                    _loggedOpenCeilingLamp = true;
-                    ContractsBootstrap.Log?.LogWarning(
-                        "[MoonContracts.PestControl] No ceiling above a trap lamp spoke; lighting it without a fixture.");
+                    ceilingMounted++;
+                    fixture.transform.position = mount;
+                    // Align mount flush to sloped ceilings while staying upright on flat ceilings.
+                    if (ceilingNormal.y < -0.45f && ceilingNormal.y > -0.995f)
+                        fixture.transform.up = -ceilingNormal;
+                    CloneArtPart(parts["PestTrap_CeilingLampMount"], fixture.transform, "Mount", Vector3.zero, Quaternion.identity, Vector3.one, Vector2.one);
+                    headPosition = mount + ceilingNormal * 0.28f;
+                }
+                else
+                {
+                    gantryFallback++;
+                    // Open-ceiling / tall-atrium room: mount the lamp head onto the cage's own corner
+                    // post cap so there is never an invisible floating spotlight hanging in midair.
+                    Vector3 postTop = center + gantryCornerDirs[i] + Vector3.up * (postHeight + 0.14f);
+                    fixture.transform.position = postTop;
+                    headPosition = postTop;
+                    if (!_loggedOpenCeilingLamp)
+                    {
+                        _loggedOpenCeilingLamp = true;
+                        ContractsBootstrap.Log?.LogInfo(
+                            "[MoonContracts.PestControl] No ceiling within 16m above a trap lamp spoke; mounting lamp head on gantry post.");
+                    }
                 }
 
-                if (mounted)
-                    CloneArtPart(parts["PestTrap_CeilingLampMount"], fixture.transform, "Mount", Vector3.zero, Quaternion.identity, Vector3.one, Vector2.one);
-                Vector3 headPosition = mount + Vector3.down * 0.28f;
                 Vector3 toCenter = center + Vector3.up * 0.35f - headPosition;
                 bool aimable = toCenter.sqrMagnitude > 1e-4f;
                 Vector3 aim = aimable ? toCenter.normalized : Vector3.down;
 
                 // The authored head emits from its Trap_LampGlass lens down the mesh's local -Z,
                 // and the kit's FBX carries the Blender-to-Y-up conversion as a -90 degree X
-                // rotation on each part, which CloneArtPart composes in. Either way round - the
-                // conversion left on the node, or baked into the mesh by the importer - the lens
-                // lands on the head's local -Y, never its +Z. LookRotation only orients +Z and
-                // +Y, so aiming the head with it directly never touched the lens at all: the
-                // housing hung pointing roughly straight down while the spot below it aimed
-                // correctly inward, which is the mismatch that got reported. Pre-rotating -90
-                // degrees about X maps the head's -Y onto LookRotation's +Z, so the lens tracks
-                // the aim and the mount knuckle (+Y) stays turned back toward the ceiling arm.
+                // rotation on each part, which CloneArtPart composes in. Pre-rotating -90 degrees
+                // about X maps the head's -Y onto LookRotation's +Z so the lens tracks the aim.
                 Quaternion headWorldRotation = aimable
                     ? Quaternion.LookRotation(aim, Vector3.up) * Quaternion.Euler(-90f, 0f, 0f)
                     : Quaternion.identity;
-                // The head's position is converted into fixture space, so its rotation has to be
-                // too. Passing a world rotation only ever worked because the fixture inherits an
-                // identity rotation from a root created at the origin; anything that rotated that
-                // root would have silently skewed every lamp.
                 Quaternion headRotation = Quaternion.Inverse(fixture.transform.rotation) * headWorldRotation;
-                if (mounted)
-                    CloneArtPart(parts["PestTrap_CeilingLampHead"], fixture.transform, "Head",
-                        fixture.transform.InverseTransformPoint(headPosition), headRotation, Vector3.one, Vector2.one);
+                CloneArtPart(parts["PestTrap_CeilingLampHead"], fixture.transform, "Head",
+                    fixture.transform.InverseTransformPoint(headPosition), headRotation, Vector3.one, Vector2.one);
 
                 var lightObject = new GameObject("SpotLight");
                 lightObject.transform.SetParent(fixture.transform, false);
-                lightObject.transform.position = headPosition;
-                // A Unity spot emits along +Z, so unlike the head it is aimed directly. Both are
-                // derived from the same `aim` so they cannot drift apart again.
+                lightObject.transform.position = headPosition + aim * 0.08f;
                 lightObject.transform.rotation = aimable
                     ? Quaternion.LookRotation(aim, Vector3.up)
                     : Quaternion.Euler(90f, 0f, 0f);
-                var light = lightObject.AddComponent<Light>();
-                light.type = LightType.Spot;
-                light.color = new Color(1f, 0.83f, 0.58f);
-                light.intensity = 9f;
-                light.range = Mathf.Max(7f, ceilingClearance + 2f);
-                light.spotAngle = 62f;
-                light.innerSpotAngle = 36f;
-                light.shadows = LightShadows.None;
+                // Configure HDRP physical spotlight units (Lumens); a bare Light without
+                // HDAdditionalLightData renders nearly pitch-black in Lethal Company's HDRP.
+                HDAdditionalLightData hdLight = lightObject.AddHDLight(HDLightTypeAndShape.ConeSpot);
+                Light light = lightObject.GetComponent<Light>();
+                float throwHeight = Mathf.Max(PestControlTrapPlacer.MinCeilingMeters, headPosition.y - center.y);
+                if (light != null)
+                {
+                    light.color = new Color(1f, 0.83f, 0.58f);
+                    light.range = Mathf.Max(9f, throwHeight + 4f);
+                    light.spotAngle = CeilingLampSpotAngle;
+                    light.shadows = LightShadows.None;
+                }
+                if (hdLight != null)
+                {
+                    hdLight.SetIntensity(CeilingLampLumens, LightUnit.Lumen);
+                    hdLight.innerSpotPercent = CeilingLampInnerSpotPercent;
+                    hdLight.affectsVolumetric = true;
+                    hdLight.volumetricDimmer = 0.35f;
+                }
             }
 
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.PestControl] Ceiling lights built: ceilingMounted={ceilingMounted}/{axes.Length}, " +
+                $"gantryFallback={gantryFallback}/{axes.Length}, lumens={CeilingLampLumens:0}.");
             return root;
+        }
+
+        private static bool TryProbeCeilingMount(
+            Vector3 center,
+            Vector3 axis,
+            float ring,
+            float minCeilingY,
+            int mask,
+            out Vector3 mountPoint,
+            out Vector3 ceilingNormal)
+        {
+            mountPoint = Vector3.zero;
+            ceilingNormal = Vector3.down;
+            for (int p = 0; p < CeilingProbeInsets.Length; p++)
+            {
+                Vector3 probe = center + axis * (ring * CeilingProbeInsets[p]);
+                InteriorAnchorService.RecordPhysicsQuery();
+                if (!Physics.Raycast(probe + Vector3.up * 0.25f, Vector3.up, out RaycastHit hit, CeilingLampMaxRayMeters, mask, QueryTriggerInteraction.Ignore))
+                    continue;
+                if (hit.normal.y > -0.45f || hit.point.y < minCeilingY)
+                    continue;
+
+                mountPoint = hit.point;
+                ceilingNormal = hit.normal.normalized;
+                return true;
+            }
+            return false;
         }
 
         /// <summary>

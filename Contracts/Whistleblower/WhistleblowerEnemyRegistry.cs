@@ -11,19 +11,18 @@ using UnityEngine.Rendering;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Experience.Scan;
 namespace Y4NGZCompany.Contracts.Whistleblower
 {
     internal static class WhistleblowerEnemyRegistry
     {
         internal const string EnemyName = "Whistleblower";
-        private const float VisualScale = 1.52f;
-        // #486: the vanilla-friendly variant is the scavenger mesh rescaled to 1.638 m at root
-        // scale 1. A vanilla player is 2.58 m in world units (mesh 15.51 units tall, bind-pose
-        // bones at 6.7396, metarig at world scale 1.1216, measured from the ripped Player
-        // prefab and LOD1 mesh), so player height is 2.58 / 1.638 = 1.576. The
-        // spine_001..spine_004 bone-length ratio between the two rigs gives the same 1.576.
-        // Committed here rather than measured at runtime so every machine agrees; the
-        // runtime only logs a check (WhistleblowerEnemyAI.LogVanillaVisualHeightCheck).
+        // #486, #1702 S14: the vanilla-rig prefab is the vanilla player body at 1/1.576 of player
+        // size at root scale 1 (docs/assets/40-whistleblower-vanilla-rig.md). A vanilla player is
+        // 2.58 m in world units (mesh 15.51 units tall, bind-pose bones at 6.7396, metarig at world
+        // scale 1.1216, measured from the ripped Player prefab and LOD1 mesh), so root scale 1.576
+        // stands him at player height. Committed here rather than measured at runtime so every
+        // machine agrees; the runtime only logs a check (WhistleblowerEnemyAI.LogVanillaVisualHeightCheck).
         private const float VanillaVisualScale = 1.576f;
 
         // #984: the three emitter children, named because the runtime resolves them BY NAME
@@ -34,7 +33,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         internal const string FootstepSourceName = "WhistleblowerFootsteps";
 
         // Voice and combat SFX sit at chest/head height; footsteps come off the floor. The
-        // emitter children live in LOCAL space under a 1.52/1.576-scaled root, so the foot
+        // emitter children live in LOCAL space under the 1.576-scaled root, so the foot
         // emitter's local y is the world height divided by that scale.
         private const float EmitterLocalHeight = 2f;
         private const float FootstepWorldHeight = 0.05f;
@@ -42,21 +41,20 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         internal static EnemyType EnemyType { get; private set; }
         internal static GameObject EnemyPrefab { get; private set; }
         internal static bool Registered { get; private set; }
-        private static Material _runtimeVisualMaterial;
-        private static Material _fallbackTrimMaterial;
-        private static Material _fallbackSkinMaterial;
+        internal static bool RegistrationAttempted { get; private set; }
         private static bool _loggedBundledShaderRepair;
         private static bool _visualRepairFailureLogged;
 
         internal static void Register()
         {
+            RegistrationAttempted = true;
             if (Registered)
                 return;
 
             GameObject prefab = ContractAssetLoader.WhistleblowerVisualPrefab;
             if (prefab == null)
             {
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Whistleblower enemy was not registered because WhistleblowerVisual is missing.");
+                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Whistleblower enemy was not registered: y4ngz-whistleblower.bundle's WhistleblowerVanillaRig is missing or invalid.");
                 return;
             }
 
@@ -110,8 +108,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         {
             SetTagSafe(prefab, "Enemy");
             prefab.layer = ResolveLayer("Enemies", 19);
-            prefab.transform.localScale = Vector3.one
-                * (ContractAssetLoader.WhistleblowerVisualIsVanillaVariant ? VanillaVisualScale : VisualScale);
+            prefab.transform.localScale = Vector3.one * VanillaVisualScale;
 
             var networkObject = prefab.GetComponent<NetworkObject>();
             if (networkObject == null)
@@ -163,7 +160,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
             EnsureBodyCollider(prefab, ai);
             EnsureCollisionChild(prefab, ai);
-            DisableInteractionTrigger(prefab);
+            PrepareInteractionTrigger(prefab);
             EnsureScanNode(prefab);
         }
 
@@ -175,25 +172,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             Animator animator = root.GetComponentInChildren<Animator>(true);
             ConfigureAnimator(animator);
             ConfigureAnimationDriver(root, animator);
-            int repaired = NormalizeVisualMaterials(root);
-            if (UseRuntimeFallbackVisual(root))
-                EnsureFallbackVisual(root);
-            return UseRuntimeFallbackVisual(root) ? Mathf.Max(1, repaired) : repaired;
-        }
-
-        /// <summary>
-        /// Resolves the runtime fallback visual under <paramref name="root"/>, if any.
-        /// #716/B10: callers cache this instead of walking the rig every frame.
-        /// </summary>
-        internal static WhistleblowerFallbackVisual FindFallbackVisual(GameObject root)
-        {
-            return root != null ? root.GetComponentInChildren<WhistleblowerFallbackVisual>(true) : null;
-        }
-
-        internal static void UpdateFallbackPose(WhistleblowerFallbackVisual fallback, bool scared, bool dead, float speed)
-        {
-            if (fallback != null)
-                fallback.ApplyPose(scared, dead, speed);
+            return NormalizeVisualMaterials(root);
         }
 
         private static void ConfigureAnimator(Animator animator)
@@ -204,23 +183,11 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             }
 
-            bool needsBundledAvatar = animator.avatar == null
-                || !animator.avatar.isValid
-                || !animator.avatar.isHuman;
-
-            if (needsBundledAvatar && ContractAssetLoader.WhistleblowerAvatar != null)
-            {
-                animator.avatar = ContractAssetLoader.WhistleblowerAvatar;
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts] Assigned bundled humanoid Avatar to Whistleblower animator.");
-            }
-
             animator.applyRootMotion = false;
             animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
             animator.enabled = true;
-            if (animator.runtimeAnimatorController == null && ContractAssetLoader.WhistleblowerController != null)
-                animator.runtimeAnimatorController = ContractAssetLoader.WhistleblowerController;
             if (animator.avatar == null || !animator.avatar.isValid || !animator.avatar.isHuman)
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Whistleblower animator still has no valid humanoid Avatar; animations will not retarget.");
+                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Whistleblower animator has no valid humanoid Avatar; animations will not retarget.");
         }
 
         private static void ConfigureAnimationDriver(GameObject root, Animator animator)
@@ -239,17 +206,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (prefab == null)
                 return 0;
 
-            // The vanilla-friendly variant ships its own material and base colour; overriding it
-            // with the Whistleblower_BaseColor runtime material would repaint it as the default model.
-            Material material = ContractAssetLoader.WhistleblowerVisualIsVanillaVariant
-                ? null
-                : CreateRuntimeVisualMaterial(prefab);
             int repaired = 0;
             foreach (var renderer in prefab.GetComponentsInChildren<Renderer>(true))
             {
                 if (renderer == null || renderer.GetComponentInParent<ScanNodeProperties>() != null)
-                    continue;
-                if (renderer.GetComponentInParent<WhistleblowerFallbackVisual>() != null)
                     continue;
 
                 EnsureHierarchyActive(renderer.transform, prefab.transform);
@@ -268,26 +228,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                     skinned.localBounds = new Bounds(new Vector3(0f, 1.35f, 0f), new Vector3(8f, 8f, 8f));
                 }
 
-                if (material != null)
-                {
-                    Material[] materials = renderer.sharedMaterials;
-                    if (materials == null || materials.Length == 0)
-                    {
-                        renderer.sharedMaterial = material;
-                    }
-                    else
-                    {
-                        for (int i = 0; i < materials.Length; i++)
-                            materials[i] = material;
-                        renderer.sharedMaterials = materials;
-                    }
-                }
-
-                if (material == null)
-                    RepairBundledMaterialShaders(renderer);
-
-                if (UseRuntimeFallbackVisual(prefab))
-                    renderer.enabled = false;
+                RepairBundledMaterialShaders(renderer);
 
                 repaired++;
             }
@@ -297,7 +238,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             // drops to Debug. A successful repair stops the retry loop by itself.
             if (repaired > 0)
             {
-                ContractsBootstrap.Log?.LogInfo($"[MoonContracts] Repaired Whistleblower visual renderers on {prefab.name}: {repaired} renderer(s), material={material?.shader?.name ?? "none"}.");
+                ContractsBootstrap.Log?.LogInfo($"[MoonContracts] Repaired Whistleblower visual renderers on {prefab.name}: {repaired} renderer(s).");
             }
             else if (!_visualRepairFailureLogged)
             {
@@ -312,87 +253,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return repaired;
         }
 
-        private static void EnsureFallbackVisual(GameObject root)
-        {
-            if (root == null)
-                return;
-
-            Transform existing = root.transform.Find("WhistleblowerRuntimeFallbackVisual");
-            WhistleblowerFallbackVisual fallback;
-            if (existing == null)
-            {
-                var fallbackObject = new GameObject("WhistleblowerRuntimeFallbackVisual");
-                fallbackObject.layer = 0;
-                fallbackObject.transform.SetParent(root.transform, false);
-                fallbackObject.transform.localPosition = Vector3.zero;
-                fallbackObject.transform.localRotation = Quaternion.identity;
-                fallbackObject.transform.localScale = Vector3.one * 0.78f;
-                fallback = fallbackObject.AddComponent<WhistleblowerFallbackVisual>();
-            }
-            else
-            {
-                fallback = existing.GetComponent<WhistleblowerFallbackVisual>();
-                if (fallback == null)
-                    fallback = existing.gameObject.AddComponent<WhistleblowerFallbackVisual>();
-
-                existing.gameObject.SetActive(true);
-            }
-
-            fallback.Build(
-                CreateRuntimeVisualMaterial(root),
-                GetFallbackTrimMaterial(),
-                GetFallbackSkinMaterial());
-        }
-
-        private static bool UseRuntimeFallbackVisual(GameObject root)
-        {
-            if (ContractsBootstrap.WhistleblowerBalance == null || !ContractsBootstrap.WhistleblowerBalance.UseFallbackVisual.Value)
-                return false;
-
-            if (root == null)
-                return true;
-
-            return root.GetComponentsInChildren<SkinnedMeshRenderer>(true).Length == 0;
-        }
-
-        private static Material GetFallbackTrimMaterial()
-        {
-            if (_fallbackTrimMaterial != null)
-                return _fallbackTrimMaterial;
-
-            _fallbackTrimMaterial = CreateFallbackMaterial("Whistleblower_FallbackTrim", new Color(0.045f, 0.038f, 0.032f, 1f), 0.18f);
-            return _fallbackTrimMaterial;
-        }
-
-        private static Material GetFallbackSkinMaterial()
-        {
-            if (_fallbackSkinMaterial != null)
-                return _fallbackSkinMaterial;
-
-            _fallbackSkinMaterial = CreateFallbackMaterial("Whistleblower_FallbackSkin", new Color(0.63f, 0.39f, 0.26f, 1f), 0.28f);
-            return _fallbackSkinMaterial;
-        }
-
-        private static Material CreateFallbackMaterial(string name, Color color, float smoothness)
-        {
-            Shader shader = ResolveVisualShader();
-            if (shader == null)
-                return null;
-
-            var material = new Material(shader) { name = name };
-            SetColorIfPresent(material, "_BaseColor", color);
-            SetColorIfPresent(material, "_Color", color);
-            SetFloatIfPresent(material, "_Metallic", 0f);
-            SetFloatIfPresent(material, "_Smoothness", smoothness);
-            SetFloatIfPresent(material, "_SmoothnessRemapMax", smoothness);
-            SetFloatIfPresent(material, "_Glossiness", smoothness);
-            SetFloatIfPresent(material, "_SurfaceType", 0f);
-            SetFloatIfPresent(material, "_AlphaCutoffEnable", 0f);
-            material.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
-            material.renderQueue = 2000;
-            return material;
-        }
-
         private static void EnsureHierarchyActive(Transform child, Transform stopAt)
         {
             for (Transform current = child; current != null; current = current.parent)
@@ -403,8 +263,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
         }
 
-        // The variant keeps its own bundled materials, but a bundled material can land in-game
-        // with a broken shader binding — the failure mode CreateRuntimeVisualMaterial exists for.
+        // The vanilla rig keeps its own bundled materials, but a bundled material can land in-game
+        // with a broken shader binding; this re-points it at the pipeline's lit shader.
         private static void RepairBundledMaterialShaders(Renderer renderer)
         {
             foreach (var material in renderer.sharedMaterials)
@@ -427,51 +287,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
         }
 
-        private static Material CreateRuntimeVisualMaterial(GameObject prefab)
-        {
-            if (_runtimeVisualMaterial != null)
-                return _runtimeVisualMaterial;
-
-            Shader shader = ResolveVisualShader();
-            if (shader == null)
-            {
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Could not find a compatible shader for the Whistleblower runtime material.");
-                return null;
-            }
-
-            _runtimeVisualMaterial = new Material(shader) { name = "Whistleblower_RuntimeVisual" };
-            Texture baseColor = ContractAssetLoader.WhistleblowerBaseColor ?? FindBaseColorFromPrefab(prefab);
-
-            if (baseColor != null)
-            {
-                SetTextureIfPresent(_runtimeVisualMaterial, "_BaseColorMap", baseColor);
-                SetTextureIfPresent(_runtimeVisualMaterial, "_MainTex", baseColor);
-                SetColorIfPresent(_runtimeVisualMaterial, "_BaseColor", Color.white);
-                SetColorIfPresent(_runtimeVisualMaterial, "_Color", Color.white);
-            }
-            else
-            {
-                SetColorIfPresent(_runtimeVisualMaterial, "_BaseColor", new Color(0.78f, 0.36f, 0.18f, 1f));
-                SetColorIfPresent(_runtimeVisualMaterial, "_Color", new Color(0.78f, 0.36f, 0.18f, 1f));
-            }
-
-            SetFloatIfPresent(_runtimeVisualMaterial, "_Metallic", 0f);
-            SetFloatIfPresent(_runtimeVisualMaterial, "_Smoothness", 0.24f);
-            SetFloatIfPresent(_runtimeVisualMaterial, "_SmoothnessRemapMax", 0.35f);
-            SetFloatIfPresent(_runtimeVisualMaterial, "_Glossiness", 0.24f);
-            SetFloatIfPresent(_runtimeVisualMaterial, "_SurfaceType", 0f);
-            SetFloatIfPresent(_runtimeVisualMaterial, "_AlphaCutoffEnable", 0f);
-            SetFloatIfPresent(_runtimeVisualMaterial, "_ZWrite", 1f);
-            SetColorIfPresent(_runtimeVisualMaterial, "_EmissiveColor", Color.black);
-            _runtimeVisualMaterial.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
-            _runtimeVisualMaterial.DisableKeyword("_NORMALMAP");
-            _runtimeVisualMaterial.DisableKeyword("_NORMALMAP_TANGENT_SPACE");
-            _runtimeVisualMaterial.renderQueue = 2000;
-
-            ContractsBootstrap.Log?.LogInfo($"[MoonContracts] Created Whistleblower runtime material with texture={baseColor?.name ?? "none"}.");
-            return _runtimeVisualMaterial;
-        }
-
         private static Shader ResolveVisualShader()
         {
             return Shader.Find("HDRP/Lit")
@@ -479,34 +294,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 ?? Shader.Find("HDRenderPipeline/Lit")
                 ?? Shader.Find("Universal Render Pipeline/Lit")
                 ?? Shader.Find("Standard");
-        }
-
-        private static Texture FindBaseColorFromPrefab(GameObject prefab)
-        {
-            if (prefab == null)
-                return null;
-
-            foreach (var renderer in prefab.GetComponentsInChildren<Renderer>(true))
-            {
-                if (renderer == null)
-                    continue;
-
-                foreach (var material in renderer.sharedMaterials)
-                {
-                    if (material == null)
-                        continue;
-
-                    Texture texture = null;
-                    if (material.HasProperty("_BaseColorMap"))
-                        texture = material.GetTexture("_BaseColorMap");
-                    if (texture == null && material.HasProperty("_MainTex"))
-                        texture = material.GetTexture("_MainTex");
-                    if (texture != null)
-                        return texture;
-                }
-            }
-
-            return null;
         }
 
         private static void AssignStableNetworkHash(NetworkObject networkObject, string hashKey)
@@ -547,24 +334,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             {
                 ContractsBootstrap.Log?.LogError($"[MoonContracts] Failed assigning Whistleblower NetworkObject hash: {e}");
             }
-        }
-
-        private static void SetTextureIfPresent(Material material, string property, Texture texture)
-        {
-            if (material != null && texture != null && material.HasProperty(property))
-                material.SetTexture(property, texture);
-        }
-
-        private static void SetColorIfPresent(Material material, string property, Color color)
-        {
-            if (material != null && material.HasProperty(property))
-                material.SetColor(property, color);
-        }
-
-        private static void SetFloatIfPresent(Material material, string property, float value)
-        {
-            if (material != null && material.HasProperty(property))
-                material.SetFloat(property, value);
         }
 
         private static AudioSource EnsureAudioSource(
@@ -664,26 +433,26 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             detect.onlyCollideWhenGrounded = false;
         }
 
-        private static void DisableInteractionTrigger(GameObject prefab)
+        private static void PrepareInteractionTrigger(GameObject prefab)
         {
             Transform trigger = prefab.transform.Find("InteractionTrigger");
             if (trigger == null)
-                return;
-
-            trigger.localPosition = new Vector3(0f, 1.31f, 0f);
-
-            var collider = trigger.GetComponent<SphereCollider>();
-            if (collider != null)
-                collider.enabled = false;
-
-            var interact = trigger.GetComponent<InteractTrigger>();
-            if (interact != null)
             {
-                interact.interactable = false;
-                interact.hoverTip = string.Empty;
-                interact.disabledHoverTip = string.Empty;
-                interact.disableTriggerMesh = true;
+                trigger = new GameObject("InteractionTrigger").transform;
+                trigger.SetParent(prefab.transform, false);
             }
+            trigger.localPosition = new Vector3(0f, 1.31f, 0f);
+            trigger.gameObject.layer = ResolveLayer("InteractableObject", 9);
+            trigger.gameObject.tag = "InteractTrigger";
+            var collider = trigger.GetComponent<SphereCollider>() ?? trigger.gameObject.AddComponent<SphereCollider>();
+            collider.isTrigger = true;
+            collider.radius = 0.54f;
+            collider.enabled = false;
+            var interact = trigger.GetComponent<InteractTrigger>() ?? trigger.gameObject.AddComponent<InteractTrigger>();
+            interact.interactable = false;
+            interact.hoverTip = string.Empty;
+            interact.disabledHoverTip = string.Empty;
+            interact.disableTriggerMesh = true;
         }
 
         private static void EnsureScanNode(GameObject prefab)
@@ -697,7 +466,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
 
             scan.localPosition = new Vector3(0f, 1.86f, 0f);
-            scan.gameObject.layer = 22;
 
             var collider = scan.GetComponent<SphereCollider>();
             if (collider == null)
@@ -708,18 +476,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             var scanNode = scan.GetComponent<ScanNodeProperties>();
             if (scanNode == null)
                 scanNode = scan.gameObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = "WHISTLEBLOWER";
-            scanNode.subText = "locate";
-            scanNode.maxRange = 32;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 0;
+            ScanNodePolicy.Apply(scanNode, ScanNodeRole.Objective, ScanNodePolicy.PointOfInterest, "Witness", string.Empty);
         }
 
         private static TerminalNode CreateTerminalNode()
         {
             var node = ScriptableObject.CreateInstance<TerminalNode>();
-            node.displayText = "Whistleblower\n\nDanger level: 55%\n\nA Company witness marked for termination. The target is uncooperative and will defend himself. Sustained damage will drive him to break contact behind a stun grenade; he can only run so many times.\n\n";
+            node.displayText = "Whistleblower\n\nDanger level: 55%\n\nA Company witness marked for termination. The witness is uncooperative and will defend himself. Sustained damage will drive him to break contact behind a stun grenade; he can only run so many times.\n\n";
             node.creatureName = EnemyName;
             node.maxCharactersToType = 35;
             node.clearPreviousText = true;

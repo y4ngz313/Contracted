@@ -4,6 +4,7 @@ using HarmonyLib;
 using UnityEngine;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
+    [HarmonyPatch]
     internal static class BlacksiteBatonStun
     {
         private sealed class Recovery { internal float Until; }

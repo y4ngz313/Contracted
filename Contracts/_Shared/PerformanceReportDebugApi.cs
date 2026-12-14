@@ -12,7 +12,10 @@ namespace Y4NGZCompany.Contracts._Shared
             return MoonContractRoundStats.BuildNoteCatalogAudit();
         }
 
-        /// <summary>Opens the sample report, or replaces an open one, with <paramref name="cells"/> bottom-row cells (5 or 6).</summary>
+        /// <summary>
+        /// Opens the sample report, or replaces an open one: <paramref name="cells"/> 6 is the hazard-pay-round sample,
+        /// 5 the one without (the argument keeps its #1203 values; both draw five cells since #1684 S5).
+        /// </summary>
         public static string ShowPreview(int cells)
         {
             if (cells != 5 && cells != 6)

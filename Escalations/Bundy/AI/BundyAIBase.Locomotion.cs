@@ -1,4 +1,3 @@
-using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
@@ -8,15 +7,17 @@ using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
-using UnityEngine.AI;
 
 namespace Y4NGZCompany.Escalations.Bundy.AI;
 
 public abstract partial class BundyAIBase
 {
-    private void TryPlayPursuitTurnClip(PlayerControllerB target, float distanceToTarget, bool allowMovementDirectionFallback = false)
+    private void TryPlayPursuitTurnClip(
+        PlayerControllerB target,
+        float distanceToTarget,
+        bool allowMovementDirectionFallback = false,
+        bool isPursuitLaunch = true)
     {
         if (!TurnClipsEnabled || creatureAnimator == null || IsActionLocked() || !IsLivingPlayer(target))
             return;
@@ -33,13 +34,30 @@ public abstract partial class BundyAIBase
         if (Time.time < _nextTurnClipAllowedAt)
             return;
 
-        if (agent != null && agent.velocity.sqrMagnitude > 0.09f && !TurnClipsCanInterruptMovement)
+        float planarVelSqr = 0f;
+        float planarDesiredSqr = 0f;
+        if (agent != null)
+        {
+            Vector3 v = agent.velocity;
+            planarVelSqr = v.x * v.x + v.z * v.z;
+            Vector3 dv = agent.desiredVelocity;
+            planarDesiredSqr = dv.x * dv.x + dv.z * dv.z;
+        }
+
+        if (!BundyLocomotionSmoothing.CanPlayTurnClip(
+                TurnClipsEnabled,
+                TurnClipsCanInterruptMovement,
+                isPursuitLaunch,
+                IsLocomotionIntended(),
+                planarVelSqr,
+                planarDesiredSqr))
+        {
             return;
+        }
 
         Vector3 direction;
         float signedYaw;
-        string directionSource;
-        if (!TryResolvePursuitTurnDirection(target, allowMovementDirectionFallback, out direction, out signedYaw, out directionSource))
+        if (!TryResolvePursuitTurnDirection(target, allowMovementDirectionFallback, out direction, out signedYaw))
             return;
 
         float absYaw = Mathf.Abs(signedYaw);
@@ -47,31 +65,18 @@ public abstract partial class BundyAIBase
             ? BundyAnimatorParams.Turn180
             : (signedYaw < 0f ? BundyAnimatorParams.TurnLeft90 : BundyAnimatorParams.TurnRight90);
 
-        _nextTurnClipAllowedAt = Time.time + Mathf.Max(0.1f, TurnClipCooldownSeconds);
-        BeginTurnClipRootSync(direction, turnIndex);
-        SetAnimatorIntegerThenTrigger(BundyAnimatorParams.TurnIndex, turnIndex, BundyAnimatorParams.DoTurn);
+        if (!BeginTurnClipRootSync(direction, turnIndex))
+            return;
 
-        if (ShouldLog(BundyLogCategory.Anim, 2))
-        {
-            string stateName = GetCurrentAnimatorStateName();
-            int motionState = creatureAnimator != null ? creatureAnimator.GetInteger(BundyAnimatorParams.MotionState) : -1;
-            // #716 F3: through the Bundy writer (DebugLogs master applies there) rather than
-            // UnityEngine.Debug; WriteInfoLine supplies the same [VariantName] prefix.
-            WriteInfoLine(
-                $"TURN_TRIGGERED: index={turnIndex}({TurnIndexName(turnIndex)}), " +
-                $"yaw={signedYaw:F1}, distance={distanceToTarget:F2}, directionSource={directionSource}, " +
-                $"animState={stateName}, motionState={motionState}, " +
-                $"manualFacing={(UsesManualTargetFacing && agent != null && !agent.updateRotation)}, " +
-                $"rootLock={_turnClipRootLockActive}, turnSpeed={ManualPursuitTurnSpeedDegrees:F0}deg/s");
-        }
+        _nextTurnClipAllowedAt = Time.time + Mathf.Max(0.1f, TurnClipCooldownSeconds);
+        SetAnimatorIntegerThenTrigger(BundyAnimatorParams.TurnIndex, turnIndex, BundyAnimatorParams.DoTurn);
     }
 
     private bool TryResolvePursuitTurnDirection(
         PlayerControllerB target,
         bool allowMovementDirectionFallback,
         out Vector3 direction,
-        out float signedYaw,
-        out string directionSource)
+        out float signedYaw)
     {
         // #306: while he is following a path, the PATH heading is the direction he is about to travel;
         // the straight-line bearing to the target points through whatever wall the corner bends around.
@@ -79,19 +84,19 @@ public abstract partial class BundyAIBase
         // The bearing still governs the pathless and close-quarters combat cases, where the steering
         // target has collapsed onto him and carries no heading (see the reach gate in the helper).
         if (TryGetPursuitPathHeading(out Vector3 pathHeading))
-            return TryUseTurnDirection(pathHeading, "path", out direction, out signedYaw, out directionSource);
+            return TryUseTurnDirection(pathHeading, out direction, out signedYaw);
 
         Vector3 targetDirection = target.transform.position - transform.position;
-        if (TryUseTurnDirection(targetDirection, "target", out direction, out signedYaw, out directionSource))
+        if (TryUseTurnDirection(targetDirection, out direction, out signedYaw))
             return true;
 
         if (!allowMovementDirectionFallback || !TurnClipsCanInterruptMovement || agent == null)
             return false;
 
-        if (TryUseTurnDirection(agent.desiredVelocity, "desiredVelocity", out direction, out signedYaw, out directionSource))
+        if (TryUseTurnDirection(agent.desiredVelocity, out direction, out signedYaw))
             return true;
 
-        if (TryUseTurnDirection(agent.velocity, "velocity", out direction, out signedYaw, out directionSource))
+        if (TryUseTurnDirection(agent.velocity, out direction, out signedYaw))
             return true;
 
         return false;
@@ -112,15 +117,12 @@ public abstract partial class BundyAIBase
 
     private bool TryUseTurnDirection(
         Vector3 candidate,
-        string source,
         out Vector3 direction,
-        out float signedYaw,
-        out string directionSource)
+        out float signedYaw)
     {
         direction = candidate;
         direction.y = 0f;
         signedYaw = 0f;
-        directionSource = source;
 
         if (direction.sqrMagnitude < 0.001f)
             return false;
@@ -130,19 +132,15 @@ public abstract partial class BundyAIBase
         return Mathf.Abs(signedYaw) >= TurnClipMinYawDegrees;
     }
 
-    private void BeginTurnClipRootSync(Vector3 direction, int turnIndex)
+    private bool BeginTurnClipRootSync(Vector3 direction, int turnIndex)
     {
-        if (!TurnClipsCanInterruptMovement)
-            return;
-
         direction.y = 0f;
         if (direction.sqrMagnitude < 0.001f)
-            return;
+            return false;
 
         _turnClipRootLockActive = true;
         _turnClipRootLockStartedAt = Time.time;
         _turnClipRootLockUntil = Time.time + Mathf.Max(0.05f, GetTurnClipRootSyncSeconds(turnIndex));
-        _turnClipRootLockIndex = turnIndex;
         _turnClipRootStartRotation = transform.rotation;
         _turnClipRootTargetRotation = Quaternion.LookRotation(direction.normalized, Vector3.up);
         _locomotionIntentHoldUntil = 0f;
@@ -156,6 +154,7 @@ public abstract partial class BundyAIBase
 
         UpdateLocomotionSpeedMultiplier(false, false);
         SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
+        return true;
     }
 
     private void UpdateActiveTurnClipRootSync()
@@ -165,7 +164,7 @@ public abstract partial class BundyAIBase
 
         if (isEnemyDead || IsActionLocked() || _pairedActionRootLockActive)
         {
-            EndTurnClipRootSync("interrupted");
+            EndTurnClipRootSync();
             return;
         }
 
@@ -187,7 +186,7 @@ public abstract partial class BundyAIBase
         if (t >= 1f)
         {
             transform.rotation = _turnClipRootTargetRotation;
-            EndTurnClipRootSync("complete");
+            EndTurnClipRootSync();
         }
     }
 
@@ -199,32 +198,22 @@ public abstract partial class BundyAIBase
         if (Time.time >= _turnClipRootLockUntil)
         {
             transform.rotation = _turnClipRootTargetRotation;
-            EndTurnClipRootSync("expired");
+            EndTurnClipRootSync();
             return false;
         }
 
         return true;
     }
 
-    private void EndTurnClipRootSync(string reason)
+    private void EndTurnClipRootSync()
     {
         if (!_turnClipRootLockActive)
             return;
 
-        int turnIndex = _turnClipRootLockIndex;
         _turnClipRootLockActive = false;
-        _turnClipRootLockIndex = -1;
 
         if (agent != null && agent.enabled && agent.isOnNavMesh && !IsActionLocked())
             agent.isStopped = false;
-
-        if (ShouldLog(BundyLogCategory.Anim, 2))
-        {
-            // #716 F3: Bundy writer instead of UnityEngine.Debug (same [VariantName] prefix).
-            WriteInfoLine(
-                $"TURN_ROOT_SYNC_END: reason={reason}, index={turnIndex}({TurnIndexName(turnIndex)}), " +
-                $"rotation={transform.eulerAngles.y:F1}, agentStopped={(agent != null && agent.enabled && agent.isStopped)}");
-        }
     }
 
     private void ApplyMotionStateFromMovement()
@@ -350,19 +339,42 @@ public abstract partial class BundyAIBase
         return UsesDirectionalLocomotion && Time.time < _locomotionIntentHoldUntil;
     }
 
+    private void ResetDirectionalLocomotionSmoothing()
+    {
+        _directionalVelocitySmoother.Reset();
+        _smoothedDirectionalVelocity = Vector3.zero;
+        _lastDirectionalSampleFrame = -1;
+        _planarSpeedSmoother.Reset();
+        _moveX = 0f;
+        _moveY = 0f;
+        _moveMag = 0f;
+    }
+
+    private Vector3 SampleSmoothedPlanarVelocityThisFrame()
+    {
+        int frame = Time.frameCount;
+        if (_lastDirectionalSampleFrame == frame)
+            return _smoothedDirectionalVelocity;
+
+        _lastDirectionalSampleFrame = frame;
+        Vector3 currentPosition = transform.position;
+        _directionalVelocitySmoother.Sample(
+            currentPosition.x,
+            currentPosition.y,
+            currentPosition.z,
+            Time.deltaTime,
+            out float vx,
+            out float vz);
+        _smoothedDirectionalVelocity = new Vector3(vx, 0f, vz);
+        return _smoothedDirectionalVelocity;
+    }
+
     private void UpdateObservedLocomotionVisuals()
     {
         if (creatureAnimator == null)
             return;
 
-        Vector3 currentPosition = transform.position;
-        Vector3 worldVelocity = Vector3.zero;
-        if (_hasLastDirectionalPos && Time.deltaTime > 0.0001f)
-            worldVelocity = (currentPosition - _lastDirectionalPos) / Time.deltaTime;
-        _lastDirectionalPos = currentPosition;
-        _hasLastDirectionalPos = true;
-        worldVelocity.y = 0f;
-
+        Vector3 worldVelocity = SampleSmoothedPlanarVelocityThisFrame();
         float observedSpeed = worldVelocity.magnitude;
         bool moving = observedSpeed > DirectionalMoveDeadband;
         bool running = observedSpeed >= Mathf.Max(WalkSpeed + 0.25f, RunSpeed * 0.65f);
@@ -374,26 +386,30 @@ public abstract partial class BundyAIBase
         UpdateDirectionalLocomotionFromWorldVelocity(worldVelocity, allowDesiredVelocityFallback: false);
     }
 
-    // Stage 1: drive the "Speed" float into the Walk/Run states' Speed Multiplier so foot speed
-    // tracks the agent's real velocity. At steady state (velocity == target gait speed) this is
-    // ~1.0, i.e. identical to the previous fixed-rate playback; during acceleration, deceleration
-    // and cornering it scales the clip so the feet stop sliding/floating. Owner-only (the only
-    // caller); the NetworkAnimator replicates the float to remote clients.
+    // Drive the "Speed" float into the Walk/Run states' Speed Multiplier using exponentially
+    // smoothed planar speed guarded to step at most once per frame so multiple callers in one
+    // Update cannot double-step or pollute the smoother.
     private void UpdateLocomotionSpeedMultiplier(bool moving, bool running)
     {
         if (!UsesLocomotionSpeedMultiplier)
             return;
 
-        Vector3 v = agent != null ? agent.velocity : Vector3.zero;
-        float planarSpeed = new Vector3(v.x, 0f, v.z).magnitude;
-        if (moving && agent != null && planarSpeed <= DirectionalMoveDeadband)
+        float planarSpeed = 0f;
+        if (moving)
         {
-            Vector3 desired = agent.desiredVelocity;
-            desired.y = 0f;
-            if (desired.sqrMagnitude > v.sqrMagnitude)
-                planarSpeed = desired.magnitude;
+            Vector3 v = agent != null ? agent.velocity : Vector3.zero;
+            planarSpeed = new Vector3(v.x, 0f, v.z).magnitude;
+            if (agent != null && planarSpeed <= DirectionalMoveDeadband)
+            {
+                Vector3 desired = agent.desiredVelocity;
+                desired.y = 0f;
+                if (desired.sqrMagnitude > v.sqrMagnitude)
+                    planarSpeed = desired.magnitude;
+            }
         }
-        UpdateLocomotionSpeedMultiplierFromSpeed(moving, running, planarSpeed);
+
+        float smoothedSpeed = _planarSpeedSmoother.Sample(Time.frameCount, moving, planarSpeed, Time.deltaTime);
+        UpdateLocomotionSpeedMultiplierFromSpeed(moving, running, smoothedSpeed);
     }
 
     private void UpdateLocomotionSpeedMultiplierFromSpeed(bool moving, bool running, float planarSpeed)
@@ -448,30 +464,21 @@ public abstract partial class BundyAIBase
             ? new Vector3(agent.velocity.x, 0f, agent.velocity.z).magnitude
             : 0f;
         float target = (_lungeActive && !_finisherLungeActive && planarSpeed > 1.5f) ? 1f : 0f;
-        _lungeLayerWeight = Mathf.MoveTowards(_lungeLayerWeight, target, Time.deltaTime / 0.12f);
+        _lungeLayerWeight = BundyLocomotionSmoothing.StepLungeLayerWeight(
+            _lungeLayerWeight,
+            target,
+            Time.deltaTime);
         creatureAnimator.SetLayerWeight(_lungeLayerIndex, _lungeLayerWeight);
     }
 
-    // Stage 4: feed the directional blend tree with Bundy's planar velocity in his own local frame
-    // (right = MoveX, forward = MoveY). Because he faces his target, this plays the correct
-    // strafe/backpedal/diagonal clip while he keeps facing the player. Owner-driven; the
-    // NetworkAnimator replicates MoveX/MoveY to remote clients.
+    // Feed the directional blend tree with Bundy's exponentially smoothed planar velocity in his
+    // own local frame (right = MoveX, forward = MoveY). Resets cleanly on teleports and spawn.
     private void UpdateDirectionalLocomotion()
     {
         if (!UsesDirectionalLocomotion || creatureAnimator == null)
             return;
 
-        // Measure his ACTUAL world movement (position delta per frame). This is ground truth: it can never
-        // read zero while he's visibly moving, which is what made strafe/backpedal "glide" with no
-        // animation when we relied on agent.velocity / desiredVelocity (both stutter to ~0 during the
-        // frequently-repathed maneuvers). Snaps/teleports are absorbed by the MoveTowards smoothing below.
-        Vector3 currentPosition = transform.position;
-        Vector3 worldVelocity = Vector3.zero;
-        if (_hasLastDirectionalPos && Time.deltaTime > 0.0001f)
-            worldVelocity = (currentPosition - _lastDirectionalPos) / Time.deltaTime;
-        _lastDirectionalPos = currentPosition;
-        _hasLastDirectionalPos = true;
-        worldVelocity.y = 0f;
+        Vector3 worldVelocity = SampleSmoothedPlanarVelocityThisFrame();
         UpdateDirectionalLocomotionFromWorldVelocity(worldVelocity, allowDesiredVelocityFallback: true);
     }
 
@@ -517,33 +524,6 @@ public abstract partial class BundyAIBase
         _moveMag = new Vector2(_moveX, _moveY).magnitude;
         SetAnimatorFloat(BundyAnimatorParams.MoveXHash, BundyAnimatorParams.MoveX, _moveX);
         SetAnimatorFloat(BundyAnimatorParams.MoveYHash, BundyAnimatorParams.MoveY, _moveY);
-
-        LogDirectionalLocomotionSummary(actualSpeed);
-        LogDirectionalLocomotionDiag(magnitudeLocalVelocity.x, magnitudeLocalVelocity.z);
-    }
-
-    // C1.5: the default-verbosity 8-way heartbeat. The full DirLoco dump above is (Anim, 3) and was
-    // silent in the 2026-07-30 run, which left "did the blend tree actually run 8-way?" unanswerable
-    // — the entire visual judgement had to be thrown out when the persisted cfg turned out to have
-    // forward-lock on. One line every 2s while he is actually in directional locomotion is enough to
-    // read lock state and a non-forward blend from a default LogVerbosity=1 run.
-    private float _dirLocoSummaryNextAt;
-
-    private void LogDirectionalLocomotionSummary(float actualSpeed)
-    {
-        if (!ShouldLog(BundyLogCategory.Anim, 1) || Time.time < _dirLocoSummaryNextAt)
-            return;
-
-        if (!IsDirectionalLocomotionMotionState(_lastMotionState) || actualSpeed <= DirectionalMoveDeadband)
-            return;
-
-        _dirLocoSummaryNextAt = Time.time + 2f;
-        LogDiagnostic(
-            BundyLogCategory.Anim,
-            1,
-            $"[BundyDirLoco] lock={LockDirectionalLocomotionToForward}, " +
-            $"motion={(_lastMotionState == BundyAnimatorParams.MotionRun ? "Run" : "Walk")}, " +
-            $"blend=({_moveX:F2}, {_moveY:F2}), speed={actualSpeed:F2}");
     }
 
     private void UpdateObservedVelocityIdleDemotion(float observedSpeed, bool allowDemotion)
@@ -651,56 +631,5 @@ public abstract partial class BundyAIBase
         return new Vector2(
             value.x * cos + value.y * sin,
             -value.x * sin + value.y * cos);
-    }
-
-    // Throttled instrumentation — fires every 0.15s.
-    // Answers: which state is active, are MoveX/MoveY actually arriving, real speed, clips playing.
-    //
-    // (Anim, 3). At 0.15s this is the single loudest emitter Bundy has — 4,095 lines in run 7, 14% of
-    // the whole log — and it was reaching Debug.Log directly, so LogVerbosity and LogAnim had no effect
-    // on it whatsoever. Verbosity 3 is "everything, i.e. the pre-Job-1 behaviour", which is exactly the
-    // tier a per-frame blend-tree dump belongs in.
-    private void LogDirectionalLocomotionDiag(float rawX, float rawZ)
-    {
-        if (!ShouldLog(BundyLogCategory.Anim, 3) || Time.time < _dirLocoLogNextAt) return;
-        _dirLocoLogNextAt = Time.time + 0.15f;
-
-        AnimatorStateInfo si = creatureAnimator.GetCurrentAnimatorStateInfo(0);
-        bool inTransition = creatureAnimator.IsInTransition(0);
-
-        string stateName;
-        if (si.IsName("Idle")) stateName = "Idle";
-        else if (si.IsName("Locomotion")) stateName = "Locomotion";
-        else stateName = $"hash:{si.fullPathHash}";
-
-        AnimatorClipInfo[] clips = creatureAnimator.GetCurrentAnimatorClipInfo(0);
-        string clipStr;
-        if (clips.Length == 0)
-        {
-            clipStr = "none";
-        }
-        else
-        {
-            var sb = new System.Text.StringBuilder();
-            foreach (AnimatorClipInfo c in clips)
-            {
-                if (sb.Length > 0) sb.Append(", ");
-                sb.Append(c.clip != null ? c.clip.name : "?");
-                sb.Append(':');
-                sb.Append(c.weight.ToString("F2"));
-            }
-            clipStr = sb.ToString();
-        }
-
-        float animMoveX = creatureAnimator.GetFloat(BundyAnimatorParams.MoveX);
-        float animMoveY = creatureAnimator.GetFloat(BundyAnimatorParams.MoveY);
-        float realSpeed = new Vector2(rawX, rawZ).magnitude;
-
-        // #716 F3: Bundy writer instead of UnityEngine.Debug (same [VariantName] prefix).
-        WriteInfoLine(
-            $"DirLoco | state={stateName} inTransition={inTransition} | " +
-            $"set=({_moveX:F3},{_moveY:F3}) anim=({animMoveX:F3},{animMoveY:F3}) | " +
-            $"rawVel=({rawX:F3},{rawZ:F3}) speed={realSpeed:F3} | " +
-            $"animSpeed={creatureAnimator.speed:F2} clips=[{clipStr}]");
     }
 }

@@ -27,7 +27,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private static readonly RaycastHit[] Hits = new RaycastHit[64];
         internal static Vector3 Heading(Quaternion rotation) => Vector3.ProjectOnPlane(rotation * Vector3.back, Vector3.up).normalized;
         internal static Vector3 Top(Vector3 landing, float altitude) => landing + Vector3.up * altitude;
-        /// <summary>The leg's far end: where the inbound starts, the departure ends and a hover ship waits offsite.</summary>
+        /// <summary>The leg's far end: where the inbound starts, the hover station leave ends and a hover ship waits offsite.</summary>
         internal static Vector3 Entry(Vector3 landing, Quaternion rotation, float altitude) => Top(landing, altitude) + Heading(rotation) * Metres;
         /// <summary>The hull at inbound share <paramref name="t"/>: 0 is <see cref="Entry"/>, 1 is the pose. An outbound flight reads 1 - t.</summary>
         internal static Vector3 Point(Vector3 landing, Quaternion rotation, float altitude, float t)
@@ -37,6 +37,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 ? Vector3.Lerp(Entry(landing, rotation, altitude), top, Mathf.SmoothStep(0, 1, t / LegShare))
                 : Vector3.Lerp(top, landing, Mathf.SmoothStep(0, 1, (t - LegShare) / (1f - LegShare)));
         }
+        // #1702 S8 (D3): a ground departure spools on the pad for its first DepartureSpool, then flies the corridor in
+        // reverse over the rest: up the column, then out along the leg. It is gone at the top of the climb (HideShare, the
+        // column's end): every peer hides the hull from the replicated instant the departure reaches DepartureHideFraction,
+        // and the host retires it once its own flight has climbed there (DepartureDone), so the leg is never flown in sight.
+        internal const float DepartureSpool = .2f, HideShare = LegShare;
+        internal const float DepartureHideFraction = DepartureSpool + (1f - DepartureSpool) * (1f - HideShare);
+        /// <summary>The inbound share a ground departure flies at <paramref name="fraction"/> of its duration: 1 (the pad) through the spool, 0 (<see cref="Entry"/>) at the end.</summary>
+        internal static float DepartureShare(float fraction) => 1f - Mathf.Clamp01((fraction - DepartureSpool) / (1f - DepartureSpool));
+        /// <summary>The departure is done - the host despawns the hull - once its flight has reached the top of the climb, never before.</summary>
+        internal static bool DepartureDone(float fraction) => DepartureShare(fraction) <= HideShare;
         /// <summary>
         /// The full-hull sweep and the altitude it proved: the column once to the ceiling, then the leg
         /// with the whole envelope, gear included, at each rung the column reaches, lowest first.

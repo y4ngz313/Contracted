@@ -1,7 +1,10 @@
+using System.Collections.Generic;
 using BepInEx.Configuration;
 using UnityEngine;
+using Y4NGZCompany.Contracts.Payload;
 using Y4NGZCompany.Core;
 using Y4NGZCompany.Escalations.BlacksiteRetrieval;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
@@ -17,11 +20,12 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal BlackoutBalanceConfig(ConfigFile config)
         {
+            // B1-F16: differentiate Tier S from Tier A (4 breakers max and faster ambient surge cadence).
             _breakers = RiskTierTable.BindInt(config, ContractedConfigSections.BlackoutAudit,
-                "Breakers Required By Risk", "C=1, B=2, A=3, S=3", 1, 3,
+                "Breakers Required By Risk", "C=1, B=2, A=3, S=4", 1, 4,
                 "Host only. Breaker boxes that must be switched to complete the audit.");
             _flicker = RiskTierTable.BindInt(config, ContractedConfigSections.BlackoutAudit,
-                "Ambient Flicker Interval Seconds By Risk", "C=30, B=45, A=60, S=60", 20, 180,
+                "Ambient Flicker Interval Seconds By Risk", "C=30, B=45, A=55, S=40", 20, 180,
                 "Host only. Seconds between ambient blackout flickers.");
         }
 
@@ -48,40 +52,46 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             _drones = RiskTierTable.BindInt(config, ContractedConfigSections.Survey,
                 "Drones Required By Risk", "C=1, B=2, A=3, S=4", 1, 8,
-                "Host only. Survey beacons that must be deployed to complete the contract.");
+                "Host only. Maximum survey sites. Fewer reachable rooms reduce the number of beacons delivered and required.");
         }
 
         internal int DroneCount(char risk) => _drones.For(risk);
     }
 
+    internal sealed class PestControlBalanceConfig
+    {
+        private readonly RiskTierTable<int> _captures;
+
+        internal PestControlBalanceConfig(ConfigFile config)
+        {
+            _captures = RiskTierTable.BindInt(config, ContractedConfigSections.PestControl,
+                "Captures Required By Risk", "D=1, C=1, B=2, A=3, S=4", 1, 8,
+                "Host only. Monsters the containment cage must catch to complete the contract. One cage drop that catches several monsters counts each.");
+        }
+
+        internal int CaptureCount(char risk) => _captures.For(risk);
+    }
+
     internal sealed class ShadowRaidBalanceConfig
     {
+        private const string DefaultContainerLoot = "C=Gold bar|1|1, B=Gold bar|1|1, A=Gold bar|1|1, S=Gold bar|1|1";
+
         private readonly RiskTierTable<float> _drillDuration;
-        private readonly RiskTierTable<int> _containers;
 
         internal ShadowRaidBalanceConfig(ConfigFile config)
         {
             _drillDuration = RiskTierTable.BindFloat(config, ContractedConfigSections.ShadowRaid,
-                "Drill Duration Seconds By Risk", "C=60, B=90, A=120, S=180", 5f, 300f,
-                "Host only. Seconds the breach drill runs on a container.");
-            _containers = RiskTierTable.BindInt(config, ContractedConfigSections.ShadowRaid,
-                "Containers By Risk", "C=1, B=2, A=2, S=3", 1, 8,
-                "Host only. Shipping containers placed for the raid.");
+                "Drill Duration Seconds By Risk", ShadowRaid.ShadowRaidRules.DrillDefaults, 5f, 300f,
+                "Host only. Seconds the breach drill runs on the objective container.");
+
+            // Keep old serialized values intact for rollback. No decoy table is parsed or rolled.
+            const string retired = "Inactive. Shadow Raid now has one objective container. Retained for rollback.";
+            config.Bind(ContractedConfigSections.ShadowRaid, "Containers By Risk", "C=1, B=2, A=2, S=3", retired);
+            config.Bind(ContractedConfigSections.ShadowRaid, "Container Loot By Risk", DefaultContainerLoot, retired);
+            config.Bind(ContractedConfigSections.ShadowRaid, "Container Hoarding Bug Chance By Risk", "C=0, B=10, A=15, S=25", retired);
         }
 
-        internal RiskConfig ForRisk(char risk) => new RiskConfig(this, risk);
-
-        internal sealed class RiskConfig
-        {
-            internal readonly DerivedSetting<float> DrillDurationSeconds;
-            internal readonly DerivedSetting<int> ContainerCount;
-
-            internal RiskConfig(ShadowRaidBalanceConfig owner, char risk)
-            {
-                DrillDurationSeconds = owner._drillDuration.View(risk);
-                ContainerCount = owner._containers.View(risk);
-            }
-        }
+        internal float DrillDuration(char risk) => _drillDuration.For(risk);
     }
 
     internal sealed class PayloadBalanceConfig
@@ -103,17 +113,17 @@ namespace Y4NGZCompany.Contracts._Shared
                 new ConfigDescription(
                     "Host only. Scrap value awarded after successful delivery.",
                     new AcceptableValueRange<int>(0, 5000)));
-            _pushSpeedMultiplier = config.Bind(ContractedConfigSections.Payload, "Push Speed Multiplier", 0.45f,
+            _pushSpeedMultiplier = config.Bind(ContractedConfigSections.Payload, "Push Speed Multiplier", PayloadCartMotionMath.DefaultPushSpeedMultiplier,
                 new ConfigDescription(
-                    "Host cart speed multiplier relative to a 4.6 m/s walking reference.",
+                    "Host drives cart speed; clients read this locally for push-walk animation cadence. Multiplier relative to a 4.6 m/s walking reference.",
                     new AcceptableValueRange<float>(0.1f, 1f)));
-            _reverseInputMultiplier = config.Bind(ContractedConfigSections.Payload, "Reverse Input Multiplier", 0.6f,
+            _reverseInputMultiplier = config.Bind(ContractedConfigSections.Payload, "Reverse Input Multiplier", PayloadCartMotionMath.DefaultReverseInputMultiplier,
                 new ConfigDescription(
-                    "Additional speed multiplier while backing the cart up.",
+                    "Host only. Additional speed multiplier while backing the cart up.",
                     new AcceptableValueRange<float>(0.1f, 1f)));
-            _uphillMinimumSpeedMultiplier = config.Bind(ContractedConfigSections.Payload, "Uphill Minimum Speed Multiplier", 0.55f,
+            _uphillMinimumSpeedMultiplier = config.Bind(ContractedConfigSections.Payload, "Uphill Minimum Speed Multiplier", PayloadCartMotionMath.DefaultUphillMinimumSpeedMultiplier,
                 new ConfigDescription(
-                    "Lowest speed multiplier reached on steep climbs.",
+                    "Host only. Lowest speed multiplier reached on steep climbs.",
                     new AcceptableValueRange<float>(0.1f, 1f)));
         }
 
@@ -158,6 +168,8 @@ namespace Y4NGZCompany.Contracts._Shared
         internal readonly FixedSetting<float> EnemyStrikeRangeMeters = FixedSetting.Of(3.2f);
         internal readonly FixedSetting<float> EnemyStrikeCooldownSeconds = FixedSetting.Of(8f);
 
+        internal readonly ConfigEntry<float> BurnSecondsPerScrapValue;
+        internal readonly ConfigEntry<float> SlagIngotReturnRatio;
         internal readonly ConfigEntry<float> RepairHoldSeconds;
         internal readonly ConfigEntry<float> MalfunctionIntervalMinSeconds;
         internal readonly ConfigEntry<float> MalfunctionIntervalMaxSeconds;
@@ -165,9 +177,18 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal WasteDisposalBalanceConfig(ConfigFile config)
         {
+            BurnSecondsPerScrapValue = config.Bind(ContractedConfigSections.WasteDisposal, "Burn Seconds Per Scrap Value", 0.6f,
+                new ConfigDescription(
+                    "Host only. Burn duration is committed scrap value multiplied by this rate. The cycle takes at most 60 seconds of active burning. Non-finite or non-positive rates use 0.6.",
+                    new AcceptableValueRange<float>(0.05f, 5f)));
+            SlagIngotReturnRatio = config.Bind(ContractedConfigSections.WasteDisposal, "Slag Ingot Value Return Ratio",
+                WasteDisposal.WasteDisposalIncineratorRules.DefaultSlagIngotReturnRatio,
+                new ConfigDescription(
+                    "Host only. Fraction of burned scrap value returned as the sellable Fused Slag Ingot (default 0.70 = 70% return).",
+                    new AcceptableValueRange<float>(0.1f, 1.0f)));
             RepairHoldSeconds = config.Bind(ContractedConfigSections.WasteDisposal, "Repair Hold Seconds", 4f,
                 new ConfigDescription(
-                    "Seconds a player must hold interact to repair a malfunctioned burn cycle.",
+                    "Host only. Seconds a player must hold interact to repair a malfunctioned burn cycle (replicated to clients).",
                     new AcceptableValueRange<float>(0.5f, 15f)));
             MalfunctionIntervalMinSeconds = config.Bind(ContractedConfigSections.WasteDisposal, "Malfunction Interval Min Seconds", 24f,
                 new ConfigDescription(
@@ -200,9 +221,6 @@ namespace Y4NGZCompany.Contracts._Shared
 
     internal sealed class WhistleblowerBalanceConfig
     {
-        // Diagnostics-only primitive placeholder, retired from the config surface (#694).
-        internal readonly FixedSetting<bool> UseFallbackVisual = FixedSetting.Of(false);
-        internal readonly ConfigEntry<bool> UseVanillaFriendlyModel;
         internal readonly ConfigEntry<bool> RoamWhileHiding;
         internal readonly ConfigEntry<int> FleeDistanceTiles;
         private readonly RiskTierTable<int> _health;
@@ -236,25 +254,18 @@ namespace Y4NGZCompany.Contracts._Shared
 
         internal WhistleblowerBalanceConfig(ConfigFile config)
         {
-            UseVanillaFriendlyModel = config.Bind(ContractedConfigSections.Whistleblower, "Use Vanilla-Friendly Model", true,
-                "Swap the Whistleblower to a Lethal Company scavenger-based model so it reads as a " +
-                "vanilla asset. Requires a lgucontracts.bundle version that contains the " +
-                "WhistleblowerRuntimeVisualVanilla prefab; older bundles fall back to the default model.");
             RoamWhileHiding = config.Bind(ContractedConfigSections.Whistleblower, "Roam While Hiding", true,
-                "Host only. Before he is discovered the Whistleblower wanders the facility like a " +
-                "vanilla enemy instead of standing where he spawned. He still stops and fights when " +
-                "a player gets line of sight on him.");
+                "Host only. The witness can wander before discovery. When spotted he tries a short retreat " +
+                "if room and risk allow. A cornered witness can be secured with a two-second hold.");
             FleeDistanceTiles = config.Bind(ContractedConfigSections.Whistleblower, "Flee Distance Tiles",
                 5,
                 new ConfigDescription(
-                    "Host only. How many facility tiles (rooms and corridors) the Whistleblower runs " +
-                    "through before he hides again after an escape. Counted over the generated " +
-                    "dungeon's tile graph; when that graph is unavailable an equivalent path " +
-                    "distance is used instead.",
+                    "Host only. Preferred distance for a hit-driven escape, in rooms and corridors. " +
+                    "The witness has eight seconds to flee. Ordinary retreats use a short local path.",
                     new AcceptableValueRange<int>(2, 12)));
             _health = RiskTierTable.BindInt(config, ContractedConfigSections.Whistleblower,
                 "Health By Risk", "C=20, B=28, A=36, S=45", 1, 200,
-                "Host only. Whistleblower hit points. Vanilla weapon force is applied directly.");
+                "Host only. Witness hit points. Vanilla weapon force is applied directly.");
 
             // #966 S14 U4.
             BlacksiteEscortEnabled = config.Bind(ContractedConfigSections.Whistleblower,
@@ -274,10 +285,9 @@ namespace Y4NGZCompany.Contracts._Shared
         /// <summary>
         /// #966 S14 U4. Copies the custody keys onto <see cref="BlacksiteCustodySettings"/>
         /// and keeps them there when a value is edited in a live session. Called from the
-        /// bootstrap immediately after construction, the same way
-        /// <c>SurveyHeldPoseTuning.Bind</c> is, rather than from the constructor: a config schema
-        /// in this file binds keys and nothing else, and the runtime statics it feeds live in a
-        /// different subsystem.
+        /// bootstrap immediately after construction rather than from the constructor: a config
+        /// schema in this file binds keys and nothing else, and the runtime statics it feeds
+        /// live in a different subsystem.
         /// </summary>
         internal void ApplyCustodySettings()
         {

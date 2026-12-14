@@ -6,11 +6,12 @@ using System.Runtime.CompilerServices;
 using Dawn;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Interop;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
-    /// #1219 H3. A <c>contractlist</c> terminal keyword that lists every routable, visible
+    /// A <c>contractlist</c> terminal keyword that lists every routable, visible
     /// moon with its full contract name. It reads <c>StartOfRound.levels</c>, DawnLib's moon
     /// registry and the assignment snapshot directly, so it works whatever renders the moon
     /// catalogue (vanilla, LLL, Moons Plus on or off, any page or filter).
@@ -19,7 +20,7 @@ namespace Y4NGZCompany.Contracts._Shared
     /// OpenLib/TerminalStuff keyword, or an Interactive Terminal API application, keeps it.
     /// The plural <c>contracts</c> is Lategame Upgrades' application; while LGU's contract
     /// shop is suppressed, <see cref="MoonContractLguTerminalTakeover"/> routes it to the same
-    /// page (#1219 H2). The page text is rebuilt on every load, so a later orbit, reroll or
+    /// page. The page text is rebuilt on every load, so a later orbit, reroll or
     /// host snapshot shows up the next time the command is typed.</para>
     /// </summary>
     internal static class MoonContractsTerminalCommand
@@ -173,11 +174,12 @@ namespace Y4NGZCompany.Contracts._Shared
                 var rows = new List<MoonContractCommandRow>(levels.Count);
                 for (int i = 0; i < levels.Count; i++)
                 {
-                    string contract = MoonContractState.GetDisplayNameForLevel(levels[i]);
-                    // The literal "None" marks the Company building and other levels that
-                    // never carry a contract; the catalogue labels skip them the same way.
-                    if (string.Equals(contract, "None", StringComparison.Ordinal))
+                    // A moon that never takes a contract (the host's verdict) and has no
+                    // assignment is left out; the catalogue shows it as "-" instead.
+                    if (MoonContractState.PresentsNoContract(levels[i]))
                         continue;
+
+                    string contract = MoonContractState.GetDisplayNameForLevel(levels[i]);
 
                     string name = numberless[i];
                     // Two moon packs can share a catalogue name. The level itself is the
@@ -307,9 +309,7 @@ namespace Y4NGZCompany.Contracts._Shared
             if (_lll != LevelLoaderBinding.Unresolved)
                 return _lll;
 
-            Type manager = AppDomain.CurrentDomain.GetAssemblies()
-                .Select(assembly => assembly.GetType("LethalLevelLoader.LevelManager", throwOnError: false))
-                .FirstOrDefault(type => type != null);
+            Type manager = TypeLookup.Find("LethalLevelLoader.LevelManager");
             if (manager == null)
                 return _lll = LevelLoaderBinding.Absent;
 

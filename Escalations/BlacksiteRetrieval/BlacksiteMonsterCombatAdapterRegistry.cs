@@ -79,11 +79,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
             state.Soldier = soldier;
             state.ForcedUntil = Mathf.Max(state.ForcedUntil, Time.time + Mathf.Max(0.5f, seconds));
-            if (BlacksiteDiagnostics.Enabled)
+            if (BlacksiteDiagnostics.Enabled
+                && BlacksiteDiagnostics.AllowRateLimited($"adapter.force.{enemy.GetInstanceID()}.{soldier.MemberIndex}", 2f)
+                && BlacksiteDiagnostics.AllowLine())
             {
-                BlacksiteDiagnostics.LogRateLimited(
-                    $"adapter.force.{enemy.GetInstanceID()}.{soldier.MemberIndex}",
-                    2f,
+                BlacksiteDiagnostics.Log(
                     "MonsterAdapter",
                     $"forced acquire enemy={DescribeEnemy(enemy)}, soldier={soldier.MemberIndex}, duration={seconds:0.0}s.");
             }
@@ -217,6 +217,21 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     BlacksiteKiwiThreatPatches.ReleaseDeadThreat(enemy, soldier);
                     ReleaseTarget(enemy, "soldier unavailable");
                 }
+        }
+
+        /// <summary>
+        /// Y4NGZMonsters#346 (host): a modded predator took this member. Every target naming him is dropped
+        /// now, and <see cref="CanUseSoldier"/> refuses him to every acquisition and contact while he is held.
+        /// </summary>
+        internal static void NotifySoldierHeld(BlacksiteSoldierAI soldier)
+        {
+            if (!IsServerAuthority() || Targets.Count == 0) return;
+            EnemyScratch.Clear();
+            foreach (var pair in Targets)
+                if (pair.Value.Soldier == soldier) EnemyScratch.Add(pair.Key);
+            for (int i = 0; i < EnemyScratch.Count; i++)
+                ReleaseTarget(EnemyScratch[i], "soldier held by a predator");
+            EnemyScratch.Clear();
         }
 
         private static void UpdateActiveTargets(float now)
@@ -390,10 +405,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 && enemy.gameObject.activeInHierarchy;
         }
 
+        // Y4NGZMonsters#346: a member a modded predator holds is nobody's to acquire, keep or hit.
         private static bool CanUseSoldier(BlacksiteSoldierAI soldier)
         {
             return soldier != null
                 && soldier.isActiveAndEnabled && !soldier.isEnemyDead && !soldier.ReplicatedDead && !soldier.HasBoardedShip
+                && !soldier.PredatorHeld
                 && soldier.gameObject != null
                 && soldier.gameObject.activeInHierarchy;
         }

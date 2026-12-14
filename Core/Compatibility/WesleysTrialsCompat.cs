@@ -5,8 +5,11 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using BepInEx.Bootstrap;
 using HarmonyLib;
+using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Core.Compatibility
 {
@@ -20,10 +23,10 @@ namespace Y4NGZCompany.Core.Compatibility
     /// <item><c>TriggerCounter</c>: an "(n/m)" counter; <c>TriggeredAmount</c> is raised by its own
     /// server RPC, so the host's value is the count every peer's hover tip shows.</item>
     /// </list>
-    /// No compile-time reference, nothing written, no method invoked. A failure logs one warning and
-    /// stands down only what failed: without the marker type there are no marker trials; without
-    /// the counter members no counter probe resolves, which drops every trial with a counter step to
-    /// reveal plus completion (0/1).
+    /// No compile-time reference or Wesley state writes. Reflected network-lifecycle postfixes
+    /// maintain a local marker registry. A failure logs one warning and stands down only what
+    /// failed: without the marker type there are no marker trials; without the counter members no
+    /// counter probe resolves, which drops every trial with a counter step to reveal plus completion (0/1).
     /// </summary>
     internal static class WesleysTrialsCompat
     {
@@ -35,6 +38,12 @@ namespace Y4NGZCompany.Core.Compatibility
         private static bool _resolved;
         private static bool _usable;
         private static bool _countersUsable;
+        private static bool _lifecyclePatchesApplied;
+        private static bool _tracksSpawns;
+        private static bool _seeded;
+        private static bool _fallbackRefreshed;
+        private static readonly List<Component> LiveTrialObjects = new List<Component>(32);
+        private static readonly List<Component> SeedScratch = new List<Component>(32);
 
         private static Type _trialObjectType;
         private static Type _counterType;
@@ -52,28 +61,135 @@ namespace Y4NGZCompany.Core.Compatibility
             }
         }
 
-        /// <summary>Every live <c>TrialObject</c>, into <paramref name="results"/>. A scene search:
-        /// callers bound how often they ask.</summary>
+        internal static void ResetSessionState()
+        {
+            LiveTrialObjects.Clear();
+            SeedScratch.Clear();
+            _seeded = false;
+            _fallbackRefreshed = false;
+            if (_resolved && _trialObjectType != null)
+            {
+                _usable = true;
+                _countersUsable = _counterType != null && _counterAmount != null && _counterEntries != null;
+            }
+        }
+
+        /// <summary>Observe only overrides declared by TrialObject, never NetworkBehaviour itself; also
+        /// installs the interior side objective's RPC attribution patches, which only exist to be in
+        /// place before the first Wesley RPC.</summary>
+        internal static void ApplyLifecyclePatches(Harmony harmony)
+        {
+            WesleysInteriorToolsCompat.InstallAttributionIfLoaded();
+            if (_lifecyclePatchesApplied || harmony == null || !IsUsable)
+                return;
+
+            _lifecyclePatchesApplied = true;
+            _tracksSpawns = TryPatchLifecycle(harmony, "OnNetworkSpawn", nameof(OnNetworkSpawn_Postfix));
+            TryPatchLifecycle(harmony, "OnNetworkDespawn", nameof(OnNetworkDespawn_Postfix));
+        }
+
+        private static bool TryPatchLifecycle(Harmony harmony, string method, string postfixName)
+        {
+            try
+            {
+                const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public
+                    | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                MethodInfo target = _trialObjectType.GetMethod(method, DeclaredInstance, null, Type.EmptyTypes, null);
+                if (target == null)
+                    return false;
+
+                harmony.Patch(target, postfix: new HarmonyMethod(AccessTools.Method(typeof(WesleysTrialsCompat), postfixName)));
+                return true;
+            }
+            catch (Exception e)
+            {
+                ContractsBootstrap.Log?.LogWarning($"{LogPrefix} Could not patch TrialObject.{method}: {e.Message}");
+                return false;
+            }
+        }
+
+        private static void OnNetworkSpawn_Postfix(Component __instance)
+        {
+            if (__instance != null && !LiveTrialObjects.Contains(__instance))
+                LiveTrialObjects.Add(__instance);
+            // #1702: also the fallback scene seed's path, so a missing spawn patch still claims each marker.
+            WesleyPropReservations.OnTrialObjectSpawned(__instance);
+        }
+
+        private static void OnNetworkDespawn_Postfix(Component __instance)
+        {
+            LiveTrialObjects.Remove(__instance);
+            WesleyPropReservations.OnTrialObjectDespawned(__instance);
+        }
+
+        internal static void ResetRunState()
+        {
+            LiveTrialObjects.Clear();
+            _seeded = false;
+            _fallbackRefreshed = false;
+        }
+
+        /// <summary>Active, live markers from the round registry into the reused buffer. Seed once;
+        /// without a spawn hook, allow one extra scene refresh on a missing/degraded trial retry.</summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        internal static void FindTrialObjects(List<Component> results)
+        internal static void FindTrialObjects(List<Component> results, bool allowFallbackRefresh)
         {
             results.Clear();
             if (!IsUsable)
                 return;
 
+            if (!_seeded)
+            {
+                _seeded = true;
+                using var timing = new MoonContractTimingScope("SideObjective.Trial.Seed");
+                RefreshTrialObjects();
+            }
+            else if (allowFallbackRefresh && !_tracksSpawns && !_fallbackRefreshed)
+            {
+                _fallbackRefreshed = true;
+                using var timing = new MoonContractTimingScope("SideObjective.Trial.Refresh");
+                RefreshTrialObjects();
+            }
+
+            int liveCount = 0;
+            for (int i = 0; i < LiveTrialObjects.Count; i++)
+            {
+                Component marker = LiveTrialObjects[i];
+                if (marker == null)
+                    continue;
+
+                LiveTrialObjects[liveCount++] = marker;
+                // Report only active markers but retain inactive ones:
+                // activating a spawned object does not fire OnNetworkSpawn again.
+                if (marker.gameObject.activeInHierarchy)
+                    results.Add(marker);
+            }
+
+            if (liveCount < LiveTrialObjects.Count)
+                LiveTrialObjects.RemoveRange(liveCount, LiveTrialObjects.Count - liveCount);
+        }
+
+        /// <summary>Claims the markers spawned before the lifecycle patch could see them. TrialObject is a
+        /// NetworkBehaviour, so a marker that is not among the spawned network objects never ran its
+        /// spawn and is inert.</summary>
+        private static void RefreshTrialObjects()
+        {
             try
             {
-                UnityEngine.Object[] found = UnityEngine.Object.FindObjectsOfType(_trialObjectType);
-                for (int i = 0; i < found.Length; i++)
-                {
-                    if (found[i] is Component component && component != null)
-                        results.Add(component);
-                }
+                using (new MoonContractTimingScope("SideObjective.Trial.SpawnedWalk"))
+                    SpawnedNetworkSearch.FindAll(_trialObjectType, SeedScratch);
+                for (int i = 0; i < SeedScratch.Count; i++)
+                    OnNetworkSpawn_Postfix(SeedScratch[i]);
             }
             catch (Exception e)
             {
                 _usable = false;
+                LiveTrialObjects.Clear();
                 ContractsBootstrap.Log?.LogWarning($"{LogPrefix} Finding trial objects failed; trials stand down for this session: {e.GetType().Name}: {e.Message}");
+            }
+            finally
+            {
+                SeedScratch.Clear();
             }
         }
 
@@ -126,7 +242,7 @@ namespace Y4NGZCompany.Core.Compatibility
                 const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
                 _trialObjectType = assembly.GetType(TrialObjectTypeName, throwOnError: false);
-                if (_trialObjectType == null || !typeof(Component).IsAssignableFrom(_trialObjectType))
+                if (_trialObjectType == null || !typeof(NetworkBehaviour).IsAssignableFrom(_trialObjectType))
                 {
                     missing.Add(TrialObjectTypeName);
                     _trialObjectType = null;

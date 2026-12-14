@@ -5,6 +5,7 @@ using UnityEngine.Rendering.HighDefinition;
 using UnityEngine.UI;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.Fonts;
 namespace Y4NGZCompany.Contracts.ShadowRaid
 {
     // Drives the drill's physical screen mesh by rendering a countdown UI to a RenderTexture and pushing
@@ -92,8 +93,13 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
                     _countdownText.text = text ?? string.Empty;
                 if (_barFill != null)
                     _barFill.anchorMax = new Vector2(Mathf.Clamp01(progress01), 1f);
-                RenderNow();
-                _contentDirty = false;
+                // A15-F5: skip expensive HDRP Camera.Render() when the screen is off-screen and far away;
+                // keep _contentDirty true so the first frame back in view renders immediately.
+                if (IsScreenVisibleOrNear())
+                {
+                    RenderNow();
+                    _contentDirty = false;
+                }
             }
 
             // Brief CRT-style power-on flicker, then steady.
@@ -131,13 +137,24 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             _rigBuilt = false;
         }
 
+        private bool IsScreenVisibleOrNear()
+        {
+            if (_screenRenderer == null)
+                return false;
+            if (_screenRenderer.isVisible)
+                return true;
+            var local = GameNetworkManager.Instance?.localPlayerController;
+            if (local == null)
+                return true;
+            return (_screenRenderer.transform.position - local.transform.position).sqrMagnitude <= 28f * 28f;
+        }
+
         private void EnsureMaterialBound()
         {
             if (_materialBound)
                 return;
 
-            BuildRig();
-
+            // A4->A15: lazy-create the HDRP camera/RenderTexture only when powered on, not on unmounted idle drills.
             if (_screenRenderer == null || _materialIndex < 0)
             {
                 _materialBound = true;
@@ -303,7 +320,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             // Manually driven (enabled = false, rendered via explicit Camera.Render()
             // calls). Under HDRP a camera without HDAdditionalCameraData cannot resolve
             // into its assigned RenderTexture and instead stomps the backbuffer with its
-            // clear color. Mirrors ShipTurretController.Core.cs's manual-camera pattern.
+            // clear color.
             HDAdditionalCameraData hdrp = cameraGo.AddComponent<HDAdditionalCameraData>();
             hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
             hdrp.backgroundColorHDR = _camera.backgroundColor;
@@ -391,6 +408,14 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         {
             try
             {
+                // #1614: prefer the game's true distance-field 3270 font to the clock's bitmap one, which
+                // stays the fallback. Either way the text draws with the font's own default material.
+                if (VanillaFonts.TryGetHud3270Sdf(out TMP_FontAsset sdf))
+                {
+                    tmp.font = sdf;
+                    return;
+                }
+
                 if (HUDManager.Instance != null && HUDManager.Instance.clockNumber != null && HUDManager.Instance.clockNumber.font != null)
                 {
                     tmp.font = HUDManager.Instance.clockNumber.font;

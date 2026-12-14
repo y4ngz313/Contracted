@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // One sliced search shared by runtime and extracted-moon checks. Hull centres need physical
@@ -15,6 +16,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     // no foot exists on the connected outside navmesh.
     internal sealed class BlacksiteLandingSearch
     {
+        // #1788 S2: bumped whenever any acceptance rule of this search changes. The landing placement cache's
+        // file header carries it, so a landing proven under an older rule is a miss, never re-proved under a newer one.
+        internal const int LandingPolicyVersion = 1;
         private readonly Vector3 _main, _ship;
         // #874 plan B: the job's one entrance approach, resolved before this search exists. Every
         // pose's route ends at it; when it is unresolved the search is complete before its first
@@ -70,6 +74,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private BlacksiteLandingAccess _poseAccess;
         // The nearest foot whose whole chain completed obstructed, sealed if no foot completes clear.
         private (Vector3 origin, Quaternion rotation, BlacksiteLandingAccess access, Vector3 exit, Vector3[] egress, string detail, BlacksiteLandingApproach route)? _lastResort;
+        private int _lastResortFoot; // #1513: its place in the flood's walking order, for the bound line
+        // #1788 S2: the cached landing a probe re-proves (null for a search), and how a seal was reached: the
+        // dequeued flood foot (before the Foot step settles it on navigation), the pose index the routed hover foot
+        // flies and the first hull-clear one it kept, the kept obstructed foot's candidate, and whether the placed
+        // ground pose is the banked one. A probe's hover poses run from _poseStart up to _poseEnd.
+        private readonly BlacksiteLandingCacheEntry _probe;
+        private Vector3 _floodFoot;
+        private int _routedPose, _keptPose, _poseStart, _poseEnd = PoseHeights.Length * PoseYaws;
+        private BlacksiteLandingCandidate _lastResortCandidate;
+        private bool _banked;
         private Vector3[] _egress; // the plan's: ground's proven fan, hover's best effort
         private Vector3 _origin, _exit;
         private Quaternion _rotation;
@@ -97,6 +111,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // Step and its leg are reported (maxStepMs=/longestStep=); the loop cannot yield inside
         // one, so a leg's cost is the floor under any slice budget.
         internal enum StepKind : byte { None, Gather, Sort, RoutePath, RouteSample, Egress, Ladder, Deck, Placement, PlacementBank, Boarding, Frontier, Foot, StepOff, Pose }
+        private static readonly string[] StepTimingNames =
+        {
+            "Blacksite.Landing.Step.None", "Blacksite.Landing.Step.Gather", "Blacksite.Landing.Step.Sort",
+            "Blacksite.Landing.Step.RoutePath", "Blacksite.Landing.Step.RouteSample", "Blacksite.Landing.Step.Egress",
+            "Blacksite.Landing.Step.Ladder", "Blacksite.Landing.Step.Deck", "Blacksite.Landing.Step.Placement",
+            "Blacksite.Landing.Step.PlacementBank", "Blacksite.Landing.Step.Boarding", "Blacksite.Landing.Step.Frontier",
+            "Blacksite.Landing.Step.Foot", "Blacksite.Landing.Step.StepOff", "Blacksite.Landing.Step.Pose",
+        };
         internal double MaxStepMilliseconds { get; private set; }
         internal StepKind LongestStep { get; private set; }
         private StepKind _stepKind;
@@ -114,13 +136,29 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // #1293 P2: when hover took over, the ground phase's work (nominal s) and the sites it never tried (0 = all tried).
         internal float GroundWorkSeconds => _groundWork < 0 ? float.NaN : (float)(_groundWork / GroundWorkPerSecond);
         internal int GroundSitesLeft { get; private set; }
-        /// <summary>The reason a completed search has no site: the entrance refusal, else the most
-        /// common refusal. <c>null</c> when a site was found.</summary>
+        /// <summary>The reason a completed search has no site: the entrance refusal, else the bound
+        /// (#1513), else the most common refusal. <c>null</c> when a site was found.</summary>
         internal string FailureReason => Found ? null : _entranceRefusal
-            ?? (_hover ? "no rappel foot on the connected outside navmesh: " + (TopReason ?? "no outside navigation at the entrance")
+            ?? (StaleCheck != null ? "cached landing stale at " + StaleCheck + ": " + StaleDetail
+            : BoundHit ? "landing search hit its bound in the " + (_hover ? "hover" : "ground") + " phase; top refusal: " + (TopReason ?? "none")
+            : _hover ? "no rappel foot on the connected outside navmesh: " + (TopReason ?? "no outside navigation at the entrance")
             : TopReason ?? "no candidate sites were gathered");
+        /// <summary>#1513: whether <see cref="ConcludeAtBound"/> ended this search.</summary>
+        internal bool BoundHit { get; private set; }
+        /// <summary>#1788 S2: how the sealed plan was reached, for the landing placement cache: the mode, the ground
+        /// site and heading or the hover flood foot and pose, the entrance and the checks it passed. Set with
+        /// <see cref="Plan"/>, including a bound seal (the cache refuses that one).</summary>
+        internal BlacksiteLandingCandidate SealedCandidate { get; private set; }
+        /// <summary>#1788 S2: whether this search is a probe re-proving one cached landing.</summary>
+        internal bool IsProbe => _probe != null;
+        /// <summary>#1788 S2: the check a probe's cached landing failed: entrance, candidate, nest, corner, cabin,
+        /// support, carver, corridor, boarding, route, egress, ladder, deck, foot, step-off, pose or drift. Null for
+        /// a search and for a probe that sealed; <see cref="StaleDetail"/> (and <see cref="FailureReason"/>) carries the detail.</summary>
+        internal string StaleCheck { get; private set; }
+        internal string StaleDetail { get; private set; }
         private string TopReason => _reasons.Count == 0 ? null : _reasons.OrderByDescending(p => p.Value).First().Key;
-        internal string Summary => $"mode={(_hover ? "hover" : "ground")}, candidates={CandidateCount}, approaches={_approachesPassed}, rejected={Rejections}, slices={Slices}, maxSliceMs={MaxSliceMilliseconds:0.00}, maxStepMs={MaxStepMilliseconds:0.00}, longestStep={LongestStep}, supportRays={SupportRays}, hullQueries={HullQueries}, workSeconds={WorkSeconds:0.00}, maxPoses={MaximumPoses}, abandoned={_abandonedCandidates}, deckProofMs={BlacksiteShipNavigation.LastDeckProofMilliseconds:0.00}, reasons=[{(_groundShareExpired && !_hover ? GroundShareReason + ", " : "")}{string.Join(", ", _reasons.OrderByDescending(p => p.Value).Take(8).Select(p => p.Key + ":" + p.Value))}], nearMiss=[{_nearMiss}]"
+        internal string Summary => (_probe != null ? "probe=" + SealModeName(_probe.Candidate.Mode) + ", " : "")
+            + $"mode={(_hover ? "hover" : "ground")}, candidates={CandidateCount}, approaches={_approachesPassed}, rejected={Rejections}, slices={Slices}, maxSliceMs={MaxSliceMilliseconds:0.00}, maxStepMs={MaxStepMilliseconds:0.00}, longestStep={LongestStep}, supportRays={SupportRays}, hullQueries={HullQueries}, workSeconds={WorkSeconds:0.00}, maxPoses={MaximumPoses}, abandoned={_abandonedCandidates}, deckProofMs={BlacksiteShipNavigation.LastDeckProofMilliseconds:0.00}, reasons=[{(_groundShareExpired && !_hover ? GroundShareReason + ", " : "")}{string.Join(", ", _reasons.OrderByDescending(p => p.Value).Take(8).Select(p => p.Key + ":" + p.Value))}], nearMiss=[{_nearMiss}]"
             + (_hover ? $", feet={_feet}, frontier={_frontier.Count}, posesTried={_posesTried}" : _entranceRefusal != null ? "" : ", entrance=[" + _entrance + "]")
             + (_groundSummary == null ? "" : ", groundWork=" + GroundWorkSeconds.ToString("0.00") + "s, groundSitesLeft=" + GroundSitesLeft + ", groundSearch=[" + _groundSummary + "]");
         // #1271 S5: the clock the ground share reads, zero when the job starts: the ground phase's
@@ -144,6 +182,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // entrance heading at each rope height inside BlacksiteRappelGeometry's 6-18 m band.
         private static readonly float[] PoseHeights = { 6f, 10f, 14f, 18f };
         private const int PoseYaws = 18;
+        // #1788 S2: a probe is stale when the live entrance sits more than a metre from the cached one, or when its
+        // re-proved pose is more than a quarter metre or a degree from the cached plan (the world changed under it).
+        private const float ProbeEntranceMetres = 1f, ProbeDriftMetres = .25f, ProbeDriftDegrees = 1f;
+        // #1788 S2: the checks a sealed plan passed, in pipeline order (SealedCandidate.Proofs). A hover's egress is
+        // best effort; an obstructed hover kept its pose through the corridor refusal.
+        private static readonly string[] GroundProofs = { "nest", "corner", "cabin", "support", "carver", "corridor", "boarding", "route", "egress", "ladder", "deck" };
+        private static readonly string[] GroundBankedProofs = { "nest", "corner", "cabin", "support-banked", "carver", "corridor", "boarding", "route", "egress", "ladder", "deck" };
+        private static readonly string[] HoverClearProofs = { "foot", "step-off", "pose", "corridor", "route", "egress" };
+        private static readonly string[] HoverObstructedProofs = { "foot", "step-off", "pose", "corridor-obstructed", "route", "egress" };
         private const int OutsideArea = NavMesh.AllAreas & ~BlacksiteShipNavigation.DeckAreaMask;
         private long Work => (long)SupportRays + HullQueries;
         internal BlacksiteLandingSearch(BlacksiteEntranceApproach entrance, Vector3 ship, Vector3[] nodes, int mask, float footToDeck, int members,
@@ -161,6 +208,38 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _gathering = false; Complete = true;
             }
         }
+        /// <summary>#1788 S2: the probe. Re-proves one cached landing through this search's own Steps, sliced
+        /// and counted like a search: a ground entry is its one site at its one heading (no gather, no other
+        /// heading or site, no hover); a hover entry is its one flood foot (no flood) at its one pose. It seals
+        /// that candidate's re-derived plan, or completes unfound with <see cref="StaleCheck"/> at its first refusal.</summary>
+        internal BlacksiteLandingSearch(BlacksiteEntranceApproach entrance, Vector3 ship, int mask, float footToDeck, int members,
+            BlacksiteLandingCacheEntry cached)
+            : this(entrance, ship, null, mask, footToDeck, members, cached.Candidate.Mode != BlacksiteLandingSealMode.Ground)
+        {
+            _probe = cached; _gathering = false;
+            var candidate = cached.Candidate;
+            if (Complete) { Stale("entrance", _entranceRefusal); return; }
+            float moved = Vector3.Distance(_main, candidate.Entrance);
+            if (moved > ProbeEntranceMetres)
+            { Stale("entrance", "outside main is " + moved.ToString("0.00") + "m from the cached " + candidate.Entrance.ToString("F2")); return; }
+            bool hover = candidate.Mode == BlacksiteLandingSealMode.HoverClear || candidate.Mode == BlacksiteLandingSealMode.HoverObstructed;
+            if (candidate.Mode == BlacksiteLandingSealMode.Ground && candidate.Heading >= 0 && candidate.Heading < 72)
+            { _candidates.Add(candidate.Site); _heading = candidate.Heading; return; }
+            if (hover && candidate.PoseHeight >= 0 && candidate.PoseHeight < PoseHeights.Length && candidate.Heading >= 0 && candidate.Heading < PoseYaws)
+            {
+                _hover = true; _poseStart = candidate.PoseHeight * PoseYaws + candidate.Heading; _poseEnd = _poseStart + 1;
+                _frontier.Enqueue(candidate.Site);
+                return;
+            }
+            Stale("candidate", "cached " + SealModeName(candidate.Mode) + " heading=" + candidate.Heading + " poseHeight=" + candidate.PoseHeight + " is not a pose this search tries");
+        }
+        // #1788 S2: a probe ends at its cached landing's first refused check.
+        private void Stale(string check, string detail)
+        {
+            StaleCheck = check; StaleDetail = detail ?? "unknown"; Found = false; Complete = true;
+        }
+        internal static string SealModeName(BlacksiteLandingSealMode mode) => mode == BlacksiteLandingSealMode.Ground ? "ground"
+            : mode == BlacksiteLandingSealMode.HoverClear ? "hover-clear" : mode == BlacksiteLandingSealMode.HoverObstructed ? "hover-obstructed" : "unknown";
         private static IEnumerable<Vector3> Seeds(Vector3 main, Vector3 ship, Vector3[] nodes)
         {
             // Start near the entrance so a dense node array cannot crowd this plateau out of the
@@ -191,24 +270,32 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // 77 fps worst case if every frame were a full slice, and in practice above 80 because the
         // search completes inside its budget on most slices. The full 4 ms is kept while the player
         // is still inside the ship, which is where the search actually starts.
+        //
+        // #1513: the runtime no longer uses either default. It passes the host's configured budgets
+        // (1 ms inside and outside by default), because 2-4 ms every frame for the whole search
+        // was 15-20 % of a Wesley frame. These defaults are what the extracted-moon checks measure.
         internal const double OutsideShipSliceMilliseconds = 2d;
 
-        internal void Advance(double milliseconds = 4)
+        internal void Advance(double milliseconds = 4, double outsideShipMilliseconds = OutsideShipSliceMilliseconds)
         {
             if (Complete) return;
             Slices++; _yieldFrame = false;
-            double budget = LocalPlayerOutsideShip() ? Math.Min(milliseconds, OutsideShipSliceMilliseconds) : milliseconds;
+            double budget = LocalPlayerOutsideShip() ? Math.Min(milliseconds, outsideShipMilliseconds) : milliseconds;
             var watch = Stopwatch.StartNew();
             double last = 0d;
             // #951 S11H U3 (e): one Step always runs, so a search cannot starve on a late frame.
             // #1233 S8: the loop stops when the NEXT leg's last-observed cost would not fit in what
             // is left; a leg never measured runs first in the next slice. (27 September: 15.87 ms
             // slices on a 4 ms budget, because the loop only asked whether it was ALREADY spent.)
+            // #1513: so the budget is a hard cap on every leg after the first: a leg is deferred to
+            // the next frame, never admitted, when its price is more than what the slice has left.
+            long stepStart = MoonContractTimingScope.Timestamp();
             Step(); Measure();
             while (!Complete && !_yieldFrame)
             {
                 double next = _stepCost[(int)PeekKind()];
                 if (next <= 0d || watch.Elapsed.TotalMilliseconds + next >= budget) break;
+                stepStart = MoonContractTimingScope.Timestamp();
                 Step(); Measure();
             }
             MaxSliceMilliseconds = Math.Max(MaxSliceMilliseconds, watch.Elapsed.TotalMilliseconds);
@@ -219,7 +306,27 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // the site, and one long instance must keep the next few from starting late.
                 _stepCost[(int)_stepKind] = Math.Max(step, _stepCost[(int)_stepKind] * .8d);
                 if (step > MaxStepMilliseconds) { MaxStepMilliseconds = step; LongestStep = _stepKind; }
+                MoonContractTimingScope.Record(StepTimingNames[(int)_stepKind], stepStart);
             }
+        }
+        /// <summary>#1513: ends a search its caller has run for its whole bound, with the plan the
+        /// search would seal if its frontier emptied now: the hover phase's kept obstructed foot.
+        /// Nothing else is sealable early. A ground pose is accepted the moment its chain passes and
+        /// hover's clear-corridor foot likewise, so a ground phase, or a hover phase that has kept no
+        /// foot yet, completes with no plan. Returns the sealed foot's place in walking order (the
+        /// flood's dequeue count), or 0 when no plan was sealed. A completed search is left as it is.</summary>
+        internal int ConcludeAtBound()
+        {
+            if (Complete) return 0;
+            BoundHit = true;
+            if (_hover && _lastResort != null)
+            {
+                (_origin, _rotation, _access, _exit, _egress, _detail, _route) = _lastResort.Value;
+                Accept(false, float.NaN);
+                return _lastResortFoot;
+            }
+            Complete = true;
+            return 0;
         }
         /// <summary>The leg the next <see cref="Step"/> runs, from the same state Step reads.</summary>
         private StepKind PeekKind()
@@ -332,7 +439,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _stepKind = _route.NextAdvanceBuildsLeg ? StepKind.RoutePath : StepKind.RouteSample;
                 _route.Advance(1);
                 if (!_route.Complete) return;
-                if (!_route.Success) { Reject(_route.Reason, 3); NextHeading(); return; }
+                if (!_route.Success) { Refuse(_route.Reason, 3, "route"); NextHeading(); return; }
                 // Only build the six staging paths and the long walk around the hull once
                 // the site's entrance route is known to work. All acceptance gates remain.
                 //
@@ -349,7 +456,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     {
                         _stepKind = StepKind.Egress;
                         if (!BlacksiteShipNavigation.TryEgressSlots(_rotation, _exit, _members, _mask, out _egress, out var egressReason))
-                        { Reject(egressReason, 2); NextHeading(); return; }
+                        { Refuse(egressReason, 2, "egress"); NextHeading(); return; }
                         _accessPhase = 2; _ladderVariant = 0; _ladderRefusal = null; return;
                     }
                     _stepKind = StepKind.Ladder;
@@ -358,11 +465,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     { _accessPhase = 3; return; }
                     if (ladderReason != null) _ladderRefusal = ladderReason;
                     if (++_ladderVariant < BlacksiteShipNavigation.LadderRouteClearances.Length) return;
-                    Reject(_ladderRefusal ?? "no ground approach to ladder", 2); NextHeading(); return;
+                    Refuse(_ladderRefusal ?? "no ground approach to ladder", 2, "ladder"); NextHeading(); return;
                 }
                 _stepKind = StepKind.Deck;
                 if (!BlacksiteShipNavigation.AdvanceCandidateDeck(_rotation, _access, out bool proofComplete, out var deckReason, out float lipNavGap))
-                { if (proofComplete) { Reject(deckReason, 4); NextHeading(); } else _yieldFrame = true; return; }
+                { if (proofComplete) { Refuse(deckReason, 4, "deck"); NextHeading(); } else _yieldFrame = true; return; }
                 Accept(true, lipNavGap); return;
             }
             if (_boardingPending)
@@ -372,7 +479,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // heading's rotation is recomputed below, which would discard a banked pose.
                 _boardingPending = false; _stepKind = StepKind.Boarding;
                 if (!BlacksiteBoardingGeometry.TryAccess(_origin, _rotation, _mask, _footToDeck, out _access, out _exit, out var accessReason, members: _members, deferGroundRoutes: true))
-                { Reject(accessReason, 2); NextHeading(); return; }
+                { Refuse(accessReason, 2, "boarding"); NextHeading(); return; }
                 _access.Altitude = _provenAltitude;
                 _route = new BlacksiteLandingApproach(_origin, _rotation, _exit, _entrance, _mask);
                 return;
@@ -389,7 +496,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // The hover phase deliberately does not ask: a rappel foot is chosen for its drop, the
             // ship never touches the ground, and hover is the search's last resort.
             if (!_bankPending && NestBlocksLanding(candidate, out string nestReason))
-            { Reject(nestReason, 0); NextHeading(); return; }
+            { Refuse(nestReason, 0, "nest"); NextHeading(); return; }
             // #873 S12 U5 (2): the corner rays before any placement work. A candidate with no ground
             // under one of its four gear feet is refused after two rays at that foot instead of
             // twelve support rays, a stability solve and the hull-query pass inside TrySupport, and
@@ -408,10 +515,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 bool corners = BlacksiteLandingGeometry.TryCornerSupport(candidate, _rotation, _mask, _footToDeck, out string cornerReason);
                 SupportRays += BlacksiteLandingGeometry.LastTotalSupportRays;
                 if (!corners)
-                { Reject(cornerReason, 0); NextHeadingAfterSupportFailure(); return; }
+                { Refuse(cornerReason, 0, "corner"); NextHeadingAfterSupportFailure(); return; }
                 // #1293 P2: before the twelve support rays, refuse a heading the level cabin test refuses at every deck height.
                 if (BlacksiteLandingGeometry.CabinBlockedAtEveryDeck(candidate, _rotation, _mask, out string cabinReason))
-                { _origin = candidate; Reject(cabinReason, 1); NextHeading(); return; }
+                { _origin = candidate; Refuse(cabinReason, 1, "cabin"); NextHeading(); return; }
             }
             else _stepKind = StepKind.PlacementBank;
             bool placed = BlacksiteLandingGeometry.TrySupport(candidate, bank ? _bankedRotation : _rotation, _mask, _footToDeck, out _origin, out string reason);
@@ -432,16 +539,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // refusal (tilt, spread, cabin, hull, route) resets it, because those are
                 // heading-specific and a neighbouring heading really can pass them.
                 bool support = reason != null && reason.EndsWith("lacks continuous support", StringComparison.Ordinal);
-                Reject(reason, 1);
+                Refuse(reason, 1, "support");
                 if (support) NextHeadingAfterSupportFailure(); else NextHeading();
                 return;
             }
-            _detail = BlacksiteLandingGeometry.LastSupportDetail;
+            _detail = BlacksiteLandingGeometry.LastSupportDetail; _banked = bank;
             // #1305 C7: the probe deck stands far from the moon, so a world carver on this hull (Burrow's cactus on the starboard catwalk) is refused here.
-            if (BlacksiteLandingGeometry.DeckCarved(_origin, _rotation, _carvers, out reason)) { Reject(reason, 1); NextHeading(); return; }
+            if (BlacksiteLandingGeometry.DeckCarved(_origin, _rotation, _carvers, out reason)) { Refuse(reason, 1, "carver"); NextHeading(); return; }
             // #1233 S7: a hull that fits here must also be able to arrive and leave through proven air.
             if (!BlacksiteFlightCorridor.Clear(_origin, _rotation, _mask, null, out _provenAltitude, out reason))
-            { Reject(reason, 1); NextHeading(); return; }
+            { Refuse(reason, 1, "corridor"); NextHeading(); return; }
             _boardingPending = true;
         }
         // #948 S12 U3 A5: the nest rule, asked for by NAME rather than referenced.
@@ -508,20 +615,22 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         (_origin, _rotation, _access, _exit, _egress, _detail, _route) = _lastResort.Value;
                         Accept(false, float.NaN); return;
                     }
-                    _foot = _frontier.Dequeue();
-                    for (int dx = -1; dx <= 1; dx++)
-                        for (int dz = -1; dz <= 1; dz++)
-                            if ((dx != 0 || dz != 0) && NavMesh.SamplePosition(_foot + new Vector3(dx * 2f, 0, dz * 2f), out var hit, 1.5f, OutsideArea)
-                                && !_visited.Contains(Cell(hit.position)) && !NavMesh.Raycast(_foot, hit.position, out _, OutsideArea)) Visit(hit.position);
+                    _foot = _frontier.Dequeue(); _floodFoot = _foot;
+                    // #1788 S2: a probe's frontier is its one cached foot; it never floods.
+                    if (_probe == null)
+                        for (int dx = -1; dx <= 1; dx++)
+                            for (int dz = -1; dz <= 1; dz++)
+                                if ((dx != 0 || dz != 0) && NavMesh.SamplePosition(_foot + new Vector3(dx * 2f, 0, dz * 2f), out var hit, 1.5f, OutsideArea)
+                                    && !_visited.Contains(Cell(hit.position)) && !NavMesh.Raycast(_foot, hit.position, out _, OutsideArea)) Visit(hit.position);
                     _feet++; _origin = _foot; _rotation = Quaternion.identity; _detail = "foot=" + _foot.ToString("F2");
                     _hoverStage = StepKind.Foot; return;
                 case StepKind.Foot:
                     SupportRays++;
                     if (!BlacksiteLandingGeometry.ProbeGround(_foot, 1f, _mask, null, out var under, out _)
                         || !BlacksiteLandingGeometry.TryFloorNav(under.point, _mask, out _foot, .6f))
-                    { Reject("rappel foot has no supported navigation", 0); NextFoot(); return; }
+                    { Refuse("rappel foot has no supported navigation", 0, "foot"); NextFoot(); return; }
                     if (!BlacksitePhysicalStep.CanOccupy(BlacksitePhysicalStep.ProbeTransform, _foot, _mask, out var blocker))
-                    { Reject("rappel foot blocked by " + (blocker != null ? blocker.name : "saturated query"), 0); NextFoot(); return; }
+                    { Refuse("rappel foot blocked by " + (blocker != null ? blocker.name : "saturated query"), 0, "foot"); NextFoot(); return; }
                     _hoverStage = StepKind.StepOff; return;
                 case StepKind.StepOff:
                     // Room to step off for sequential deployment: the first of eight directions,
@@ -532,8 +641,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     for (int i = 0; i < 8; i++)
                         if (BlacksiteLandingGeometry.TryFloorNav(_foot + _facing * Quaternion.Euler(0, i * 45f, 0) * Vector3.forward * 2f, _mask, out _exit, .6f)
                             && BlacksiteShipNavigation.TryDropToStaging(_foot, _exit, _mask, out stepWhy))
-                        { _pose = _footPoses = 0; _hasPose = false; _hoverStage = StepKind.Pose; return; }
-                    Reject(stepWhy, 1); NextFoot(); return;
+                        { _pose = _poseStart; _footPoses = 0; _hasPose = false; _hoverStage = StepKind.Pose; return; }
+                    Refuse(stepWhy, 1, "step-off"); NextFoot(); return;
                 case StepKind.Pose:
                     HoverPose(); return;
                 case StepKind.RoutePath:
@@ -541,7 +650,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     _route.Advance(1);
                     if (!_route.Complete) return;
                     // The route starts at the step-off, not the hull, so no other pose can mend it.
-                    if (!_route.Success) { Reject(_route.Reason, 3); NextFoot(); return; }
+                    if (!_route.Success) { Refuse(_route.Reason, 3, "route"); NextFoot(); return; }
                     _hoverStage = StepKind.Egress; return;
                 default:
                     // Best effort, never a refusal: the proven fan when it fits, else the proven route.
@@ -549,7 +658,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         _egress = RouteEgress(_route.Waypoints);
                     if (_corridorClear) { Accept(true, float.NaN); return; }
                     // Only the first complete foot gets here obstructed (HoverPose): kept, and the flood goes on.
-                    _lastResort = (_origin, _rotation, _access, _exit, _egress, _detail, _route);
+                    _lastResort = (_origin, _rotation, _access, _exit, _egress, _detail, _route); _lastResortFoot = _feet;
+                    _lastResortCandidate = HoverCandidate(BlacksiteLandingSealMode.HoverObstructed);
                     NextFoot(); return;
             }
         }
@@ -560,7 +670,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // one is kept; after that a foot with no clear rung is passed over.
         private void HoverPose()
         {
-            while (_pose < PoseHeights.Length * PoseYaws)
+            while (_pose < _poseEnd)
             {
                 int pose = _pose++;
                 _rotation = _facing * Quaternion.Euler(0, pose % PoseYaws * 20f, 0);
@@ -570,22 +680,22 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 BlacksiteLandingGeometry.LastHullQueries = 0;
                 bool clear = BlacksiteRappelGeometry.TryPose(_origin, _rotation, _foot, _mask, _footToDeck, out _access, out var reason);
                 HullQueries += BlacksiteLandingGeometry.LastHullQueries;
-                if (!clear) { Reject(reason, 2); return; }
-                if (BlacksiteFlightCorridor.Clear(_origin, _rotation, _mask, null, out _access.Altitude, out reason)) { BeginHoverRoute(true); return; }
-                if (!_hasPose && _lastResort == null) { _hasPose = true; _poseOrigin = _origin; _poseRotation = _rotation; _poseAccess = _access; }
-                Reject(reason, 2); return;
+                if (!clear) { Refuse(reason, 2, "pose"); return; }
+                if (BlacksiteFlightCorridor.Clear(_origin, _rotation, _mask, null, out _access.Altitude, out reason)) { BeginHoverRoute(true, pose); return; }
+                if (!_hasPose && _lastResort == null) { _hasPose = true; _poseOrigin = _origin; _poseRotation = _rotation; _poseAccess = _access; _keptPose = pose; }
+                Refuse(reason, 2, "corridor"); return;
             }
             if (_hasPose)
             {
                 _origin = _poseOrigin; _rotation = _poseRotation; _access = _poseAccess; _access.Altitude = BlacksiteFlightCorridor.MaxAltitude;
-                BeginHoverRoute(false); return;
+                BeginHoverRoute(false, _keptPose); return;
             }
-            if (_footPoses == 0) Reject("hover too close to crew ship", 1);
+            if (_footPoses == 0) Refuse("hover too close to crew ship", 1, "pose");
             NextFoot();
         }
-        private void BeginHoverRoute(bool corridorClear)
+        private void BeginHoverRoute(bool corridorClear, int pose)
         {
-            _corridorClear = corridorClear;
+            _corridorClear = corridorClear; _routedPose = pose;
             _detail = $"hover rappel={_access.DropHeight:0.00}m foot={_foot:F2} corridor={(corridorClear ? "clear" : "obstructed")}";
             _route = new BlacksiteLandingApproach(_origin, _rotation, _exit, _entrance, _mask, hover: true);
             _hoverStage = StepKind.RoutePath;
@@ -612,10 +722,28 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             _approachesPassed++;
             Found = true;
-            _access.GroundRoute = _route.Waypoints; Detail = _detail; RouteMetres = _route.Metres; LipNavGap = lipNavGap;
+            _access.GroundRoute = _route.Waypoints; Detail = _probe == null ? _detail : "probe " + _detail; RouteMetres = _route.Metres; LipNavGap = lipNavGap;
             Plan = new BlacksiteLandingPlan(_origin, _rotation, _access, _exit, _egress, corridorClear);
+            // #1788 S2: what the cache stores to re-enter this pipeline at exactly this candidate.
+            SealedCandidate = !_hover
+                ? new BlacksiteLandingCandidate { Mode = BlacksiteLandingSealMode.Ground, Site = _candidates[_candidate], Heading = _heading, PoseHeight = -1, Entrance = _main, Proofs = _banked ? GroundBankedProofs : GroundProofs }
+                : corridorClear ? HoverCandidate(BlacksiteLandingSealMode.HoverClear) : _lastResortCandidate;
             Complete = true;
+            if (_probe == null) return;
+            // #1788 S2: the probe re-derived its pose from the live moon; one that moved from the cached plan is a
+            // world that changed under the cache, so it is not flown on the cache's word.
+            float moved = Vector3.Distance(Plan.Origin, _probe.Plan.Origin), turned = Quaternion.Angle(Plan.Rotation, _probe.Plan.Rotation);
+            if (moved > ProbeDriftMetres || turned > ProbeDriftDegrees)
+            {
+                Plan = default; SealedCandidate = default;
+                Stale("drift", "re-proved pose is " + moved.ToString("0.000") + "m and " + turned.ToString("0.00") + "deg from the cached plan");
+            }
         }
+        private BlacksiteLandingCandidate HoverCandidate(BlacksiteLandingSealMode mode) => new BlacksiteLandingCandidate
+        {
+            Mode = mode, Site = _floodFoot, Heading = _routedPose % PoseYaws, PoseHeight = _routedPose / PoseYaws, Entrance = _main,
+            Proofs = mode == BlacksiteLandingSealMode.HoverClear ? HoverClearProofs : HoverObstructedProofs,
+        };
         private void Add(Vector3 seed)
         {
             float distance = FlatDistance(seed, _main);
@@ -644,12 +772,22 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (_reasons.ContainsKey(category)) _reasons[category]++; else _reasons[category] = 1;
             if (depth > _nearDepth) { _nearDepth = depth; _nearMiss = $"{_origin} yaw={_rotation.eulerAngles.y:0.0} reason={reason} {_detail}"; }
         }
+        // #1788 S2: a refusal counted by Reject, named by the check that made it. A probe judges one candidate, so
+        // its first refusal is the stale check. The flood kept an obstructed hover foot through its corridor
+        // refusal, so that entry's probe passes it the same way.
+        private void Refuse(string reason, int depth, string check)
+        {
+            Reject(reason, depth);
+            if (_probe != null && !(_hover && check == "corridor" && _probe.Candidate.Mode == BlacksiteLandingSealMode.HoverObstructed))
+                Stale(check, reason);
+        }
         /// <summary>#873 S12 U5 (4): the one place the [UAT][Landing] line is built, so the runtime
-        /// and the extracted-moon fixture print the same shape. #874 N1: lipNavGap= (last) is the
+        /// and the extracted-moon fixture print the same shape. #874 N1: lipNavGap= is the
         /// accepted ground pose's lip-to-deck-navigation gap on the search's probe bake. #1305: the
-        /// outcome is ground, hover or none; drop is the plan's foot and station its origin.</summary>
+        /// outcome is ground, hover or none; drop is the plan's foot and station its origin. #1788 S2:
+        /// cache= (hit, miss, stale or disabled) ends the line when the job ran the placement cache.</summary>
         internal static string FormatLandingLine(string outcome, string reason, float seconds, int slices,
-            double maxSliceMilliseconds, int approaches, Vector3? drop, Vector3? station, float lipNavGap)
+            double maxSliceMilliseconds, int approaches, Vector3? drop, Vector3? station, float lipNavGap, string cache = null)
         {
             return "outcome=" + outcome
                 + ", reason=" + (string.IsNullOrEmpty(reason) ? "none" : reason)
@@ -659,7 +797,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 + ", approaches=" + approaches
                 + ", drop=" + (drop.HasValue ? drop.Value.ToString("F2") : "none")
                 + ", station=" + (station.HasValue ? station.Value.ToString("F2") : "none")
-                + ", lipNavGap=" + (float.IsNaN(lipNavGap) ? "none" : lipNavGap.ToString("0.000") + "m");
+                + ", lipNavGap=" + (float.IsNaN(lipNavGap) ? "none" : lipNavGap.ToString("0.000") + "m")
+                + (cache == null ? "" : ", cache=" + cache);
         }
         private static float FlatDistance(Vector3 a, Vector3 b) => Vector3.ProjectOnPlane(a - b, Vector3.up).magnitude;
     }

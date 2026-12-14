@@ -8,61 +8,6 @@ using Y4NGZCompany.Assets;
 
 namespace Y4NGZCompany.Escalations.Bundy
 {
-    public enum BundyAudioCue
-    {
-        Punch = 0,
-        Grunt = 1,
-        Throw = 2,
-        Footstep = 3,
-        Dialogue = 4,
-        ChainsawBasicAttack = 5,
-        ChainsawFinisherDamage = 6,
-        ChainsawIdle = 7,
-        ChainsawRev = 8,
-        ChainsawFootstep = 9,
-        ChainsawWallImpact = 10,
-        Hurt = 11,
-        Reaction = 12,
-        Search = 13,
-        Spot = 14,
-        FinisherVocal = 15,
-        AttackVocal = 16,
-        ChainsawRunningLoop = 17,
-        PlayerHit = 18,
-        Rant = 19,
-        KnockdownScream = 20,
-        KnockdownRecover = 21,
-        // Issue #209. Per-surface footstep pools. ChainsawFootstep stays as the surface-agnostic
-        // fallback (the boots_linoleum set) for the surfaces Lawson has not authored — vanilla
-        // ships more surface types than three, and silence is not an acceptable fallback.
-        // One cue per surface rather than one cue with a surface argument, because the shuffle bag
-        // and the per-clip cooldown in this file are keyed by cue: separate cues give grass its own
-        // 5-clip bag and concrete its own 2-clip bag instead of interleaving them into one.
-        ChainsawFootstepConcrete = 22,
-        ChainsawFootstepGrass = 23,
-        ChainsawFootstepMetal = 24,
-        // Issue #210. Layered UNDER a PlayerHit, offset past that clip's measured peak.
-        Blood = 25,
-        // #293. The authored cord-yank -> sputter -> catch -> rev-climb sequence. The running loop
-        // defers its audible start to this clip's measured tail and enters at FULL pitch under it —
-        // the clip ends at running RPM, so the seam hides in the settle. Replaces the generic
-        // ChainsawRev as the pull-start cue (the rev stays for per-swing/acquire blips).
-        ChainsawPullStart = 26,
-        // #296. Engine-free air/chain swipe fired per swing, detected and played CLIENT-LOCALLY
-        // (like the taunt stomps) so each listener's whoosh lands on the arc they can see. The
-        // doppler component of the swing comes from the engine layers' pitch, not from this clip —
-        // a second motor tone sweeping over the loop reads as a different saw (Lawson, 2026-08-05).
-        SawWhoosh = 27,
-        // #323. The three phases of the finisher gore soundtrack, assembled at runtime from the
-        // paired-action clock rather than baked per variant: the blade ENTERING the body, the
-        // sustained bed while it is INSIDE, and the pull-OUT. Cues exist for the shuffle bag and
-        // per-clip cooldown only — playback is fully client-local off the paired-finisher
-        // begin/release ClientRpcs, so these ids never cross the wire.
-        FinisherGoreImpact = 28,
-        FinisherGoreDuration = 29,
-        FinisherGoreRemove = 30,
-    }
-
     internal static class BundyAudioCatalog
     {
         // Legacy 2026-06 sound set pools. Intentionally never loaded anymore — Lawson's
@@ -76,12 +21,7 @@ namespace Y4NGZCompany.Escalations.Bundy
         // #277: the ThrowClip slot is gone. It was never assigned after the standard-Bundy throw
         // pipeline was deleted (#274), so BundyAudioCue.Throw already played silence; the enum
         // member stays because cue ids cross the network as ints (PlayBundyAudioClientRpc).
-        internal static AudioClip FootstepClip { get; private set; }
 
-        internal static AudioClip[] ChainsawFootstepClips { get; private set; } = Array.Empty<AudioClip>();
-        internal static AudioClip[] ChainsawFootstepConcreteClips { get; private set; } = Array.Empty<AudioClip>();
-        internal static AudioClip[] ChainsawFootstepGrassClips { get; private set; } = Array.Empty<AudioClip>();
-        internal static AudioClip[] ChainsawFootstepMetalClips { get; private set; } = Array.Empty<AudioClip>();
         internal static AudioClip[] BloodClips { get; private set; } = Array.Empty<AudioClip>();
         internal static AudioClip[] ChainsawBasicAttackClips { get; private set; } = Array.Empty<AudioClip>();
         internal static AudioClip[] ChainsawFinisherDamageClips { get; private set; } = Array.Empty<AudioClip>();
@@ -124,12 +64,40 @@ namespace Y4NGZCompany.Escalations.Bundy
         internal static AudioClip[] SawWhooshClips { get; private set; } = Array.Empty<AudioClip>();
         internal static AudioClip CutResistanceClip { get; private set; }
 
+        // The saw contact's cut loops, one per surface. Engine-free like the cutting resistance.
+        internal static AudioClip SawCutMetalClip { get; private set; }
+        internal static AudioClip SawCutConcreteClip { get; private set; }
+        internal static AudioClip SawCutWoodClip { get; private set; }
+        internal static AudioClip SawCutFleshClip { get; private set; }
+
+        internal static AudioClip GetSawCutClip(BundySawContactMaterial material)
+        {
+            switch (material)
+            {
+                case BundySawContactMaterial.Metal:
+                    return SawCutMetalClip;
+                case BundySawContactMaterial.Concrete:
+                    return SawCutConcreteClip;
+                case BundySawContactMaterial.Wood:
+                    return SawCutWoodClip;
+                case BundySawContactMaterial.Flesh:
+                    return SawCutFleshClip;
+                default:
+                    return null;
+            }
+        }
+
         // #323 finisher gore phases. Three pools rather than one: the assembler picks an impact,
         // then a bed sized against the remaining cut time, then a removal led by its own measured
         // peak — three independent choices that a single pool could not express.
         internal static AudioClip[] FinisherGoreImpactClips { get; private set; } = Array.Empty<AudioClip>();
         internal static AudioClip[] FinisherGoreDurationClips { get; private set; } = Array.Empty<AudioClip>();
         internal static AudioClip[] FinisherGoreRemoveClips { get; private set; } = Array.Empty<AudioClip>();
+
+        // The door saw sounds, one take each. They never raise an audible noise (BundyAudioNoiseRules).
+        internal static AudioClip[] DoorKickClips { get; private set; } = Array.Empty<AudioClip>();
+        internal static AudioClip[] DoorBreakawayClips { get; private set; } = Array.Empty<AudioClip>();
+        internal static AudioClip[] DoorLandClips { get; private set; } = Array.Empty<AudioClip>();
 
         internal static bool HasFinisherGoreSet =>
             FinisherGoreImpactClips.Length > 0 || FinisherGoreDurationClips.Length > 0 || FinisherGoreRemoveClips.Length > 0;
@@ -185,6 +153,10 @@ namespace Y4NGZCompany.Escalations.Bundy
             // #296/#297: engine-free interaction textures from the same 2026-08-05 drop.
             SawWhooshClips = LoadPool(bundle, assetNames, "saw_whoosh_01", "saw_whoosh_02", "saw_whoosh_03");
             CutResistanceClip = LoadClip(bundle, assetNames, "cut_resistance");
+            SawCutMetalClip = LoadClip(bundle, assetNames, "saw_cut_metal");
+            SawCutConcreteClip = LoadClip(bundle, assetNames, "saw_cut_concrete");
+            SawCutWoodClip = LoadClip(bundle, assetNames, "saw_cut_wood");
+            SawCutFleshClip = LoadClip(bundle, assetNames, "saw_cut_flesh");
             // #323: the finisher gore drop (Assets/Bundy Sounds/Chainsaw/New/finishers), converted
             // 44.1k stereo -> 48k mono 16-bit (LoadWavFile is 16-bit PCM only and Unity will not
             // spatialize a stereo clip on a 3D source) and gain-matched AFTER the downmix — the
@@ -199,6 +171,9 @@ namespace Y4NGZCompany.Escalations.Bundy
                 "finisher_gore_duration_02",
                 "finisher_gore_duration_03");
             FinisherGoreRemoveClips = LoadPool(bundle, assetNames, "finisher_gore_remove_01", "finisher_gore_remove_02");
+            DoorKickClips = LoadPool(bundle, assetNames, "door_kick_01");
+            DoorBreakawayClips = LoadPool(bundle, assetNames, "door_breakaway_01");
+            DoorLandClips = LoadPool(bundle, assetNames, "door_land_01");
             // 2026-07-23: pool reduced to the two Adobe-enhanced v2 takes; the old player_hit_03 retired.
             // 2026-07-31 (#189): two gore-impact takes added back as 03/04 from a fresh source folder —
             // unrelated to the retired clip that once held the 03 name. Converted 44.1k stereo -> 48k mono
@@ -207,29 +182,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             // so lands 3 dB short — the ceiling-wins case the ambience pipeline documents. Its energy is one
             // sharp transient, which integrated LUFS under-weights, so it still reads level with the others.
             PlayerHitClips = LoadPool(bundle, assetNames, "player_hit_01", "player_hit_02", "player_hit_03", "player_hit_04");
-            ChainsawFootstepClips = LoadPool(
-                bundle,
-                assetNames,
-                "boots_linoleum_01",
-                "boots_linoleum_02",
-                "boots_linoleum_03",
-                "boots_linoleum_04",
-                "boots_linoleum_05");
-            // 2026-08-01 (#209): Lawson's per-material footstep drop. Converted 44.1k stereo -> 48k
-            // mono (LoadWavFile is 16-bit PCM only and Unity will not spatialize a stereo clip on a
-            // 3D source) and level-matched to the boots_linoleum pool's -25.1 dB mean. Both concrete
-            // takes land ~1-2 dB short because the -1.5 dBTP ceiling bound before the mean target did,
-            // which is the same ceiling-wins case player_hit_04 documents.
-            ChainsawFootstepConcreteClips = LoadPool(bundle, assetNames, "footstep_concrete_01", "footstep_concrete_02");
-            ChainsawFootstepGrassClips = LoadPool(
-                bundle,
-                assetNames,
-                "footstep_grass_01",
-                "footstep_grass_02",
-                "footstep_grass_03",
-                "footstep_grass_04",
-                "footstep_grass_05");
-            ChainsawFootstepMetalClips = LoadPool(bundle, assetNames, "footstep_metal_01", "footstep_metal_02", "footstep_metal_03");
             // 2026-08-01 (#210): layered under the impact, not mixed into it. The takes are matched to
             // EACH OTHER at the PlayerHit pool's level and their subordination is a mix decision that
             // lives in code (BundyBloodLayerVolume), so it stays visible and dialable instead of being
@@ -241,55 +193,19 @@ namespace Y4NGZCompany.Escalations.Bundy
             // knockdown scream/recover system), spot_circle_no_cube (moved to Rant per the drop's
             // folder layout), spot_he_knows (moved to AttackVocal — same line must not live in two
             // pools).
-            HurtClips = LoadPool(bundle, assetNames, "hurt_01", "hurt_02", "hurt_03");
-            KnockdownScreamClips = LoadPool(bundle, assetNames, "knockdown_scream_01", "knockdown_scream_02");
-            KnockdownRecoverClips = LoadPool(bundle, assetNames, "knockdown_recover");
-            // Reactions: 2026-07-30 v2 (Adobe enhanced-speech) remasters chosen over v1 originals.
-            ReactionClips = LoadPool(bundle, assetNames, "reaction_masked_01", "reaction_masked_02", "reaction_wtf");
-            SearchClips = LoadPool(
-                bundle,
-                assetNames,
-                "search_big_strong_man",
-                "search_mystery_mr_e",
-                "search_where_am_i",
-                "search_bigfoot_coming",
-                "search_lost_squad",
-                "search_where_dave",
-                "search_where_is_he",
-                "search_hello",
-                "search_heavy_breath");
-            RantClips = LoadPool(
-                bundle,
-                assetNames,
-                "rant_bad_grade",
-                "rant_circle_no_cube",
-                "rant_coins",
-                "rant_griefed_server",
-                "rant_ladies",
-                "rant_social_media_star",
-                "rant_tone_1",
-                "rant_tone_2",
-                "rant_y4ngz_rapper");
-            SpotClips = LoadPool(
-                bundle,
-                assetNames,
-                "spot_help_you",
-                "spot_good_in_the_hood",
-                "spot_hey_guys",
-                "spot_one_interesting_thing",
-                "spot_real_work",
-                "spot_star_spot",
-                "spot_whats_going_on",
-                "spot_whats_going_on_2",
-                "spot_who_are_you");
-            // Finisher: v2 remasters for deserved_it/evil_laugh/gonna_wanna_see_this; asleep_you_go
-            // stays on the v1 WAV because its only v2 source is a lossy MP3.
-            FinisherVocalClips = LoadPool(bundle, assetNames, "finisher_asleep_you_go", "finisher_deserved_it", "finisher_evil_laugh", "finisher_gonna_wanna_see_this");
-            AttackVocalClips = LoadPool(bundle, assetNames, "attack_box_dirt", "attack_with_me_against_me", "attack_he_knows");
-            // Grunt cue revived (was legacy-empty) for non-verbal exertion barks — pull-start yank,
-            // etc. (C4.4). search_heavy_breath is deliberately shared with the Search pool: it is a
-            // non-verbal breath, not a spoken line, so the no-double-pool rule for lines doesn't apply.
-            GruntClips = LoadPool(bundle, assetNames, "grunt_01", "grunt_02", "search_heavy_breath");
+            // #2194: voice pools come from BundyVoiceTable and keep one slot per table entry, so
+            // the index the host sends means the same clip on every peer whatever is installed.
+            HurtClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.Hurt);
+            KnockdownScreamClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.KnockdownScream);
+            KnockdownRecoverClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.KnockdownRecover);
+            ReactionClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.Reaction);
+            SearchClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.Search);
+            RantClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.Rant);
+            SpotClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.Spot);
+            FinisherVocalClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.FinisherVocal);
+            AttackVocalClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.AttackVocal);
+            // Grunt cue revived (was legacy-empty) for non-verbal exertion barks: pull-start yank, etc. (C4.4).
+            GruntClips = LoadVoicePool(bundle, assetNames, BundyAudioCue.Grunt);
 
             AnalyseImpactEnvelopes();
 
@@ -300,9 +216,8 @@ namespace Y4NGZCompany.Escalations.Bundy
                 $"layerSet={(HasChainsawLayerSet ? "low+chain+high" : "incomplete")}, " +
                 $"chainsawRev={(ChainsawRevClip != null)}, playerHits={PlayerHitClips.Length}, " +
                 $"blood={BloodClips.Length}, " +
-                $"chainsawFootsteps={ChainsawFootstepClips.Length} " +
-                $"(concrete={ChainsawFootstepConcreteClips.Length}, grass={ChainsawFootstepGrassClips.Length}, " +
-                $"metal={ChainsawFootstepMetalClips.Length}), " +
+                $"sawCutLoops={(SawCutMetalClip != null ? 1 : 0) + (SawCutConcreteClip != null ? 1 : 0) + (SawCutWoodClip != null ? 1 : 0) + (SawCutFleshClip != null ? 1 : 0)}/4, " +
+                $"doorSounds={DoorKickClips.Length + DoorBreakawayClips.Length + DoorLandClips.Length}/3, " +
                 $"hurt={HurtClips.Length}, knockdownScreams={KnockdownScreamClips.Length}, " +
                 $"knockdownRecover={KnockdownRecoverClips.Length}, reactions={ReactionClips.Length}, " +
                 $"search={SearchClips.Length}, rant={RantClips.Length}, " +
@@ -557,54 +472,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             return sum / channels;
         }
 
-        // ---- Issue #209: which authored pool a vanilla surface maps to -----------------------
-        //
-        // Matched on the TAG STRING, not on the surface's index. The index order of
-        // StartOfRound.footstepSurfaces is serialized prefab data with no contract behind it, and it
-        // is not readable outside a running game — a hardcoded index table would be a guess that
-        // silently plays grass on catwalks after any LC update. Substring matching against the tag is
-        // stable across reorders and degrades safely: a tag that matches nothing keeps playing
-        // vanilla's own clip for that surface, which is exactly today's behaviour.
-        //
-        // BundyAIBase logs the full discovered tag list and what each one resolved to, once per
-        // session, so an unmapped surface shows up as a line in the log rather than as silence.
-        internal static bool TryResolveSurfaceFootstepCue(string surfaceTag, out BundyAudioCue cue)
-        {
-            cue = BundyAudioCue.ChainsawFootstep;
-            if (string.IsNullOrEmpty(surfaceTag))
-                return false;
-
-            if (ContainsAny(surfaceTag, "grass", "moss"))
-                return HasAny(cue = BundyAudioCue.ChainsawFootstepGrass);
-
-            if (IsMetalSurfaceTag(surfaceTag))
-                return HasAny(cue = BundyAudioCue.ChainsawFootstepMetal);
-
-            if (ContainsAny(surfaceTag, "concrete", "cement", "tile", "stone"))
-                return HasAny(cue = BundyAudioCue.ChainsawFootstepConcrete);
-
-            return false;
-        }
-
-        // Shared metal classification (#284): the chainsaw wall-impact spark decision must agree
-        // with the footstep pool mapping about what counts as metal.
-        internal static bool IsMetalSurfaceTag(string surfaceTag)
-        {
-            return !string.IsNullOrEmpty(surfaceTag) &&
-                ContainsAny(surfaceTag, "metal", "catwalk", "aluminum", "aluminium", "grate", "steel");
-        }
-
-        private static bool ContainsAny(string value, params string[] needles)
-        {
-            foreach (string needle in needles)
-            {
-                if (value.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-            }
-
-            return false;
-        }
-
         // C3.4 anti-repeat: per-cue shuffle bag (reshuffle when exhausted, first draw of a new bag
         // never equals the previous draw) plus a per-clip cooldown. When every candidate in the
         // bag is still cooling down, fall back to the least-recently-played clip so the cue never
@@ -743,8 +610,6 @@ namespace Y4NGZCompany.Escalations.Bundy
         {
             switch (cue)
             {
-                case BundyAudioCue.Footstep:
-                    return FootstepClip;
                 case BundyAudioCue.ChainsawIdle:
                     return ChainsawIdleClip;
                 case BundyAudioCue.ChainsawRunningLoop:
@@ -767,14 +632,6 @@ namespace Y4NGZCompany.Escalations.Bundy
                     return GruntClips;
                 case BundyAudioCue.Dialogue:
                     return DialogueClips;
-                case BundyAudioCue.ChainsawFootstep:
-                    return ChainsawFootstepClips;
-                case BundyAudioCue.ChainsawFootstepConcrete:
-                    return ChainsawFootstepConcreteClips;
-                case BundyAudioCue.ChainsawFootstepGrass:
-                    return ChainsawFootstepGrassClips;
-                case BundyAudioCue.ChainsawFootstepMetal:
-                    return ChainsawFootstepMetalClips;
                 case BundyAudioCue.Blood:
                     return BloodClips;
                 case BundyAudioCue.ChainsawPullStart:
@@ -787,6 +644,12 @@ namespace Y4NGZCompany.Escalations.Bundy
                     return FinisherGoreDurationClips;
                 case BundyAudioCue.FinisherGoreRemove:
                     return FinisherGoreRemoveClips;
+                case BundyAudioCue.DoorKick:
+                    return DoorKickClips;
+                case BundyAudioCue.DoorBreakaway:
+                    return DoorBreakawayClips;
+                case BundyAudioCue.DoorLand:
+                    return DoorLandClips;
                 case BundyAudioCue.ChainsawBasicAttack:
                     return ChainsawBasicAttackClips;
                 case BundyAudioCue.ChainsawFinisherDamage:
@@ -833,6 +696,15 @@ namespace Y4NGZCompany.Escalations.Bundy
             return clips.ToArray();
         }
 
+        private static AudioClip[] LoadVoicePool(AssetBundle bundle, string[] assetNames, BundyAudioCue cue)
+        {
+            string[] names = BundyVoiceTable.Names(cue);
+            AudioClip[] slots = BundyVoiceTable.Fill(names, name => LoadClip(bundle, assetNames, name), out int missing);
+            if (missing > 0)
+                LogWarning($"Voice clips missing for {cue}: {missing} of {names.Length}; those lines are silent on this machine.");
+            return slots;
+        }
+
         private static AudioClip LoadClip(AssetBundle bundle, string[] assetNames, string shortName)
         {
             if (string.IsNullOrEmpty(shortName))
@@ -873,6 +745,10 @@ namespace Y4NGZCompany.Escalations.Bundy
             s_looseClips = new Dictionary<string, AudioClip>(StringComparer.OrdinalIgnoreCase);
             foreach (AudioClip clip in CompressedContractAudio.LoadBundyClips())
                 s_looseClips[clip.name] = clip;
+            // #2194: voice clips Contracted does not carry itself come from Y4NGZContent's voice pack.
+            foreach (AudioClip clip in BundyVoicePack.Clips())
+                if (!s_looseClips.ContainsKey(clip.name))
+                    s_looseClips[clip.name] = clip;
             try
             {
                 string assemblyDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
@@ -911,60 +787,8 @@ namespace Y4NGZCompany.Escalations.Bundy
             }
         }
 
-        // Minimal RIFF/WAVE reader for the clips we ship: 16-bit PCM, any channel count/rate.
         private static AudioClip LoadWavFile(string path)
-        {
-            byte[] bytes = File.ReadAllBytes(path);
-            if (bytes.Length < 44 ||
-                bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' ||
-                bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E')
-                return null;
-
-            int channels = 0;
-            int sampleRate = 0;
-            int bitsPerSample = 0;
-            int audioFormat = 0;
-            int dataOffset = -1;
-            int dataLength = 0;
-
-            int pos = 12;
-            while (pos + 8 <= bytes.Length)
-            {
-                string chunkId = System.Text.Encoding.ASCII.GetString(bytes, pos, 4);
-                int chunkSize = BitConverter.ToInt32(bytes, pos + 4);
-                int chunkBody = pos + 8;
-                if (chunkId == "fmt ")
-                {
-                    audioFormat = BitConverter.ToInt16(bytes, chunkBody);
-                    channels = BitConverter.ToInt16(bytes, chunkBody + 2);
-                    sampleRate = BitConverter.ToInt32(bytes, chunkBody + 4);
-                    bitsPerSample = BitConverter.ToInt16(bytes, chunkBody + 14);
-                }
-                else if (chunkId == "data")
-                {
-                    dataOffset = chunkBody;
-                    dataLength = Math.Min(chunkSize, bytes.Length - chunkBody);
-                }
-
-                pos = chunkBody + chunkSize + (chunkSize & 1);
-            }
-
-            if (audioFormat != 1 || bitsPerSample != 16 || channels <= 0 || sampleRate <= 0 || dataOffset < 0 || dataLength <= 0)
-                return null;
-
-            int sampleCount = dataLength / 2;
-            int frameCount = sampleCount / channels;
-            if (frameCount <= 0)
-                return null;
-
-            var samples = new float[sampleCount];
-            for (int i = 0; i < sampleCount; i++)
-                samples[i] = BitConverter.ToInt16(bytes, dataOffset + i * 2) / 32768f;
-
-            AudioClip clip = AudioClip.Create(Path.GetFileNameWithoutExtension(path), frameCount, channels, sampleRate, false);
-            clip.SetData(samples, 0);
-            return clip;
-        }
+            => Y4NGZCompany.Contracts._Shared.ContractAudioLoader.DecodePcmWavFile(path);
 
         private static void LogInfo(string message)
         {

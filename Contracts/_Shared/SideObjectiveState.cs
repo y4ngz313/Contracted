@@ -17,7 +17,7 @@ namespace Y4NGZCompany.Contracts._Shared
     {
         internal static SideObjectivePhase Phase => SideObjectiveNetwork.Publication.Phase;
 
-        /// <summary>OPTIONAL header payload: an interior display name, TRIAL, or empty; hidden is empty.</summary>
+        /// <summary>Optional header payload: an interior display name, a trial's moon (#1684) or TRIAL, or empty; hidden is empty.</summary>
         internal static string Title => SideObjectiveNetwork.Publication.Title;
 
         /// <summary>The one row for the current phase; default while hidden.</summary>

@@ -4,6 +4,8 @@ using UnityEngine;
 using UnityEngine.Rendering.HighDefinition;
 using UnityEngine.UI;
 
+using Y4NGZCompany.Experience.Fonts;
+
 namespace Y4NGZCompany.Contracts.WasteDisposal
 {
     /// <summary>
@@ -202,7 +204,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             // Manually driven (enabled = false, rendered via explicit Camera.Render()
             // calls). Under HDRP a camera without HDAdditionalCameraData cannot resolve
             // into its assigned RenderTexture and instead stomps the backbuffer with its
-            // clear color. Mirrors ShipTurretController.Core.cs's manual-camera pattern.
+            // clear color.
             HDAdditionalCameraData hdrp = cameraObject.AddComponent<HDAdditionalCameraData>();
             hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
             hdrp.backgroundColorHDR = _camera.backgroundColor;
@@ -353,7 +355,11 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         {
             try
             {
-                if (HUDManager.Instance?.clockNumber?.font != null)
+                // #1614: prefer the game's true distance-field 3270 font to the clock's bitmap one, which
+                // stays the fallback. Either way the text draws with the font's own default material.
+                if (VanillaFonts.TryGetHud3270Sdf(out TMP_FontAsset sdf))
+                    text.font = sdf;
+                else if (HUDManager.Instance?.clockNumber?.font != null)
                     text.font = HUDManager.Instance.clockNumber.font;
                 else if (TMP_Settings.defaultFontAsset != null)
                     text.font = TMP_Settings.defaultFontAsset;

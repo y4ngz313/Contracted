@@ -3,11 +3,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     internal enum BlacksiteJobKind { Objective, Egress, Infiltrate, Guard, Sweep, Escort, Rally, PlayerResponse, Backup }
     internal enum BlacksiteJobPhase { Travel, Waiting, Approach, Interact, Carry, Load, Recover, Holding }
-    // #874 Q1: Unreachable closes an attempt whose goal this member cannot reach, so the planner
+    // Unreachable closes an attempt whose goal this member cannot reach, so the planner
     // answers it with a DIFFERENT goal instead of retrying the same one. Appended last.
     internal enum BlacksiteJobResult { Continue, Reassign, LocalFailure, Completed, Invalidated, Unreachable }
-    // #874 S4: only the causes something still produces. The stall causes went with the stall
-    // clocks (BlacksiteMotionMonitor is the one progress judge).
+    // Only causes something produces. A stall is not one of them: BlacksiteMotionMonitor is the
+    // one progress judge.
     internal enum BlacksiteBlockedCause { None, NoReachableCandidate, PlanningBudget }
     // How an assignment attempt ended. Interrupted covers everything the squad did not cause -
     // player theft, crew storage, a casualty, a stun, an immediate cargo threat, a deliberate
@@ -16,11 +16,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     // Runtime job progress: target identity survives a blocked assignee, and motion alone is not
     // progress. Objective identity, one assignment attempt and a movement replan are separate
     // things: an attempt is opened explicitly (BeginAttempt) and closed explicitly (Finish).
-    // #874 S4: a job is a WORK record - attempt identity and the closest-approach watermark the
-    // reachability rule reads. It no longer closes anything on time without closure: that was a
-    // second stall detector, and BlacksiteMotionMonitor is the one progress judge.
-    // #1293 R2: and it carries no budgets. An assignment ends when the planner replaces or releases
-    // it, on arrival, or on the ledger's miss; a dwell keeps its declared duration on its owner.
+    // A job is a WORK record - attempt identity and the closest-approach watermark the
+    // reachability rule reads. It closes nothing on time without closure (BlacksiteMotionMonitor
+    // is the one progress judge) and carries no budgets: an assignment ends when the planner
+    // replaces or releases it, on arrival, or on the ledger's miss; a dwell keeps its declared
+    // duration on its owner.
     internal sealed class BlacksiteRaidJob
     {
         internal ulong Owner { get; private set; }
@@ -37,13 +37,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // every attempt at its release point, so this must stay zero in the modelled flow.
         internal int StaleAttemptsClosed { get; private set; }
         private float _bestRemaining = float.PositiveInfinity;
-        // #874 S4.2: read-only. The [UAT][Objective] event=closed line's best= field is this
-        // watermark.
+        // Read-only. The [UAT][Objective] event=closed line's best= field is this watermark.
         internal float BestRemaining => _bestRemaining;
-        // Only Tick's measured distance closure advances this; Retarget and phase changes establish
-        // baselines and never count. Printed and pinned by the regressions; it judges nothing.
-        internal int DistanceProgressCount { get; private set; }
-        // #1305 G4 (R17): non-Waiting observes in a row with no new best, a cart lease's progress fact (reset by a new best, Waiting, BeginAttempt, Retarget, Finish). #1305 H4: and a staged cart's magnet pull.
+        // Non-Waiting observes in a row with no new best (reset by a new best, Waiting, BeginAttempt, Retarget,
+        // Finish): the progress fact of a cart lease, a staged cart's magnet pull and a pair's wait at its
+        // crossing leg's approach.
         internal int ObservesWithoutProgress { get; private set; }
         private bool _observed, _assigned;
         // The goal the watermark measures against was replaced (world crossing, container lock to
@@ -56,11 +54,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _observed = !float.IsNaN(remaining);
             _bestRemaining = _observed ? remaining : float.PositiveInfinity;
         }
-        // #989 C1: the same goal MOVED, because the target itself moved (a walking witness). Track
-        // keeps the ALL-TIME-BEST watermark: it seeds the baseline only on the first observation of
-        // an attempt, so the only thing that can credit progress is Tick's own closure epsilon
-        // against the best distance the attempt ever reached. A receding goal is not progress
-        // (#989 round 2: a recent-max ratchet re-credited every oscillation).
+        // The same goal MOVED, because the target itself moved (a walking witness). Track keeps the
+        // ALL-TIME-BEST watermark: it seeds the baseline only on the first observation of an
+        // attempt, so the only thing that can credit progress is Tick's own closure epsilon against
+        // the best distance the attempt ever reached. A receding goal is not progress, and neither
+        // is its return to a distance already reached.
         internal void Track(float now, float remaining)
         {
             if (float.IsNaN(remaining) || _observed) return;
@@ -71,7 +69,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (_assigned) { StaleAttemptsClosed++; Finish(false); }
             Generation++; Result = BlacksiteJobResult.Continue; LastProgressAt = now; _assigned = true;
-            DistanceProgressCount = 0; ObservesWithoutProgress = 0;
+            ObservesWithoutProgress = 0;
             Bind(owner, now, kind);
         }
         // Rebinding a still-open attempt (replan, phase or goal churn) keeps its identity.
@@ -87,10 +85,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
         internal BlacksiteJobResult Finish(bool completed)
         {
-            _assigned = false; _observed = false; ObservesWithoutProgress = 0; // #1305 H4: a staged cart's pull starts from zero
+            _assigned = false; _observed = false; ObservesWithoutProgress = 0; // a staged cart's pull starts from zero
             return Result = completed ? BlacksiteJobResult.Completed : BlacksiteJobResult.Invalidated;
         }
-        // #874 Q1: the attempt's goal cannot be reached by its member. Closed ONCE: an open attempt
+        // The attempt's goal cannot be reached by its member. Closed ONCE: an open attempt
         // is closed Unreachable; one already closed Invalidated is the same episode, so its verdict
         // is named rather than a second closure made; any other closed verdict is kept.
         internal BlacksiteJobResult FinishUnreachable()
@@ -109,31 +107,29 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => wasObject != nowObject || wasOutside != nowOutside || DutyClass(was) != DutyClass(now);
         private static BlacksiteJobKind DutyClass(BlacksiteJobKind kind)
             => kind == BlacksiteJobKind.Escort ? BlacksiteJobKind.Sweep : kind;
-        // One observation: its phase and the watermark (progress: a new best by `gain`; #1305 H4: 5 cm for a magnet pull). A wait
-        // or a NaN sample measures nothing; #874 S6.1: a phase change never re-baselines, a changed goal is declared by Retarget.
+        // One observation: its phase and the watermark (progress: a new best by `gain`; 5 cm for a magnet pull). A wait
+        // or a NaN sample measures nothing; a phase change never re-baselines, a changed goal is declared by Retarget.
         internal void Tick(float now, BlacksiteJobPhase phase, float remaining, float gain = .5f)
         {
             Phase = phase;
             if (phase == BlacksiteJobPhase.Waiting) { ObservesWithoutProgress = 0; return; }
             if (!_observed && !float.IsNaN(remaining)) { _bestRemaining = remaining; _observed = true; }
             if (!float.IsNaN(remaining) && remaining < _bestRemaining - gain)
-            { _bestRemaining = remaining; LastProgressAt = now; DistanceProgressCount++; ObservesWithoutProgress = 0; }
+            { _bestRemaining = remaining; LastProgressAt = now; ObservesWithoutProgress = 0; }
             else ObservesWithoutProgress++;
         }
     }
     // Bounded per-objective attempt history, independent of the local pickup probe. Every attempt
     // the squad itself failed escalates the objective's retry backoff (1, 3, 6, 12, 24 s, capped);
     // MaxFailures spends the history. What happens then is BlacksiteObjectivePolicy's decision:
-    // #1219 A4 withdraws a spent mission objective (MissionAttemptsExhausted) instead of re-arming
-    // it at the capped 24 s backoff without limit, and a loot record withdraws as before.
+    // it withdraws a spent mission objective (MissionAttemptsExhausted) rather than re-arming it
+    // at the capped 24 s backoff without limit, and a spent loot record withdraws too.
     // An interrupted attempt is not the objective's fault and neither counts nor escalates.
-    // #1219 A4: acquisition alone no longer clears the history. On 2026-09-26 (Test 3 round 1) a
-    // stuck cart ran 19 attempts and 8 acquisitions, and each acquisition closed Completed and
-    // refilled the budget. Only haul progress clears it (CreditHaulProgress): NEW ground on the
-    // objective's carry goals (ObserveCarry), or a record that completed its haul (staged, loaded,
-    // delivered, witness completed). Per-attempt closure was not enough: the same cart moved 9.3 m
-    // in attempt 2, and attempt 14 re-hauled it 34.7 m back to that best after a player had pushed
-    // it back along its route, which cleared a 5/6 history and left the cart never withdrawn.
+    // Acquisition alone does not clear the history, so a cart acquired again and again while it
+    // cannot move still spends it. Only haul progress clears it (CreditHaulProgress): NEW ground on
+    // the objective's carry goals (ObserveCarry), or a record that completed its haul (staged,
+    // loaded, delivered, witness completed). Ground counts against the objective's best across
+    // attempts, so re-hauling a cart over ground a player pushed it back across is not new ground.
     internal sealed class BlacksiteObjectiveAttempts
     {
         internal const int MaxFailures = 6;
@@ -141,9 +137,33 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal int Failures { get; private set; }
         internal bool Exhausted => Failures >= MaxFailures;
         internal void Fail() { if (Failures < MaxFailures) Failures++; }
-        // #1219 A4: the one way the history is cleared.
+        // The one way the failure count is cleared.
         internal void CreditHaulProgress() { Failures = 0; }
-        // #1219 A4: the objective's haul ground, kept across attempts as one set per world (inside,
+        // Failed stands are kept for the round so a released attempt is not sent back to the same
+        // place. The next slot evicts the oldest; neither an attempt close nor haul progress clears
+        // these points.
+        private readonly float[] _failedStands = new float[MaxFailures * 3];
+        private int _failedStandCount, _nextFailedStand;
+        internal int FailedStands => _failedStandCount;
+        internal void NoteFailedStand(float x, float y, float z)
+        {
+            int offset = _nextFailedStand * 3;
+            _failedStands[offset] = x; _failedStands[offset + 1] = y; _failedStands[offset + 2] = z;
+            if (++_nextFailedStand == MaxFailures) _nextFailedStand = 0;
+            if (_failedStandCount < MaxFailures) _failedStandCount++;
+        }
+        internal bool IsFailedStand(float x, float y, float z, float radiusMetres)
+        {
+            float radiusSquared = radiusMetres * radiusMetres;
+            int end = _failedStandCount * 3;
+            for (int i = 0; i < end; i += 3)
+            {
+                float dx = x - _failedStands[i], dy = y - _failedStands[i + 1], dz = z - _failedStands[i + 2];
+                if (dx * dx + dy * dy + dz * dz < radiusSquared) return true;
+            }
+            return false;
+        }
+        // The objective's haul ground, kept across attempts as one set per world (inside,
         // outside), each measured against that world's carry goal: the inside main entrance, then
         // the delivery point. In each world HaulBest is the lowest routed remaining any carry has
         // reached on its goal, and the baseline is the first routed sample, then the best at the
@@ -203,13 +223,27 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return true;
         }
         // Completed and Interrupted closes leave the history as it is; only a squad failure counts.
-        // #1233 S1 (rule 3): a drop the cart's stuck verdict answered is terminal, no squad failure.
-        internal static BlacksiteAttemptOutcome DropOutcome(BlacksiteAttemptOutcome dropped, bool cartAnswered) => cartAnswered ? BlacksiteAttemptOutcome.Interrupted : dropped;
         internal void Close(BlacksiteAttemptOutcome outcome)
         {
             if (outcome == BlacksiteAttemptOutcome.Failed) Fail();
         }
         internal float RetryAt(float now) => now + Backoff[Math.Min(Math.Max(Failures - 1, 0), Backoff.Length - 1)];
+        // The record's stuck memory. Only the motor's own refusal feeds it: a route-proved release disarms it, and a
+        // second motor refusal within samePoseMetres of the armed pose and on the same leg (each leg lies in one world)
+        // latches it. Latched for the record's life: a Stuck record is never reserved by a soldier again
+        // (SelectOperator), and its release is answered by CartStuckAnswer.
+        private bool _armed, _armedOutside;
+        private float _armedX, _armedY, _armedZ;
+        internal bool Stuck { get; private set; }
+        internal void NoteBlocked(float x, float y, float z, float samePoseMetres, bool outside)
+        {
+            if (Stuck) return;
+            float dx = x - _armedX, dy = y - _armedY, dz = z - _armedZ;
+            if (_armed && outside == _armedOutside && dx * dx + dy * dy + dz * dz <= samePoseMetres * samePoseMetres) { Stuck = true; return; }
+            _armed = true; _armedX = x; _armedY = y; _armedZ = z; _armedOutside = outside;
+        }
+        internal void Disarm() => _armed = false;
+        internal string StuckToken => Stuck ? "latched" : _armed ? "armed" : "none";
     }
 }
 

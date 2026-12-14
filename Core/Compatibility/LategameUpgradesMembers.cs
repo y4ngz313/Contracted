@@ -96,6 +96,10 @@ namespace Y4NGZCompany.Core.Compatibility
         internal const string ExtractPlayerType = "MoreShipUpgrades.UpgradeComponents.Items.Contracts.Extraction.ExtractPlayerScript";
         internal const string PentagramType = "MoreShipUpgrades.UpgradeComponents.Items.Contracts.Exorcism.PentagramScript";
         internal const string BombDefusalType = "MoreShipUpgrades.UpgradeComponents.Items.Contracts.BombDefusal.BombDefusalScript";
+        internal const string ContractObjectType = "MoreShipUpgrades.UpgradeComponents.Contracts.ContractObject";
+        internal const string ContractObjectStartMethod = "Start";
+        internal const string ContractObjectContractTypeField = "contractType";
+        internal const string ContractObjectSetPositionField = "SetPosition";
 
         internal const string UpgradeBusType = "MoreShipUpgrades.Managers.UpgradeBus";
         internal const string LategameConfigurationType = "MoreShipUpgrades.Configuration.LategameConfiguration";
@@ -228,7 +232,7 @@ namespace Y4NGZCompany.Core.Compatibility
             new LguMemberRequirement(BombDefusalType, BombStateChangeClientRpcMethod, LguMemberKind.Method, false, "Private", 1, false,
                 "counting wires as they are cut, and detecting a detonation"),
             new LguMemberRequirement(BombDefusalType, BombTimerField, LguMemberKind.Field, false, "Private", -1, false,
-                "the device's own countdown, for the DEADLINE status line"),
+                "the device's own countdown, for the DETONATION status line"),
 
             new LguMemberRequirement(UpgradeBusType, null, LguMemberKind.Type, false, "Public", -1, false,
                 "the configuration root"),
@@ -248,6 +252,15 @@ namespace Y4NGZCompany.Core.Compatibility
                 "the extermination configuration section"),
             new LguMemberRequirement(ExterminationConfigurationType, AmountSpawnsProperty, LguMemberKind.Property, false, "Public", -1, false,
                 "how many hoarding bugs an extermination contract releases"),
+
+            new LguMemberRequirement(ContractObjectType, null, LguMemberKind.Type, false, "Assembly", -1, false,
+                "base behaviour that places LGU's five primary contract objectives"),
+            new LguMemberRequirement(ContractObjectType, ContractObjectStartMethod, LguMemberKind.Method, false, "Public", 0, false,
+                "routing LGU contract objectives through Y4NGZCore room placement"),
+            new LguMemberRequirement(ContractObjectType, ContractObjectContractTypeField, LguMemberKind.Field, false, "Family", -1, false,
+                "identifying which LGU contract an objective belongs to before placement"),
+            new LguMemberRequirement(ContractObjectType, ContractObjectSetPositionField, LguMemberKind.Field, false, "Public", -1, false,
+                "disabling LGU's random vent teleport after Y4NGZCore places the objective"),
         };
     }
 }

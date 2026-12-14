@@ -2,11 +2,9 @@ using System;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
-    // #947 S12 U2: NoEffect is APPENDED, so no existing ordinal moves and the four existing reasons
-    // keep their exact meaning. It is the residual verdict: the band is right, the contact is seen,
-    // the lane is clear, and a whole magazine still produced nothing.
-    // #1219 F2: Strafe is appended the same way. It is the stand-up fight's own movement: in the
-    // band, seen, lane clear, and the member has held one spot for a whole StrafeIntervalSeconds.
+    // NoEffect is the residual verdict: the band is right, the contact is seen, the lane is clear,
+    // and a whole magazine still produced nothing. Strafe is the stand-up fight's own movement: in
+    // the band, seen, lane clear, and the member has held one spot for a whole StrafeIntervalSeconds.
     internal enum BlacksiteRepositionReason { None, TooClose, OutOfRange, LostSight, BlockedLane, NoEffect, Strafe }
     internal enum BlacksiteNoContactAction { ResumeDuty, FinishAction, ContinueReposition, Hold, Search }
     internal enum BlacksiteFireReadiness
@@ -15,42 +13,38 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         NoTarget, Ineligible, OutOfRange, LostSight, Acquiring, Settling, FriendlyLane,
         PoseMissing, PoseNotEngaged, PoseBlending, HandsBusy, GripMisaligned,
         AnimatorMissing, AnimatorTransition, AnimationState, BodyMisaligned, RifleMisaligned, ApproachBlocked,
-        // #874 S2.1: inside the melee reach but outside its facing cone. The per-tick facing step
-        // owns that frame; issuing another destination there is what froze the v11 raiders.
+        // Inside the melee reach but outside its facing cone. The per-tick facing step owns that
+        // frame; issuing another destination there freezes the raider.
         Turning,
-        // #874 S7.2: appended, never inserted, so no existing ordinal moves. HoldingLane is the
-        // melee stance for a lane ring that is occupied now while the contact itself is still
-        // reachable: hold, face, retry the ring from a rotated bearing on the next engagement.
-        // ApproachBlocked keeps its old meaning, which is now the narrower one - no route to the
-        // contact at all, where handing the planner an alternative approach is still correct.
-        // #1271 S3a: ApproachBlocked is also the rifle's verdict when its search finds neither cover
-        // nor an approach. Nothing persists these ordinals, so a removed value moves no stored state.
+        // HoldingLane is the melee stance for a lane ring that is occupied now while the contact
+        // itself is still reachable: hold, face, retry the ring from a rotated bearing on the next
+        // engagement. ApproachBlocked is the narrower case - no route to the contact at all, where
+        // handing the planner an alternative approach is correct - and also the rifle's verdict
+        // when its search finds neither cover nor an approach. Nothing persists these ordinals.
         HoldingLane,
-        // #874 S10.3: appended, never inserted, so no existing ordinal moves. The suppression point
-        // is older than BlacksiteCombatController.SuppressionStaleSeconds, so it describes the
-        // geometry the contact left rather than the contact. A stance, not a failure to act: the
-        // member keeps its target, its facing and its memory and simply does not fire at a wall.
+        // The suppression point is older than BlacksiteCombatController.SuppressionStaleSeconds,
+        // so it describes the geometry the contact left rather than the contact. A stance, not a
+        // failure to act: the member keeps its target, its facing and its memory and simply does
+        // not fire at a wall.
         SuppressionStale
     }
 
     /// <summary>
-    /// #1019 S5: what the engagement DID this decision, in eight values, beside the twenty-eight
+    /// What the engagement DID this decision, in eight values, beside the twenty-eight
     /// above rather than instead of them.
     ///
     /// Every DECISION reads this; every REPORT keeps <see cref="BlacksiteFireReadiness"/> as its
     /// detail, so <c>reason=</c> on [UAT][CombatDecision] and [UAT][Melee] keeps its 28-value
-    /// vocabulary and the thirteen native string comparisons against
-    /// <c>LastBatonReadiness.ToString()</c> and <c>FireReadiness.ToString()</c> are unchanged.
+    /// vocabulary, which the native string comparisons against
+    /// <c>LastBatonReadiness.ToString()</c> and <c>FireReadiness.ToString()</c> read.
     /// score.ps1 parses no readiness value at all (it has no CombatDecision, Shot, Melee or Baton
-    /// parser; design note A.10), so this collapse costs the scorer nothing.
+    /// parser), so this collapse costs the scorer nothing.
     ///
-    /// #1020 S6 asked which of the readiness values no longer occur once the legacy decision
-    /// path is deleted, and the answer is NONE: every value's producers live in
-    /// BlacksiteCombatController, …Equipment.cs, BlacksiteSoldierAimPose and
-    /// BlacksiteSoldierAI.GetCombatAimReadiness, all of them reached through
-    /// TryExecuteSelectedCombat, which is what the one decision core calls. So S6 deletes no value
-    /// and PROVES the set instead: BlacksiteTierOneRegression asserts this switch's mapping value
-    /// by value and asserts that all eight outcomes are produced (design note C.4, ruling G4).
+    /// Every readiness value has a live producer in BlacksiteCombatController, …Equipment.cs,
+    /// BlacksiteSoldierAimPose or BlacksiteSoldierAI.GetCombatAimReadiness, all of them reached
+    /// through TryExecuteSelectedCombat, which is what the one decision core calls.
+    /// BlacksiteTierOneRegression asserts this switch's mapping value by value and asserts that
+    /// all eight outcomes are produced.
     /// </summary>
     internal enum BlacksiteEngagementOutcome : byte
     {
@@ -72,11 +66,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         NoContact = 7
     }
 
+    // What BlacksiteCombatController.ResolveAuthoritativeShot does with one hit before its body
+    // checks (BlacksiteCombatPolicy.RoundHitStep). Classify goes on to the teammate, player, enemy,
+    // trigger and world checks; Drone ends the round on the courier drone; PassThrough skips the hit.
+    internal enum BlacksiteRoundHitStep : byte { Classify = 0, Drone = 1, PassThrough = 2 }
+
     // Pure decisions shared by the runtime and the encounter regression harness.
     internal static class BlacksiteCombatPolicy
     {
         /// <summary>
-        /// #1019 S5: the 28 readiness values collapsed to the eight outcomes a DECISION is taken
+        /// The 28 readiness values collapsed to the eight outcomes a DECISION is taken
         /// on. Total over the enum and exhaustive by construction - every value has an explicit
         /// arm and the default is <see cref="BlacksiteEngagementOutcome.NotArmed"/>, which is the
         /// safe answer for a value this switch has not been taught (a member that does not act is
@@ -147,94 +146,43 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float BodyAimToleranceDegrees = 18f;
         internal const float RifleAimToleranceDegrees = 10f;
 
-        // #1064 WP3: the hands arbitration, as three pure rules so the headless suites pin the
-        // production decision rather than restating it.
-        //
-        // ArmedDwellSeconds is a GUARD, not the fix for the 2026-09-15 D3 flip. That flip - a 20 ms
-        // `from=Disabled, to=Ready` immediately followed by `from=Ready, to=Disabled`, once per
-        // member on a roughly one-second round robin - is closed by narrowing the traversal arm of
-        // CurrentHandOwner to Navigator.RequiresBothHands, and by that alone. Against the CURRENT
-        // disable set this dwell never fires, and that is stated rather than discovered: every
-        // source in that set is reported immediate by the caller, and the one non-immediate claim
-        // the arbitration can see - the replicated _climbingPose - is derived on the host from the
-        // same facts as RequiresBothHands one frame earlier, so in the single trailing frame where
-        // it is true on its own the weapon is already Disabled and there is no dwell to hold.
-        //
-        // What it buys is that a FUTURE non-immediate claim cannot reintroduce the twitch: once a
-        // weapon is armed it stays armed for this long unless something that PHYSICALLY owns the
-        // hands or the body says otherwise (a two-hand traversal leg, cargo, the carry handback, an
-        // elevator ride, a teleport, stun or death - all of which the caller reports as immediate).
-        // 1.5 s is two orders above the flip it is sized against. BlacksiteReactiveRegression drives the claim
-        // synthetically so the rule is pinned even though production no longer reaches it.
-        internal const float ArmedDwellSeconds = 1.5f;
-
-        /// <summary>
-        /// #1064 WP3: true while an armed weapon is inside its dwell and a non-immediate stow
-        /// request must be refused. <paramref name="armedAt"/> is the time the weapon last left
-        /// <c>Disabled</c>; a weapon that has never armed passes <c>float.NegativeInfinity</c> and
-        /// is never held.
-        /// </summary>
-        internal static bool HoldsArmedDwell(float now, float armedAt)
-            => !float.IsNegativeInfinity(armedAt) && !float.IsNaN(armedAt) && now - armedAt < ArmedDwellSeconds;
-
-        /// <summary>
-        /// #1064 WP3: an <see cref="BlacksiteThreatIntent.Engage"/> decision over a LIVE EXACT
-        /// contact beats an interruptible claim on the hands. <paramref name="handsPhysicallyTaken"/>
-        /// is a leg that needs both hands, cargo, the carry handback or an incapacitated actor -
-        /// none of which an intent can argue with - and <paramref name="bodyAvailable"/> is false
-        /// while a motor owns the body (an elevator ride, an entrance teleport, stun, an
-        /// uninitialised or non-combat lifecycle). What is left is a claim the member could drop,
-        /// and a member that has decided to fight drops it.
-        ///
-        /// Like <see cref="ArmedDwellSeconds"/> this is a GUARD rather than a live path: against
-        /// the current disable set there is no arbitrable claim for it to win, because the one
-        /// non-immediate source - the replicated <c>_climbingPose</c> - only trails a leg that has
-        /// already stowed the weapon. It is the rule a future soft claim is answered by, pinned
-        /// value by value in BlacksiteReactiveRegression.
-        /// </summary>
-        internal static bool EngagementWinsHands(
-            BlacksiteThreatIntent intent, bool hasExactContact, bool handsPhysicallyTaken, bool bodyAvailable)
-            => intent == BlacksiteThreatIntent.Engage && hasExactContact && !handsPhysicallyTaken && bodyAvailable;
-
-        // #1064 WP3: the per-round alignment gate is read at the band a MOVING body can actually
-        // hold when the member reaching it is moving. #1219 F2: that is now the ordinary case - the
-        // readiness steps no longer stop the body, a committed combat step keeps walking through
-        // the ramp, the settle and the burst (at FiringWalkSpeed while a burst fires), and only the
-        // movement decision itself holds a member that has nowhere to go. The aim
-        // overlay and the look/spine IK solve toward the point every frame, but the base locomotion
-        // clip swings the torso and the muzzle with each stride, and the 2026-09-15 D1 capture spent
-        // nine consecutive thinks (2.45 s) between two bursts refused by
-        // BodyMisaligned/RifleMisaligned while the member was repositioning on a visible contact.
-        // The band is WIDENED while moving rather than removed: a stationary shot is still held to
-        // 18/10 degrees exactly as before.
+        // The per-round alignment gate is read at the band a MOVING body can actually hold when the
+        // member reaching it is moving. That is the ordinary case: the readiness steps do not stop
+        // the body, a committed combat step keeps walking through the ramp, the settle and the
+        // burst (at FiringWalkSpeed while a burst fires), and only the movement decision itself
+        // holds a member that has nowhere to go. The aim overlay and the look/spine IK solve toward
+        // the point every frame, but the base locomotion clip swings the torso and the muzzle with
+        // each stride, so the standing band refuses a repositioning member's bursts as
+        // BodyMisaligned/RifleMisaligned for think after think on a visible contact. The band is
+        // WIDENED while moving rather than removed: a stationary shot is held to 18/10 degrees.
         internal const float MovingShotSpeedThreshold = .5f;
         internal const float MovingAimToleranceBonusDegrees = 6f;
 
-        /// <summary>#1064 WP3: is this member's own planar speed a walking shot rather than a standing one.</summary>
+        /// <summary>Is this member's own planar speed a walking shot rather than a standing one.</summary>
         internal static bool IsMovingShot(float planarSpeed)
             => !float.IsNaN(planarSpeed) && planarSpeed > MovingShotSpeedThreshold;
 
-        // #874 S7.2/S7.3: the two numbers combat arbitration is decided on. Both live here, beside
-        // the S2.1b envelope and not inside it, because neither is a reach measurement and neither
-        // may be read as one: the envelope below is spent exactly and does not move.
+        // The two numbers combat arbitration is decided on. Both live here, beside the measured
+        // reach envelope and not inside it, because neither is a reach measurement and neither may
+        // be read as one: the envelope below is spent exactly and does not move.
         //
-        // MaximumEngagementDistance is the rifle's own engagement ceiling. It was a private const
-        // in BlacksiteCombatController; it moved here unchanged so ThreatRadius can be derived from
-        // it in one Unity-free place rather than transcribed, and the controller now reads it back.
+        // MaximumEngagementDistance is the rifle's own engagement ceiling. It lives here so
+        // ThreatRadius is derived from it in one Unity-free place, and BlacksiteCombatController
+        // reads it back.
         internal const float MaximumEngagementDistance = 11f;
         // The navigator's ordinary goal hysteresis: a destination less than one metre from the last
-        // one is not re-issued (BlacksiteNavigator.cs:161, reissueThreshold 1f on a squared
+        // one is not re-issued (the navigator's reissueThreshold, compared on a squared
         // magnitude). One agent step, in other words.
         internal const float NavigatorGoalHysteresisMetres = 1f;
         // A contact a rifle would already be shooting at, or one that is a single goal re-issue
         // outside that, is a threat for EVERY role - cover, assist search, guard or carrier. 12 m.
-        // Above every stand-off the 2026-09-09 run produced (8.25 to 9.07 m), so the members that
-        // stood and watched at those ranges are inside it, and well outside BatonAttackRange, which
-        // is the inner threat band rather than a competitor to this one.
+        // Above the 8.25 to 9.07 m ranges members have been seen standing and watching at, so they
+        // are inside it, and well outside BatonAttackRange, which is the inner threat band rather
+        // than a competitor to this one.
         internal const float ThreatRadius = MaximumEngagementDistance + NavigatorGoalHysteresisMetres;
 
         /// <summary>
-        /// #1011 A3 (observed failure O3): how far a squadmate may be held by a monster and still
+        /// How far a squadmate may be held by a monster and still
         /// be this member's business.
         ///
         /// It is <see cref="ThreatRadius"/> exactly, and deliberately so rather than by accident: a
@@ -246,7 +194,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float RescueRadius = ThreatRadius;
 
         /// <summary>
-        /// #1011 A3: whether a captured squadmate at <paramref name="allyDistance"/> metres is
+        /// Whether a captured squadmate at <paramref name="allyDistance"/> metres is
         /// close enough to make its captor this member's preferred target. The pure half of the
         /// acquisition rule, so <c>BlacksiteBehaviourRegression</c> pins the runtime's own test
         /// rather than a transcription of it.
@@ -259,10 +207,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal static bool RescueTakesPriority(float allyDistance, float radius = RescueRadius)
             => allyDistance >= 0f && allyDistance <= radius;
 
-        // #988 B3: an alert about a monster is an ORDER, not a notification. The 2026-09-12 run
-        // told members 1, 2 and 3 about a crawler at 18 to 20 m and members 2 and 3 answered with
-        // `respondedAt=none`; they engaged only when it walked up to them 15 s later, so a 4v1
-        // was fought as four sequential 1v1s.
+        // An alert about a monster is an ORDER, not a notification: an alert that only informs
+        // leaves the told members standing until the contact walks up to them, and a 4v1 is
+        // fought as four sequential 1v1s.
         //
         // Two radii, and they are different questions. The REPORTER has to be in the fight for the
         // report to be an order at all, which is ThreatRadius - the same 12 m every other threat
@@ -273,39 +220,38 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // from further out than its own squadmate can live, an order arrives after the fight it was
         // meant for.
         //
-        // #1065 WP4: SoldierHealth doubled to 20, so the victim this radius was measured against -
-        // one taking a 2-force bite every 0.77 s - now lives 7.7 s rather than 3.85 s. The radius
-        // is deliberately NOT widened with it. 18 m was derived as the furthest an order can still
-        // be useful from, the doubling only turns that equality into margin, and a wider order
-        // radius is a squad-formation change nobody has asked for.
+        // At SoldierHealth 20 the victim this radius is measured against - one taking a 2-force
+        // bite every 0.77 s - lives 7.7 s, so the 3.75 s walk-in is inside it with margin. The
+        // radius is deliberately not widened to that margin: a wider order radius is a
+        // squad-formation change.
         internal const float MonsterAlertOrderRadius = 18f;
         // How long one report keeps ordering. Every fresh report refreshes it, so a live contact
         // holds the order for as long as somebody can see it; 6 s past the last report is one
         // 18 m walk-in plus one baton draw (1.233 s) and no more, so a contact that died or left
         // stops ordering without needing its own release message.
         internal const float MonsterAlertOrderSeconds = 6f;
-        // #988 B3: how long a hit stays a fact (HasRecentDamage): a baton member that has just been
+        // How long a hit stays a fact (HasRecentDamage): a baton member that has just been
         // bitten converges on its live contact (TryConvergeOnOrderedContact) instead of leaving it,
-        // and ResolveThreatIntent's one-rescuer arm reads the same window. 3 s is just under the
-        // 3.85 s a soldier survived a bite cadence, so it never outlives the fight. #1305 H (C2):
-        // it is a fact for convergence only; the decision has no damage lock.
+        // and ResolveThreatIntent's one-rescuer arm reads the same window. 3 s is well under the
+        // 7.7 s a soldier survives a bite cadence, so it never outlives the fight. It is a fact for
+        // convergence only; the decision has no damage lock.
         internal const float DamageCombatLockSeconds = 3f;
-        // #988 round 2, SHOULD-FIX 3: how much closer a rival contact has to be before a held order
+        // How much closer a rival contact has to be before a held order
         // is replaced. It is the melee lane separation, LaneSeparation(BatonLaneSpacingDegrees) =
         // 2 x 1.72 x sin(30) = 1.72 m: one whole lane step, the smallest distance at which two
         // contacts are somewhere different for a member that is walking to a lane on one of them.
         // Below it the two orders are the same errand and the held one keeps the member.
         internal static readonly float MonsterAlertOrderSwapMargin = LaneSeparation(BatonLaneSpacingDegrees);
-        // How often one recipient may be re-ordered at all. #1293 R1: the director issues orders
+        // How often one recipient may be re-ordered at all. The director issues orders
         // from the perception pass for every member whose sight bit holds a Monster row, so a
         // contact seen every pass by four members must not reconsider a third member's order four
         // times a pass.
         internal const float MonsterAlertOrderCooldownSeconds = 1f;
         /// <summary>
-        /// #988 round 2, SHOULD-FIX 3: does a rival contact replace the order this member is
-        /// already holding? Only if it is at least one lane step nearer. Last-writer-wins made a
-        /// raider inside two reporters' radii walk X, Y, X on consecutive thinks; this is the same
-        /// shape as the S10.1 target commitment, and it is Unity-free so the runtime and
+        /// Does a rival contact replace the order this member is already holding? Only if it is at
+        /// least one lane step nearer, so a raider inside two reporters' radii does not walk X, Y,
+        /// X on consecutive thinks. The same shape as the target commitment
+        /// (<see cref="RefusesTargetSwap"/>), and Unity-free so the runtime and
         /// BlacksiteBehaviourRegression ask one question.
         /// </summary>
         internal static bool MonsterAlertOrderReplaces(float heldRange, float rivalRange)
@@ -313,12 +259,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // The order test itself, so the squad director and the regression ask one question.
         internal static bool MonsterAlertOrders(float contactToReporter, float contactToMember)
             => contactToReporter <= ThreatRadius && contactToMember <= MonsterAlertOrderRadius;
-        // #988 B5: when a live monster contact stops standing in the withdrawal's way. Dead, or
+        // An ordered contact the member cannot see gets one approach. Refused for its geometry,
+        // held at the lane, or standing on its approach goal still unseen, the order is yielded; else it is kept.
+        internal static bool MonsterAlertOrderYields(BlacksiteFireReadiness readiness, bool arrivedAtApproach)
+            => Outcome(readiness) is BlacksiteEngagementOutcome.OutOfBand or BlacksiteEngagementOutcome.Holding || arrivedAtApproach;
+        // When a live monster contact stops standing in the withdrawal's way. Dead, or
         // ThreatRadius out - the same 12 m that made it an order in the first place, so the
         // withdrawal is deferred by exactly the contacts combat is fighting and by no others.
         internal const float WithdrawalContactClearRange = ThreatRadius;
 
-        // #1293 R1: inOwnSight is the pass's own-sight bit; its 0.35 s grace is the occlusion hold.
+        // inOwnSight is the pass's own-sight bit; its 0.35 s grace is the occlusion hold.
         internal static BlacksiteNoContactAction NoContactAction(bool memoryAlive, bool committedAction,
             bool repositioning, bool reloading, bool recovering, bool defensiveOnly, bool inOwnSight)
         {
@@ -331,29 +281,25 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return BlacksiteNoContactAction.Search;
         }
 
-        // #947 S12 U2: the rifle's own magazine, moved here from BlacksiteCombatController's private
-        // const block (unchanged value, the controller reads it back) for the same reason
-        // MaximumEngagementDistance moved in S7.2: the rule below is derived from it in one
-        // Unity-free place rather than transcribed, and BlacksiteBehaviourRegression can pin it.
+        // The rifle's own magazine. It lives here, and BlacksiteCombatController reads it back, for
+        // the same reason as MaximumEngagementDistance: the rule below is derived from it in one
+        // Unity-free place, and BlacksiteBehaviourRegression can pin it.
         internal const int MagazineCapacity = 18;
 
-        // #1065 WP4 (owner decision 2026-09-15): the four lethality facts of a squad-versus-monster
-        // fight, named and gathered here because each of them used to be a bare literal at its own
-        // call site and no test could see any of them. They are pinned by BlacksiteTierOneRegression.
+        // The four lethality facts of a squad-versus-monster fight, named and gathered here so a
+        // test can see them. They are pinned by BlacksiteTierOneRegression.
         //
-        // RifleDamagePerRound was the literal 1 in BlacksiteCombatController.ApplyShotDamage. The
-        // 2026-09-15 log is the argument: eight rounds fired, five landed, and an eyeless dog at
-        // enemyHP 12 went 12 -> 7 while it killed six soldiers. At 2 the same dog is six landed
-        // rounds, which one member alone can produce in about 5 s of aimed single fire
-        // (SingleRecoverySeconds .55 + AimSettleSeconds .3 = .85 s a round) or two bursts in about
-        // 2.7 s. That is what MonsterCaptureRearmSeconds below is measured against.
+        // RifleDamagePerRound is what BlacksiteCombatController.ApplyShotDamage deals per landed
+        // round. At 2 an eyeless dog (enemyHP 12) is six landed rounds, which one member alone can
+        // produce in about 5 s of aimed single fire (SingleRecoverySeconds .55 + AimSettleSeconds
+        // .3 = .85 s a round) or two bursts in about 2.7 s. That is what MonsterCaptureRearmSeconds
+        // below is measured against.
         internal const int RifleDamagePerRound = 2;
 
-        // Was 10 (#937, 2026-09-10). Doubled with the rifle so the squad's own exchange rate is
-        // unchanged against a PLAYER - the shotgun and shovel numbers did not move - while a
-        // monster's 25-raw-to-1-force conversion (BlacksiteSoldierAI.ApplyVanillaMonsterDamage)
-        // needs twice as many contacts to take a member off the board. BlacksiteSoldierAI.cs keeps
-        // its own private forwarder of this name so its spawn-state call site is untouched.
+        // Paired with RifleDamagePerRound, so the squad's exchange rate against a PLAYER holds
+        // while a monster's 25-raw-to-1-force conversion
+        // (BlacksiteSoldierAI.ApplyVanillaMonsterDamage) needs twenty force to take a member off
+        // the board. BlacksiteSoldierAI.cs keeps its own private forwarder of this name.
         internal const int SoldierHealth = 20;
 
         // The raw damage a capture applies when its grace expires. It is far above
@@ -361,18 +307,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // - not a survivable damage number - is what makes a rescue possible.
         internal const int CaptureKillRawDamage = 1000;
 
-        // How long a captured member is held before the capture kills. #1065 WP4: every capture
-        // kind now has one. DogGrab used to be special-cased to kill on the CONTACT FRAME in
-        // BlacksiteVanillaMonsters.BeginCapture, so all six 2026-09-15 dog kills went
-        // Captured -> Dead at the same timestamp and no swing, burst or stun could ever have landed
-        // inside the window. A dog is now exactly the Bracken/Flea case: .65 s in which a baton stun
-        // or a killing burst ends the capture and the member walks away.
+        // How long a captured member is held before the capture kills. Every capture kind has one,
+        // DogGrab included: a dog is exactly the Bracken/Flea case, .65 s in which a baton stun or
+        // a killing burst ends the capture and the member walks away.
         internal const float CaptureKillGraceSeconds = .65f;
 
         // A Forest Keeper is the one exception and keeps its own, much longer window (4.7 s), which
-        // is the length of the native EatPlayer animation it is synchronised to. It was already the
-        // only branch in the runtime's killAt expression; naming it here is what lets the test
-        // state that DogGrab is NOT a branch.
+        // is the length of the native EatPlayer animation it is synchronised to. It is the only
+        // branch in the runtime's killAt expression; naming it here is what lets the test state
+        // that DogGrab is NOT a branch.
         internal const float ConsumingCaptureKillGraceSeconds = 4.7f;
 
         /// <summary>
@@ -384,11 +327,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         // How long a captor must wait after ANY capture of its own ends before it may open another
         // one, shared across the whole squad because the cooldown is keyed on the captor. Without
-        // it the dog's kill cadence was travel time alone - it re-armed 1 s after the grab and took
-        // six members in 21.5 s, about 3.6 s apiece. 5 s is the time one surviving member needs to
-        // finish a 12 HP dog unaided at RifleDamagePerRound (six landed rounds, ~5.1 s of aimed
-        // single fire), so a squad that loses one member to a capture always gets a whole kill's
-        // worth of shooting back before it can lose another.
+        // it a dog's kill cadence is travel time alone, about 3.6 s a member. 5 s is the time one
+        // surviving member needs to finish a 12 HP dog unaided at RifleDamagePerRound (six landed
+        // rounds, ~5.1 s of aimed single fire), so a squad that loses one member to a capture
+        // always gets a whole kill's worth of shooting back before it can lose another.
         internal const float MonsterCaptureRearmSeconds = 5f;
 
         // How many rounds may miss before the member has to change something. It is the magazine,
@@ -403,16 +345,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // SingleRecoverySeconds 0.55 + 0.3 = 15.3 s. So NoEffect can never fire sooner than 8 s of
         // continuous shooting: it is an order of magnitude above the 0.35 s sight grace and
         // BlockedLaneGraceSeconds 0.7, which own the short transient causes of a miss. Half a
-        // magazine (9 rounds, 4.0 to 7.7 s) was rejected for sitting too close to them.
+        // magazine (9 rounds, 4.0 to 7.7 s) would sit too close to them.
         internal const int NoEffectRounds = MagazineCapacity;
 
-        // roundsWithoutEffect defaults to 0, "nothing has missed", so the eight existing
-        // BlacksiteTierOneRegression cases - every one of them about the four older reasons - keep
-        // asking the question they already asked, in a file this unit does not own. The runtime
-        // caller, BlacksiteCombatController.UpdateTacticalMovement, always passes its real count.
-        // #1219 F2: strafeDue is the caller's cadence clock (StrafeIntervalSeconds since his last
-        // move ended), false by default for the same reason.
-        // #1293 R1: visible is the pass's own-sight bit; its 0.35 s grace is the corner-peek grace.
+        // roundsWithoutEffect defaults to 0, "nothing has missed", so the BlacksiteTierOneRegression
+        // cases about the first four reasons ask only about them. The runtime caller,
+        // BlacksiteCombatController.UpdateTacticalMovement, always passes its real count.
+        // strafeDue is the caller's cadence clock (StrafeIntervalSeconds since his last move
+        // ended), false by default for the same reason.
+        // visible is the pass's own-sight bit; its 0.35 s grace is the corner-peek grace.
         internal static BlacksiteRepositionReason RepositionReason(
             float distance, bool visible, float blockedLaneSeconds,
             int roundsWithoutEffect = 0, bool strafeDue = false)
@@ -423,20 +364,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (blockedLaneSeconds >= BlockedLaneGraceSeconds) return BlacksiteRepositionReason.BlockedLane;
             // Last in the ladder on purpose: every more specific cause of a miss - out of the band,
             // out of sight, a squadmate in the lane - names itself first and carries its own remedy.
-            // What is left is the case run 2 had no answer for: 3.5 < d <= 14, visible, lane clear,
-            // and 70 rounds into a rock because the only line to the contact this member has does
-            // not reach the part of it he is aiming at. The remedy is a different vantage.
+            // What is left: 3.5 < d <= 14, visible, lane clear, and a magazine into a rock because
+            // the only line to the contact this member has does not reach the part of it he is
+            // aiming at. The remedy is a different vantage.
             if (roundsWithoutEffect >= NoEffectRounds) return BlacksiteRepositionReason.NoEffect;
-            // #1219 F2: below every remedy. A seen contact in the band with nothing wrong is where
-            // round 2's riflemen stood for whole fights (members 4 and 5, reason=None at 12.9 m); a
-            // due cadence moves him one lateral step inside the same band.
+            // Below every remedy. A seen contact in the band with nothing wrong would otherwise
+            // hold a rifleman on one spot for the whole fight; a due cadence moves him one lateral
+            // step inside the same band.
             if (strafeDue) return BlacksiteRepositionReason.Strafe;
             return BlacksiteRepositionReason.None;
         }
 
-        // #1219 F2: how long a rifleman in a stand-up fight holds one spot before the next lateral
+        // How long a rifleman in a stand-up fight holds one spot before the next lateral
         // step. One whole burst cycle - 2 x BurstCadenceSeconds 0.12 + BurstRecoverySeconds 0.8 =
-        // 1.04 s - plus the 0.14 s combat decision cadence it was sized against is 1.18 s, rounded
+        // 1.04 s - plus the 0.14 s combat decision cadence it is sized against is 1.18 s, rounded
         // to 1.2 s.
         // This clock runs independently of the weapon phase, including an active burst.
         internal const float StrafeIntervalSeconds = 1.2f;
@@ -447,7 +388,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float RepositionStopDistance = .2f;
         internal const float RepositionArrivalRadius = .8f;
 
-        // #1219 F2: the agent speed while a burst is actually firing, and only then. Nonzero, so a
+        // The agent speed while a burst is actually firing, and only then. Nonzero, so a
         // committed step keeps going through the burst instead of freezing, and read as a walking
         // shot (above MovingShotSpeedThreshold 0.5 m/s, so the moving alignment band applies). It
         // sits above CrouchEnterSpeedThreshold 1.2 m/s so the slow-down cannot drop the member into
@@ -456,8 +397,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float FiringWalkSpeed = 1.4f;
 
         /// <summary>
-        /// #1064 WP3: <paramref name="moving"/> defaults to false, so every existing caller and
-        /// every existing pin reads the unchanged standing band. A walking shooter adds
+        /// <paramref name="moving"/> defaults to false, the standing band. A walking shooter adds
         /// <see cref="MovingAimToleranceBonusDegrees"/> to both tolerances and nothing else.
         /// </summary>
         internal static bool CanReleaseShot(bool eligible, bool lineClear, bool friendlyBlocked,
@@ -475,10 +415,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return animationEvent ? firstRound && now >= due - .025f : now >= due + (firstRound ? .12f : 0f);
         }
 
-        // #874 Q1: the hand-off distance is BlacksiteArrivalPolicy.EntranceHandoffDistance, the one
+        // The hand-off distance is BlacksiteArrivalPolicy.EntranceHandoffDistance, the one
         // arrival table, which proves the stop distance, the widest claim and the arrival margin fit
         // inside it.
-        // Unchanged: one storey of the moon's authored entrance geometry.
+        // One storey of the moon's authored entrance geometry.
         internal const float EntranceHandoffHeight = 2.5f;
 
         internal static bool CanBeginEntrance(float horizontalDistance, float verticalDistance)
@@ -491,12 +431,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // BlacksiteMeleeReachChecks exercises the actual bundled weapon and production sweep;
         // its frame-rate/phase intersection bounds the gate, not one convenient animation sample.
         // The gate clears both measured edges by BatonReachMargin. The full inward/outward settle
-        // band clears the gate by that margin again. These forwarders keep every humanoid consumer
-        // on the same derivation as the profile-aware close-in, commit, abort and confirmed hit.
+        // band clears the gate by that margin again. The constants below forward to its Humanoid
+        // row, so humanoid consumers share the profile-aware close-in, commit, abort and confirmed hit.
         internal const float BatonReachMargin = BlacksiteEngagementGeometry.ReachMargin;
         internal const float BatonAttackMinRange = BlacksiteEngagementGeometry.HumanoidMinReach;
         internal const float BatonAttackRange = BlacksiteEngagementGeometry.HumanoidMaxReach;
-        // #1305 H (C4): the reach a protected carrier's contact must leave before his Combat hands
+        // The reach a protected carrier's contact must leave before his Combat hands
         // the decision back to his job - the gate plus the stop-distance band, ArrivalTolerance
         // (ApproachStop + SettleSlack, .35 m: the worst a settled body sits from the point it was
         // issued). Entry stays at the gate (BlacksiteSoldierAI.ThreatProximity).
@@ -506,15 +446,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // Turning at 300 deg/s squares a 35-degree windup with the contact before that window.
         // Off-axis native columns describe a contact side-stepping during the windup.
         internal const float BatonFacingDegrees = BlacksiteEngagementGeometry.FacingDegrees;
-        // Lane clearance, not the physical minimum. The physical minimum measured in S2.2 is .78 m:
+        // Lane clearance, not the physical minimum. The physical minimum is .78 m:
         // the player CharacterController radius .4 plus the solid soldier body capsule radius .38
         // (BlacksiteBodyCollision). This .95 is what the lane spacing must clear, giving .17 m over
-        // two bodies actually touching; the stand-off now clears it by far more than that.
+        // two bodies actually touching; the stand-off clears it by far more than that.
         internal const float BatonBodySeparation = BlacksiteEngagementGeometry.BodySeparation;
         internal const float BatonStandOff = BlacksiteEngagementGeometry.HumanoidStandOff;
-        // Shrunk from .25 m by the S2.1b measurement, not by preference: the envelope was .75 m
-        // wide then and .40 m of that is the four margins, so the stop plus the shared slack could
-        // not exceed .35 m and the shared slack is .2 m. The margins were not touched. .15 m is
+        // Set by the measured envelope, not by preference: the stop plus the shared slack (.2 m) is
+        // ArrivalTolerance, .35 m, the whole settle budget BatonSettlesInsideGate leaves. .15 m is
         // also the floor BlacksiteApproachProfile clamps every stop distance to, so this is as
         // small as the shared approach contract can be asked to hold. Remeasuring the weapon
         // changes the gate and stand-off together, not this movement tolerance.
@@ -522,10 +461,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // Must equal BlacksiteApproachProfile.SettleSlack; the native fixture asserts they agree.
         internal const float BatonSettleSlack = BlacksiteEngagementGeometry.SettleSlack;
         internal const float BatonLaneSpacingDegrees = 60f;
-        // #1010 A2: the three geometries above all describe a 2.5 m humanoid standing on the
-        // soldier's own NavMesh, because that is the only shape BlacksiteMeleeReachChecks has ever
-        // measured. The constants below name the two shapes the 2026-09-12 run produced that it
-        // does not cover, and the bound on holding a contact neither of them can be reached at.
+        // The three geometries above all describe a 2.5 m humanoid standing on the soldier's own
+        // NavMesh, because that is the shape BlacksiteMeleeReachChecks measures. The two constants
+        // below name shapes it does not cover.
         //
         // A contact whose collider top is below this height above the soldier's own FEET is a body
         // the authored arc passes over: TickBatonSweep lays its capsules along the animated hand,
@@ -539,22 +477,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // reach fixture sweeps and below the 1.65 m head a clung flea rides at, and the same step
         // GetCombatAimPoint and the threat samplers assume when they use root + 1.1 as "the chest of
         // a contact on this floor".
-        // It no longer decides the lane floor. ResolveBatonLaneFloor used it as an early-out on the
-        // contact's height above the soldier's FEET, which answers a different question: a contact
-        // standing on a 2.5 m ledge is 0.93 m above a soldier 1.57 m up the ramp to it and so read
-        // as "on his floor", and the lane ring went 0.93 m under the ledge, where no lane can be
-        // sampled. That floor is now resolved geometrically - same plane, ground under the contact,
-        // or the carrier's feet - so this constant is a pinned relation and nothing else.
+        // It does not decide the lane floor: a contact's height above the soldier's FEET answers a
+        // different question (a contact on a 2.5 m ledge is 0.93 m above a soldier 1.57 m up the
+        // ramp to it). ResolveBatonLaneFloor resolves that floor geometrically - same plane, ground
+        // under the contact, or the carrier's feet - so this constant is a pinned relation and
+        // nothing else.
         internal const float BatonOverheadContactHeight = 1f;
         // The invariants are exact to half a millimetre; float arithmetic on the derived constants
         // lands on their boundaries rather than inside them.
         private const float ReachTolerance = .0005f;
         internal static float BatonSettledRange(float standOff, float stop)
             => standOff + stop + BlacksiteEngagementGeometry.SettleSlack;
-        // #1019 S5: the INWARD arm is the addition, and it is the half the shipped invariant
-        // never had. The third clause budgets the settle OUTWARD from the ring; nothing budgeted
-        // it inward, which is how a stand-off of 1.72 could sit legally above a gate whose inner
-        // wall was 1.62 while the agent settled at 1.37. Both walls are now spent exactly:
+        // The settle is budgeted both ways: the third clause INWARD from the ring (a settled agent
+        // can sit ArrivalTolerance inside the stand-off), the fourth OUTWARD. Both walls are spent
+        // exactly:
         //     1.72 - 0.35 = 1.37 >= 1.27 + 0.10 = 1.37   and   2.07 <= 2.17 - 0.10 = 2.07.
         internal static bool BatonSettlesInsideGate(float standOff, float stop)
             => standOff >= BatonBodySeparation
@@ -564,50 +500,23 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                && BatonSettledRange(standOff, stop) <= BatonAttackRange - BatonReachMargin + ReachTolerance;
         internal static bool BatonInReach(float range, float verticalGap)
             => BlacksiteEngagementGeometry.InReach(BlacksiteBodyProfile.Humanoid, range, verticalGap);
-        // Inside the arc, not out of it, and since S2.1r that is a spacing rule rather than a
-        // geometry one: the swept shaft does reach a contact this close, but the swing lands with
-        // the hand already through it. So this stays a reason to step back out to the stand-off and
-        // strike from where the weapon reads, never a reason to swing from contact range.
-        internal static bool BatonInsideMinimumReach(float range, float verticalGap)
-            => BlacksiteEngagementGeometry.InsideMinimumReach(BlacksiteBodyProfile.Humanoid, range, verticalGap);
-        internal static bool BatonCanAttack(float range, float verticalGap, float facingAngle)
-            => BlacksiteEngagementGeometry.CanAttack(BlacksiteBodyProfile.Humanoid, range, verticalGap, facingAngle);
-        // Where on the contact's own circle a close-in lane is placed. Normally the stand-off. For a
-        // contact that has walked inside the minimum reach the back-out would be shorter than the
-        // agent's own arrival tolerance - a destination it already considers reached, which is the
-        // v11 stall - so the lane is pushed out far enough to be a step the agent can execute, and
-        // capped at the far edge of the settle band so it stays inside the gate.
-        internal static float BatonLaneRadius(float range)
-            => BlacksiteEngagementGeometry.LaneRadius(BlacksiteBodyProfile.Humanoid, range);
         // Distance between two lanes that far apart on the stand-off circle. Attackers converging
         // on one target must not be sent to points they cannot both physically stand on.
         internal static float LaneSeparation(float degrees)
             => (float)(2d * BatonStandOff * Math.Sin(Math.Abs(degrees) * Math.PI / 360d));
 
-        // #874 S10.1: the predictive commit. Everything above is unchanged - the reach envelope is
-        // spent exactly and nothing here widens it. What changes is WHEN the reach test is applied:
-        // the strike is tested ActiveFrom(swing) seconds after the commit, so testing the range at
-        // the commit tests a geometry the swing will never meet. The gate below is the same
-        // BatonInReach annulus, applied to the range the swing will actually be taken at.
+        // The predictive commit. The strike is tested ActiveFrom(swing) seconds after the commit, so
+        // the commit applies the reach gate to the range predicted at impact, the geometry the swing
+        // will actually meet, rather than to the range at the commit. Nothing here widens the
+        // envelope: TickBatonSweep still decides the hit, so a mispredicted swing whiffs.
         //
         // The lead is the authored hit window's own opening frame, not a chosen number: 27, 24 and
-        // 29 clip frames at 30 fps played at BlacksiteBatonPolicy.BatonAnimatorSpeed 1.25 (#1219 F2),
+        // 29 clip frames at 30 fps played at BlacksiteBatonPolicy.BatonAnimatorSpeed 1.25,
         // that is 0.720, 0.640 and 0.773 s.
         internal static float ImpactLeadSeconds(int swing) => BlacksiteBatonPolicy.ActiveFrom(swing);
-        // Conservative per-swing bands measured by BlacksiteMeleeReachChecks across frame grids.
-        // The narrower reach gate decides new commits; these bands decide whether an in-flight
-        // swing can still land. Both also respect the confirmed-hit root guard.
-        internal static float BatonConnectInner(int swing)
-            => BlacksiteEngagementGeometry.ConnectInner(BlacksiteBodyProfile.Humanoid, swing);
-        internal static float BatonConnectOuter(int swing)
-            => BlacksiteEngagementGeometry.ConnectOuter(BlacksiteBodyProfile.Humanoid, swing);
-        // The commit test. Same bounds, same cone, applied to the predicted range at impact. Nothing
-        // widens: TickBatonSweep still decides the hit, so a mispredicted swing whiffs as today.
-        internal static bool BatonWillConnect(float predictedRange, float verticalGap, float facingAngle)
-            => BatonInReach(predictedRange, verticalGap) && facingAngle < BatonFacingDegrees;
         // SwingAbortLeadSeconds = 0.1: three frames of a 30 fps server, the frame the sweep's
         // MaxShaftSweepSteps treats as one step of head travel (about 0.6 m). With the hit window
-        // (4 clip frames at BatonAnimatorSpeed 1.25 = 0.107 s, #1219 F2) the abort window is
+        // (4 clip frames at BatonAnimatorSpeed 1.25 = 0.107 s) the abort window is
         // 0.207 s, which the per-frame swing continuation samples several times.
         internal const float SwingAbortLeadSeconds = .1f;
         // The margin the reach envelope already spends at each wall. A swing whose range is inside
@@ -617,34 +526,23 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <summary>
         /// True inside the window where a committed swing can still be called off: from one abort
         /// lead before the hit window opens until it closes. After it closes the strike is decided
-        /// and the actor owes the S2.3 recovery frame instead.
+        /// and the actor owes the recovery frame instead.
         /// </summary>
         internal static bool SwingAbortWindow(int swing, float elapsedSeconds)
             => elapsedSeconds >= ImpactLeadSeconds(swing) - SwingAbortLeadSeconds
                && elapsedSeconds < BlacksiteBatonPolicy.ActiveUntil(swing);
         /// <summary>
-        /// A swing that will land outside the band the weapon actually connects over is a whiff the
-        /// actor can still refuse. <paramref name="predictedRange"/> is the range at impact, so an
-        /// actor that is still closing is not called off for a range it is about to leave.
-        /// </summary>
-        /// #988 B2 note: this rule is DELIBERATELY unchanged. An exemption for swings committed at
-        /// close quarters was written and withdrawn: skipping the inner wall for them let a
-        /// committed swing survive a contact sprinting out of reach, and
-        /// BlacksiteMeleeApproachChecks measured the 6.6 m/s sprint break moving from 3.34 m to
-        /// 2.41 m - the homing attack S10.1 exists to refuse. Both walls stand for every swing; a
-        /// close-quarters swing is called off by a contact that leaves the band in either
-        /// direction, exactly like any other.
-        internal static bool ShouldAbortSwing(int swing, float elapsedSeconds, float predictedRange)
-            => ShouldAbortSwingFor(BlacksiteBodyProfile.Humanoid, swing, elapsedSeconds, predictedRange);
-
-        /// <summary>
-        /// #1063 WP2: the same rule against the band of the contact's OWN profile. It is a
-        /// separately NAMED method rather than an overload deliberately: the external
-        /// BlacksiteLandingCombatChecks fixture binds several of this type's melee members through
-        /// <c>AccessTools.Method(policyType, name)</c> with no argument types, and a second method
-        /// of the same name would make that lookup ambiguous at run time.
+        /// A swing that will land outside the band the weapon actually connects over, for the
+        /// contact's own profile, is a whiff the actor can still refuse.
+        /// <paramref name="predictedRange"/> is the range at impact, so an actor that is still
+        /// closing is not called off for a range it is about to leave.
         ///
-        /// The forwarder above keeps the Humanoid row for every existing caller and every pin.
+        /// Both walls stand for every swing, including one committed at close quarters: it is
+        /// called off by a contact that leaves the band in either direction, exactly like any
+        /// other. Exempting close-quarters swings from the inner wall lets a committed swing survive
+        /// a contact sprinting out of reach: BlacksiteMeleeApproachChecks measures the 6.6 m/s sprint
+        /// break moving from 3.34 m to 2.41 m with that exemption, the homing attack the predictive
+        /// commit exists to refuse.
         /// </summary>
         internal static bool ShouldAbortSwingFor(BlacksiteBodyProfile profile, int swing,
             float elapsedSeconds, float predictedRange)
@@ -653,63 +551,51 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                    || predictedRange > BlacksiteEngagementGeometry.ConnectOuter(profile, swing) + SwingAbortMargin);
 
         /// <summary>
-        /// #988 B2: the hole the reach gate leaves at its inner wall. The gate is
-        /// [BatonAttackMinRange, BatonAttackRange] and it is NARROWER than the weapon: the measured
-        /// connect band of swings 1 and 2 starts at 0.73 m (BatonConnectInner), nearly a metre
-        /// inside the 1.62 m the gate refuses at. So a contact standing on the actor, or closing
-        /// into it fast enough that the predicted range at impact lands under the gate, produced
-        /// `holding the gate: predicted=0.00` five times in the 2026-09-12 run (L11507, L11704,
-        /// L11738, L11829, L11875) while a Thumper stood at 1.66 to 1.77 m and bit.
+        /// The hole the reach gate leaves at its inner wall, for the contact's own profile. The gate
+        /// is [MinReach, MaxReach] and it is NARROWER than the weapon: the measured connect bands of
+        /// swings 1 and 2 start at .74 and .73 m (ConnectInner), well inside the gate's inner wall.
+        /// Without this branch a contact standing on the actor, or closing into it fast enough that
+        /// the predicted range at impact lands under the gate, holds the actor at the gate while
+        /// the contact bites.
         ///
-        /// Nothing here widens the envelope. The band is the RECORD of the S2.1r sweep, the same
-        /// one ShouldAbortSwing has always been measured against, and TickBatonSweep still decides
-        /// every hit, so a swing taken here whiffs exactly as one taken through the ordinary gate
-        /// does. What changes is only that the actor takes it: swing 0 is skipped because its own
-        /// band starts at 0.98 m, and the choice between 1 and 2 keeps the actor's own cycle.
-        /// </summary>
-        internal static bool BatonCloseQuartersSwing(int nextSwing, float range,
-            float verticalGap, float facingAngle, out int swing)
-            => BatonCloseQuartersSwingFor(BlacksiteBodyProfile.Humanoid, nextSwing, range,
-                verticalGap, facingAngle, out swing);
-
-        /// <summary>
-        /// #1063 WP2: the same rule against the gate and the band of the contact's OWN profile,
-        /// under a separate NAME for the same reason <see cref="ShouldAbortSwingFor"/> has one -
-        /// BlacksiteLandingCombatChecks binds <c>BatonCloseQuartersSwing</c> by name with no
-        /// argument types (MeleeApproachChecks.cs:162) and an overload would make that ambiguous.
+        /// Nothing here widens the envelope. The band is the record of the reach sweep, the same
+        /// one <see cref="ShouldAbortSwingFor"/> is measured against, and TickBatonSweep still
+        /// decides every hit, so a swing taken here whiffs exactly as one taken through the
+        /// ordinary gate does. What changes is only that the actor takes it: swing 0 is skipped
+        /// because its own band starts furthest out, and the choice between 1 and 2 keeps the
+        /// actor's own cycle.
         /// </summary>
         internal static bool BatonCloseQuartersSwingFor(BlacksiteBodyProfile profile, int nextSwing,
             float range, float verticalGap, float facingAngle, out int swing)
         {
             swing = nextSwing % 3 == 2 ? 2 : 1;
             if (profile == BlacksiteBodyProfile.Hazard) return false;
-            // #1063 WP2: the vertical half is one-sided now, so a contact BELOW the member is not
+            // The vertical half is one-sided, so a contact BELOW the member is not
             // refused here either - it is the shape this branch exists for.
             if (!BlacksiteEngagementGeometry.WithinVerticalReach(verticalGap)
                 || facingAngle >= BatonFacingDegrees) return false;
             // Exactly one shape, and it is the INSTANTANEOUS range: the contact is inside the
-            // minimum reach now. The prediction is deliberately not consulted. A predicted-into-the-
-            // gate arm was tried and withdrawn: BlacksiteContactVelocity is a RELATIVE estimator, so
-            // an actor sprinting at a contact that is strafing reads the same "predicted inside the
-            // minimum reach" as a contact walking onto a standing actor, and committing there turned
-            // BlacksiteMeleeApproachChecks' 6.6 m/s sprint case from a clean break into a connect -
-            // the homing attack S10.1 exists to refuse. Inside the minimum reach there is no such
+            // minimum reach now. The prediction is deliberately not consulted:
+            // BlacksiteContactVelocity is a RELATIVE estimator, so an actor sprinting at a contact
+            // that is strafing reads the same "predicted inside the minimum reach" as a contact
+            // walking onto a standing actor, and committing there turns BlacksiteMeleeApproachChecks'
+            // 6.6 m/s sprint case from a clean break into a connect - the homing attack the
+            // predictive commit exists to refuse. Inside the minimum reach there is no such
             // ambiguity: the contact is on the actor whatever either of them is doing, and a
-            // contact closing through the gate reaches this branch on the next think anyway, which
-            // is what ends the `holding the gate` loop - the old answer BACKED OUT to the stand-off
-            // and arrived back in the gate, so the member could cycle there indefinitely.
+            // contact closing through the gate reaches this branch on the next think anyway, so the
+            // member swings rather than holding at the gate.
             if (range >= BlacksiteEngagementGeometry.MinReach(profile)) return false;
             return range >= BlacksiteEngagementGeometry.ConnectInner(profile, swing) - SwingAbortMargin
                 && range <= BlacksiteEngagementGeometry.ConnectOuter(profile, swing) + SwingAbortMargin;
         }
 
-        // #874 S10.4: where the mission layer's cover ring places a helper, so the ring and the
+        // Where the mission layer's cover ring places a helper, so the ring and the
         // melee lane are one placement rather than two. A melee slot sits on the stand-off circle
         // itself: BatonSettledRange(BatonStandOff, BatonApproachStop) is 2.07 m, exactly
         // BatonAttackRange - BatonReachMargin, so the stand-off is the ONLY radius whose worst
         // settle stays inside the gate and there is no room for a second, wider melee ring. The
         // twelve slots therefore differ by bearing alone, which is what the lane claims arbitrate
-        // anyway. The rifle radii are unchanged: 6 m, with the outer six slots 3 m further out.
+        // anyway. The rifle radii are 6 m, with the outer six slots 3 m further out.
         internal const float RifleCoverRadius = 6f;
         internal const float RifleCoverRingStep = 3f;
         internal const int CoverRingSlots = 12;
@@ -717,15 +603,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => melee ? BatonStandOff
                 : step < CoverRingSlots / 2 ? RifleCoverRadius : RifleCoverRadius + RifleCoverRingStep;
 
-        // #874 S11 U2 (W1): the target commitment, as a rule rather than as two statements either
-        // side of an early return. Both values are unchanged and neither is authored here: the
-        // commitment itself is BlacksiteCombatController.TargetStickSeconds (3 s) and arrives as an
-        // argument, and the swap margin is the +80 the controller has always compared against,
-        // named here because it is half of the same rule. What moved is only WHEN the deadline is
-        // written: SelectTarget wrote it before its `if (same) return;`, so re-selecting the same
-        // contact on every 0.14 s think re-armed the commitment for as long as the contact was
-        // held and the margin never lapsed. A commitment is to a CHOICE, so only a change of
-        // choice may arm one.
+        // The target commitment, as a rule. The commitment itself is
+        // BlacksiteCombatController.TargetStickSeconds (3 s) and arrives as an argument; the swap
+        // margin is named here because it is half of the same rule. A commitment is to a CHOICE,
+        // so only a change of choice arms one: re-selecting the same contact on every 0.14 s think
+        // keeps the deadline it has, or the commitment would re-arm for as long as the contact is
+        // held and the margin would never lapse.
         internal const int TargetSwapMargin = 80;
         internal static float NextTargetStickyDeadline(
             bool sameTarget, float now, float currentDeadline, float stickSeconds)
@@ -739,34 +622,72 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                && now < stickyDeadline
                && incomingPriority < currentPriority + TargetSwapMargin;
 
-        // #1293 R1: moved unchanged from the deleted awareness store; both target selections read it.
+        // Both target selections read it.
         internal const float MonsterPriorityRange = 6f;
 
-        // #874 S11 U2 (I6): the peek-cover score, lifted verbatim out of
-        // BlacksiteCombatController.TryFindBoundedCombatPosition's candidate scoring so the mission
-        // cover ring and the combat reposition search score cover with ONE implementation. Every
-        // number is the one that search has always used; none is new and none is tuned here. The
-        // ring previously scored a slot with a single sightline linecast and a +12 penalty for a
-        // blocked one, which is a firing-lane test: it preferred standing in the open.
+        // The monster target priorities BlacksiteCombatController.GetTargetPriority ranks with,
+        // here so the courier drone's rule below is the same rule and BlacksiteReactiveRegression
+        // pins both without Unity. Something that has just hit
+        // this member is ImmediateAttackerPriority; a monster inside MonsterPriorityRange is
+        // MonsterNearPriority, which outranks an ordinary player (220) by more than TargetSwapMargin.
+        internal const int ImmediateAttackerPriority = 420;
+        internal const int MonsterNearPriority = 340;
+        internal const int MonsterFarPriority = 190;
+
+        // The Y4NGZ Upgrades courier drone is ranked as a monster is - near inside
+        // MonsterPriorityRange, far beyond it - and as an immediate attacker while its own attack mark
+        // is on this member or a living squadmate, or inside this member's 3 s immediate-attacker window.
+        // The sticky and swap rules above apply to it unchanged.
+        internal static int DroneTargetPriority(float distance, bool attackedSquad)
+            => attackedSquad ? ImmediateAttackerPriority
+                : distance <= MonsterPriorityRange ? MonsterNearPriority : MonsterFarPriority;
+
+        // A drone round is a round aimed at the courier drone: the row this member engages (the
+        // acquisition identity's key, BlacksiteCombatController.IsEngagedRow) is the Drone row. Not the
+        // live flag: ContinueWithoutContact drops that and keeps the row, so covering fire at a
+        // remembered drone is a drone round too. droneKey is BlacksiteWorldModel.DroneKey, an argument
+        // because not every suite that links this file links the world model.
+        internal static bool IsDroneRound(bool engaged, ulong engagedKey, ulong droneKey)
+            => engaged && engagedKey == droneKey;
+
+        // A drone round, live or covering fire at a remembered drone, skips every collider on
+        // layer 18 (LineOfSight, which holds the players' LineOfSight cubes, not only the drone owner's)
+        // and layer 22 (ScanNode); neither is a body.
+        internal const int LineOfSightLayer = 18;
+        internal const int ScanNodeLayer = 22;
+        internal static bool DroneRoundSkipsLayer(int layer) => layer == LineOfSightLayer || layer == ScanNodeLayer;
+
+        // One hit of ResolveAuthoritativeShot's sorted list, in its order: the drone's hitbox
+        // ends any round on the drone (a drone in the way is hit whatever the round is aimed at), then
+        // a drone round passes the skipped layers, and every other hit goes on to the body checks.
+        internal static BlacksiteRoundHitStep RoundHitStep(bool droneRound, bool droneHitbox, int layer)
+            => droneHitbox ? BlacksiteRoundHitStep.Drone
+                : droneRound && DroneRoundSkipsLayer(layer) ? BlacksiteRoundHitStep.PassThrough
+                : BlacksiteRoundHitStep.Classify;
+
+        // The peek-cover score: BlacksiteCombatController.TryFindBoundedCombatPosition's candidate
+        // scoring and the mission cover ring both read it, so cover is scored with ONE
+        // implementation. A firing-lane test (one sightline linecast) would prefer standing in the
+        // open.
         internal const float CoverBodyOccludedBonus = 2.5f;
         internal const float CoverPeekClearBonus = 3.5f;
         internal const float CoverPeekBlockedPenalty = 4f;
         // Half a Lethal Company player capsule (0.4 m radius) plus a shoulder: the lateral step a
-        // body takes to look past the cover it is standing behind. Unchanged from the search.
+        // body takes to look past the cover it is standing behind.
         internal const float CoverPeekOffset = .72f;
-        // The height the search samples a candidate's own body at, unchanged from the search.
+        // The height the search samples a candidate's own body at.
         internal const float CoverBodySampleHeight = 1.25f;
         internal static float PeekCoverScore(bool bodyOccluded, bool peekClear)
             => (bodyOccluded ? CoverBodyOccludedBonus : 0f)
                + (peekClear ? CoverPeekClearBonus : -CoverPeekBlockedPenalty);
 
-        // #1262 P4: the one band every class the squad cannot stop is evaded inside; a Gaze row (the
+        // The one band every class the squad cannot stop is evaded inside; a Gaze row (the
         // coil-head) is watched in its own row's band and the cold sapsucker keeps its nest footprint.
         // 30 m is a full Jester crank's walk at the 3.6 m/s role speed.
         internal const float MonsterReactionRange = 30f;
         internal const float MonsterReactionConeDegrees = 100f;
 
-        // #1086 (verifier finding 1): "back off toward the entrance" is only a retreat while the
+        // "Back off toward the entrance" is only a retreat while the
         // entrance is not on the far side of the Jester. A goal inside this cone of the direction
         // to the contact, and FURTHER AWAY than the contact is, is walked to THROUGH it - the
         // member closes instead of opening, and the stand-off band can never arm because the
@@ -786,7 +707,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => angleDegrees < JesterBlockedGoalConeDegrees && contactDistance < goalDistance;
 
         /// <summary>
-        /// #1209: the damage the victim's own client applies for one soldier hit the host has
+        /// The damage the victim's own client applies for one soldier hit the host has
         /// already resolved. Only a gunshot passes through the victim's Bullet Resistance, once,
         /// and the answer is held to [0, <paramref name="raw"/>]: resistance never adds damage and
         /// a negative answer must not heal. The host keeps choosing the hit and the raw damage; the

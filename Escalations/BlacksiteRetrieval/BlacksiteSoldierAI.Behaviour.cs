@@ -63,10 +63,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // #1233 S6 (rule 5): a target found here has passed ContactEngageable inside the
             // acquisition - a body this weapon can hit now, and evidence of threat - so the
             // interrupt below is the threat-response decision authorising Combat, not a sighting.
-            if (TryFindCombatTarget(out var playerTarget, out var enemyTarget))
+            bool combatTarget = TryFindCombatTarget(out var playerTarget, out var enemyTarget);
+            // #1840: the courier drone is the third kind of target, found apart from the two above. It
+            // is engaged when nothing else was found, or when it strictly outranks what was
+            // (GetTargetPriority); otherwise that contact is offered as before, and the controller's
+            // sticky window decides whether a drone it already holds stays held. A rifle only.
+            bool droneTarget = TryFindDroneTarget(out _)
+                && (!combatTarget || DroneOutranks(playerTarget, enemyTarget));
+            if (combatTarget || droneTarget)
             {
+                // #1305 J3 (R32): a yielded contact this member's own sight now holds is no longer unseen.
+                if (ReferenceEquals(enemyTarget, _yieldedMonsterOrder)) _yieldedMonsterOrder = null;
                 PublishCombatFormationSlot();
-                if (playerTarget != null) EngagePlayerTarget(playerTarget);
+                if (droneTarget) EngageDroneTarget();
+                else if (playerTarget != null) EngagePlayerTarget(playerTarget);
                 else if (enemyTarget != null) EngageEnemyTarget(enemyTarget);
                 // #874 S7.2, M3 of the 2026-09-09 run: a HELD lane - the ring is merely occupied by
                 // squadmates this think - keeps the Combat bit under a named stance rather than
@@ -177,6 +187,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (!ContactEngageable(enemy)) return false;
             var readiness = ConvergeOnOrderedContact(enemy);
             LastBatonReadiness = readiness;
+            // #1305 J3 (R32): the order alone gets one approach, yielded when it is refused for its geometry, holds,
+            // or stands on its goal unseen (a body not ready yet keeps it); a recent hit is its own reason to close.
+            bool arrived = _hasBatonApproachGoal && Navigator.HasArrived(_batonApproachGoal);
+            if (!HasRecentDamage && HasMonsterAlertOrderFor(enemy) && BlacksiteCombatPolicy.MonsterAlertOrderYields(readiness, arrived))
+            { YieldMonsterAlertOrder(readiness, arrived); return false; }
             // #1019 S5: Closing is Repositioning alone and Holding is the three stance values, of
             // which ConvergeOnOrderedContact returns only HoldingLane. Same two arms, same answers.
             switch (BlacksiteCombatPolicy.Outcome(readiness))

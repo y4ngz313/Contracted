@@ -10,6 +10,9 @@ namespace Y4NGZCompany.Contracts._Shared
     {
         private static AssetBundle _seraphimBundle;
         private static bool _seraphimSidecarAttempted;
+
+        /// <summary>Whether a load of y4ngz-seraphim.bundle has been tried; loads nothing.</summary>
+        internal static bool SeraphimSidecarAttempted => _seraphimSidecarAttempted;
         private static readonly string[] SeraphimSidecarClipNames =
         {
             "Ophanim|awakening_2", "Ophanim|idle_rotation_2", "Ophanim|idle_fast_rotation_2",
@@ -21,10 +24,11 @@ namespace Y4NGZCompany.Contracts._Shared
 
         // Publish the visual and controller together only after every load-time check succeeds.
         // Keeping the bundle alive also keeps shared meshes, textures and clips alive for all spawns.
-        private static bool TryLoadSeraphimVisualBundle()
+        // There is no other Seraphim visual (#810): on failure SeraphimPrefab stays null.
+        private static void LoadSeraphimVisualBundle()
         {
             if (_seraphimSidecarAttempted)
-                return _seraphimBundle != null;
+                return;
             _seraphimSidecarAttempted = true;
             AssetBundle candidate = null;
             try
@@ -32,7 +36,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 string path = Path.Combine(Path.GetDirectoryName(typeof(ContractAssetLoader).Assembly.Location) ?? string.Empty,
                     "y4ngz-seraphim.bundle");
                 if (!File.Exists(path))
-                    throw new FileNotFoundException("Sidecar is missing", path);
+                    throw new FileNotFoundException("not found at " + path, path);
                 candidate = AssetBundle.LoadFromFile(path);
                 if (candidate == null)
                     throw new InvalidDataException("Sidecar could not be loaded");
@@ -44,14 +48,12 @@ namespace Y4NGZCompany.Contracts._Shared
                 SeraphimController = controller;
                 _seraphimBundle = candidate;
                 ContractsBootstrap.Log?.LogInfo("[MoonContracts] Loaded validated Seraphim sidecar visual and controller.");
-                return true;
             }
             catch (Exception e)
             {
                 if (candidate != null)
                     candidate.Unload(true);
-                ContractsBootstrap.Log?.LogWarning("[MoonContracts] Seraphim sidecar rejected; retaining the legacy visual and controller: " + e.Message);
-                return false;
+                ContractsBootstrap.Log?.LogError("[MoonContracts] y4ngz-seraphim.bundle unavailable (" + e.Message + "); The Congregation finale runs without the Seraphim.");
             }
         }
 

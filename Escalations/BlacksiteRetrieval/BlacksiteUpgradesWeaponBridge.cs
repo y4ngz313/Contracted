@@ -7,11 +7,10 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     /// <summary>
-    /// Soft bridge onto <c>Y4NGZUpgrades.Weapons.WeaponHostingApi</c> (#316), which lets a blacksite
-    /// soldier carry, fire and drop the MX16A4 when that pack is installed. The type keeps its
-    /// namespace but not its assembly: it shipped in <c>Y4NGZUpgrades.dll</c> (Upgrades #168) and now
-    /// lives in <c>BetterArmory.dll</c> (Upgrades #266), so it is found by scanning what is loaded,
-    /// never by an assembly-qualified name.
+    /// Soft bridge onto <c>Y4NGZUpgrades.Weapons.WeaponHostingApi</c>, which lets a blacksite
+    /// soldier carry, fire and drop the MX16A4 when that pack is installed. The type keeps one
+    /// namespace across two assemblies, <c>BetterArmory.dll</c> and the older <c>Y4NGZUpgrades.dll</c>,
+    /// so it is found by scanning what is loaded, never by an assembly-qualified name.
     ///
     /// <b>Reflection is not a stylistic choice here.</b> BetterArmory and Y4NGZUpgrades both declare
     /// this plugin as a dependency, so we load FIRST: a <c>BepInDependency</c> would be a cycle, an
@@ -26,10 +25,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     internal static class BlacksiteUpgradesWeaponBridge
     {
         /// <summary>
-        /// Namespace-qualified only, never assembly-qualified. An earlier lookup pinned this name to
-        /// <c>Y4NGZUpgrades</c>, and when the Better Armory split moved the type it resolved nothing,
-        /// silently, for every soldier: the throttled budget below was rarely reached, so not even
-        /// the inert line appeared. <see cref="FindApiType"/> now looks at what is actually loaded.
+        /// Namespace-qualified only, never assembly-qualified: a name pinned to one assembly resolves
+        /// nothing, silently, for every soldier once the type lives in the other, and the throttled
+        /// budget below is rarely reached, so not even the inert line appears.
+        /// <see cref="BlacksiteSoftBridgeResolver"/> looks at what is actually loaded.
         /// </summary>
         private const string ApiTypeFullName = "Y4NGZUpgrades.Weapons.WeaponHostingApi";
 
@@ -62,6 +61,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// </summary>
         private const int MaximumResolveAttempts = 15;
 
+        private static readonly BlacksiteSoftBridgeResolver Resolver = new BlacksiteSoftBridgeResolver(
+            ApiTypeFullName, CandidateAssemblyNames, nameEveryMatch: true, loadedVerb: "loaded", SupportedProtocolVersion,
+            ResolveRetryIntervalSeconds, MaximumResolveAttempts, feature: "Weapon hosting",
+            absent: "neither BetterArmory nor Y4NGZUpgrades is loaded",
+            budgetSpent: "neither BetterArmory nor Y4NGZUpgrades loaded; soldiers keep their built-in weapon presentation",
+            line => ContractsBootstrap.Log?.LogInfo(line), line => ContractsBootstrap.Log?.LogWarning(line), ClearBindings);
+
         private static Type _apiType;
         private static MethodInfo _isWeaponAvailable;
         private static MethodInfo _getItemPrefab;
@@ -72,12 +78,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private static MethodInfo _playImpact;
         private static MethodInfo _initializeDroppedWeapon;
 
-        private static bool _inert;
-        private static bool _inertLogged;
-        private static float _nextResolveAttemptAt;
-        private static int _resolveAttempts;
         private static bool _callFailureLogged;
-        private static bool _scanFailureLogged;
 
         // Argument buffers, reused rather than allocated: the flash, audio and impact calls all run
         // on the per-shot path, and a fresh object[] per round per peer is exactly the kind of
@@ -93,9 +94,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private static readonly object[] DropArgs = new object[3];
 
         /// <summary>
-        /// #1209: optional, and deliberately outside <see cref="TryBindMethods"/>. The pack added it
-        /// to protocol 1 after the eight hosting members shipped, so an older pack without it must
-        /// keep every soldier's rifle; it only means Bullet Resistance does not reach their rounds.
+        /// Optional, and deliberately outside <see cref="TryBindMethods"/>: a protocol 1 pack may lack
+        /// it, and that pack must keep every soldier's rifle; it only means Bullet Resistance does not
+        /// reach their rounds.
         /// </summary>
         private static Func<int, int> _resolveIncomingFirearmDamage;
         private static readonly Func<int, int> SafeIncomingFirearmResistance = ResolveIncomingFirearmDamageSafely;
@@ -106,7 +107,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// this build does not understand. A caller that failed to attach can use this to tell a
         /// settled "never" from a "not yet": only the former is worth latching on.
         /// </summary>
-        internal static bool IsPermanentlyInert => _inert;
+        internal static bool IsPermanentlyInert => Resolver.IsInert;
 
         /// <summary>
         /// Whether the pack is present, speaks protocol 1, and has a usable MX16A4. Cheap enough to
@@ -227,8 +228,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
         }
 
-        /// <summary>The weapon's authored fire variations. Asked once at attach and cached by the
-        /// caller; never on the shot path.</summary>
+        /// <summary>The weapon's authored fire variations. Preflight/inbound preparation and
+        /// attachment query these identities; never the shot path.</summary>
         internal static bool TryGetFireClips(out AudioClip[] clips)
         {
             clips = null;
@@ -328,7 +329,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1209: the local player's Bullet Resistance as a function of raw gunshot damage, or null
+        /// The local player's Bullet Resistance as a function of raw gunshot damage, or null
         /// when the pack is absent, inert, or too old to expose it. Call only on the victim's own
         /// client: the pack reads the LOCAL player's rank. Never throws, and the returned function
         /// never throws either; a failing call answers with the damage it was given.
@@ -362,57 +363,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         private static bool Resolve()
         {
-            if (_inert)
+            if (Resolver.IsInert)
                 return false;
             if (_apiType != null)
                 return true;
-
-            if (Time.realtimeSinceStartup < _nextResolveAttemptAt)
+            if (!Resolver.Due(Time.realtimeSinceStartup))
                 return false;
-            _nextResolveAttemptAt = Time.realtimeSinceStartup + ResolveRetryIntervalSeconds;
 
-            Type apiType = FindApiType(out string loadedCandidates);
+            Type apiType = Resolver.Find(() => AppDomain.CurrentDomain.GetAssemblies());
             if (apiType == null)
-            {
-                _resolveAttempts++;
-                if (loadedCandidates != null)
-                {
-                    // A loaded assembly already carries every type it will ever have, so a candidate
-                    // present without the API is a settled answer, not a race: the installed pack
-                    // predates WeaponHostingApi, or has moved it somewhere this build does not know
-                    // to look. Waiting out the budget would only delay the line.
-                    GoInert($"{loadedCandidates} loaded, but no loaded assembly exposes {ApiTypeFullName}");
-                }
-                else if (_resolveAttempts >= MaximumResolveAttempts)
-                {
-                    GoInert("neither BetterArmory nor Y4NGZUpgrades loaded; soldiers keep their built-in weapon presentation");
-                }
-                else if (_resolveAttempts == 1)
-                {
-                    // Said once, at the first miss, so a session without the pack still records the
-                    // fact even when no soldier lives long enough to exhaust the budget above.
-                    ContractsBootstrap.Log?.LogInfo(
-                        "[MoonContracts.Blacksite] Weapon hosting not bound yet: neither BetterArmory nor Y4NGZUpgrades is loaded; "
-                        + $"it stays off after {MaximumResolveAttempts} throttled lookups.");
-                }
                 return false;
-            }
-
-            if (!TryReadProtocolVersion(apiType, out int protocol))
-            {
-                GoInert("WeaponHostingApi exposes no readable ProtocolVersion");
-                return false;
-            }
-
-            if (protocol != SupportedProtocolVersion)
-            {
-                GoInert($"WeaponHostingApi speaks protocol {protocol}, this build understands only {SupportedProtocolVersion}");
-                return false;
-            }
 
             if (!TryBindMethods(apiType, out string missing))
             {
-                GoInert($"WeaponHostingApi is missing '{missing}'");
+                Resolver.GoInert($"WeaponHostingApi is missing '{missing}'");
                 return false;
             }
 
@@ -424,89 +388,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     ? " Soldier gunshots pass through the victim's own Bullet Resistance where that pack supports it."
                     : " This pack has no ResolveIncomingFirearmDamage, so soldier gunshots apply unresisted."));
             return true;
-        }
-
-        /// <summary>
-        /// Locate the API among the assemblies actually loaded, never through the loader: the
-        /// candidates by simple name first, then everything else in case the type moves again.
-        /// <paramref name="loadedCandidates"/> names the candidate assemblies that are present, or
-        /// is null when none is, whether or not one of them carried the type.
-        /// </summary>
-        private static Type FindApiType(out string loadedCandidates)
-        {
-            loadedCandidates = null;
-            try
-            {
-                Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-                Type found = null;
-                for (int c = 0; c < CandidateAssemblyNames.Length; c++)
-                {
-                    string candidate = CandidateAssemblyNames[c];
-                    for (int i = 0; i < assemblies.Length; i++)
-                    {
-                        if (!HasSimpleName(assemblies[i], candidate))
-                            continue;
-                        loadedCandidates = loadedCandidates == null ? candidate : loadedCandidates + " and " + candidate;
-                        if (found == null)
-                            found = assemblies[i].GetType(ApiTypeFullName, throwOnError: false);
-                    }
-                }
-                if (found != null)
-                    return found;
-
-                for (int i = 0; i < assemblies.Length; i++)
-                {
-                    Type type = assemblies[i].GetType(ApiTypeFullName, throwOnError: false);
-                    if (type != null)
-                        return type;
-                }
-            }
-            catch (Exception e)
-            {
-                if (!_scanFailureLogged)
-                {
-                    _scanFailureLogged = true;
-                    ContractsBootstrap.Log?.LogWarning(
-                        $"[MoonContracts.Blacksite] Scanning loaded assemblies for {ApiTypeFullName} threw: {e}. Logged once.");
-                }
-            }
-
-            return null;
-        }
-
-        /// <summary>Simple-name match without allocating an <see cref="AssemblyName"/>: a full name
-        /// is the simple name followed by a comma and the version tuple.</summary>
-        private static bool HasSimpleName(Assembly assembly, string simpleName)
-        {
-            string fullName = assembly.FullName;
-            return fullName != null
-                && fullName.Length > simpleName.Length
-                && fullName[simpleName.Length] == ','
-                && string.CompareOrdinal(fullName, 0, simpleName, 0, simpleName.Length) == 0;
-        }
-
-        private static bool TryReadProtocolVersion(Type apiType, out int protocol)
-        {
-            protocol = 0;
-            try
-            {
-                FieldInfo field = apiType.GetField(
-                    "ProtocolVersion",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                if (field == null)
-                    return false;
-
-                object value = field.IsLiteral ? field.GetRawConstantValue() : field.GetValue(null);
-                if (!(value is int version))
-                    return false;
-
-                protocol = version;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
         }
 
         private static bool TryBindMethods(Type apiType, out string missing)
@@ -551,7 +432,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// #1209: bound by exact signature, <c>static int (int)</c>, as a delegate so the per-hit
+        /// Bound by exact signature, <c>static int (int)</c>, as a delegate so the per-hit
         /// call neither allocates an argument array nor boxes. Absence is an answer, not a failure.
         /// </summary>
         private static void BindIncomingFirearmResistance(Type apiType)
@@ -579,9 +460,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
         }
 
-        private static void GoInert(string reason)
+        private static void ClearBindings()
         {
-            _inert = true;
             _apiType = null;
             _isWeaponAvailable = null;
             _getItemPrefab = null;
@@ -592,12 +472,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _playImpact = null;
             _initializeDroppedWeapon = null;
             _resolveIncomingFirearmDamage = null;
-
-            if (_inertLogged)
-                return;
-            _inertLogged = true;
-            ContractsBootstrap.Log?.LogInfo(
-                $"[MoonContracts.Blacksite] Weapon hosting stays off: {reason}.");
         }
 
         /// <summary>

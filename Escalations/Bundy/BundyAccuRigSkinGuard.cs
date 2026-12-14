@@ -2,6 +2,7 @@ using System;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Escalations.Bundy.AI;
 
 namespace Y4NGZCompany.Escalations.Bundy
 {
@@ -24,6 +25,7 @@ namespace Y4NGZCompany.Escalations.Bundy
         private Vector3 _hipLocalPosition;
         private Vector3 _hipLocalScale;
         private SkinnedMeshRenderer[] _skinnedRenderers;
+        private BundyAIBase _ownerBundy;
         private bool _captured;
         private bool _loggedReady;
         private bool _loggedCorrection;
@@ -113,6 +115,7 @@ namespace Y4NGZCompany.Escalations.Bundy
             if (_skinnedRenderers == null || _skinnedRenderers.Length == 0)
                 _skinnedRenderers = GetComponentsInChildren<SkinnedMeshRenderer>(true);
 
+            bool portalHidden = IsOwnerPortalBodyHidden();
             for (int i = 0; i < _skinnedRenderers.Length; i++)
             {
                 SkinnedMeshRenderer renderer = _skinnedRenderers[i];
@@ -120,10 +123,18 @@ namespace Y4NGZCompany.Escalations.Bundy
                     continue;
 
                 renderer.enabled = true;
-                renderer.forceRenderingOff = false;
+                if (!portalHidden)
+                    renderer.forceRenderingOff = false;
                 renderer.updateWhenOffscreen = false;
                 renderer.allowOcclusionWhenDynamic = true;
             }
+        }
+
+        private bool IsOwnerPortalBodyHidden()
+        {
+            if (_ownerBundy == null)
+                _ownerBundy = GetComponentInParent<BundyAIBase>();
+            return _ownerBundy != null && _ownerBundy.IsPortalBodyHidden;
         }
 
         private void PinBasisTransforms(string context)

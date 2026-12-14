@@ -35,6 +35,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             foreach (var mesh in _hoverMeshes)
             {
                 if (mesh.Source == null || mesh.Copy == null) continue;
+                // #1788 R5: a copy is never visible while its source is forced off (hidden hull, unfinished ship prewarm); on change only.
+                bool forcedOff = mesh.Source.forceRenderingOff;
+                if (mesh.Copy.forceRenderingOff != forcedOff) mesh.Copy.forceRenderingOff = forcedOff;
                 mesh.Source.enabled = _hoverBlend == 0 && mesh.Enabled;
                 mesh.Copy.enabled = _hoverBlend > 0 && mesh.Enabled && mesh.Source.gameObject.activeInHierarchy;
                 var local = transform.InverseTransformPoint(mesh.Source.transform.position);

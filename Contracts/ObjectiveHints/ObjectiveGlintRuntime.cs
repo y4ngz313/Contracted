@@ -9,9 +9,10 @@ using Y4NGZCompany.Contracts._Shared;
 namespace Y4NGZCompany.Contracts.ObjectiveHints
 {
     /// <summary>
-    /// Local first-sight surface accent. Only clones ordinary opaque HDRP/Lit slots; their original
-    /// depth, geometry, textures and render settings still decide which pixels the camera can see.
-    /// No outline pass or screen-space composite is involved.
+    /// Local Locate-completion surface accent (a side objective's first sighting is
+    /// <see cref="FirstSightOutlineRuntime"/>'s outline). Only clones ordinary opaque HDRP/Lit
+    /// slots; their original depth, geometry, textures and render settings still decide which
+    /// pixels the camera can see. No outline pass or screen-space composite is involved.
     /// </summary>
     internal static class ObjectiveGlintRuntime
     {
@@ -25,7 +26,11 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
         private static readonly int OpaqueZTestId = Shader.PropertyToID("_ZTestDepthEqualForOpaque");
         private static readonly int GBufferZTestId = Shader.PropertyToID("_ZTestGBuffer");
         private static readonly int UseEmissiveIntensityId = Shader.PropertyToID("_UseEmissiveIntensity");
-        private const string CctvOutlineTypeName = "Y4NGZCompany.ShipSystems.Surveillance.OutlineEffect.Outline";
+        // Shared outline markers, matched by name. Contracted does not depend on LethalCCTV, so
+        // LethalCCTV 1.3.2 or older, whose marker lives in its own assembly under the old name, may
+        // be installed; newer installs carry it in Core's outline module.
+        private const string CoreOutlineTypeName = "Y4NGZCompany.ShipSystems.Rendering.Outlines.Outline";
+        private const string LegacyCctvOutlineTypeName = "Y4NGZCompany.ShipSystems.Surveillance.OutlineEffect.Outline";
 
         private static readonly ObjectiveGlintPolicy Policy = new ObjectiveGlintPolicy();
         private static readonly List<Renderer> RendererBuffer = new List<Renderer>();
@@ -266,7 +271,7 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
                     owner = new OwnedRenderer { Renderer = renderer };
                 Material clone = new Material(source)
                 {
-                    name = source.name + " (Objective first sight)",
+                    name = source.name + " (Objective glint)",
                     hideFlags = HideFlags.HideAndDontSave
                 };
                 Color emission = source.GetColor(EmissiveColorId);
@@ -347,8 +352,13 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             return found;
         }
 
+        /// <summary>A pity or first-sight outline, or another mod's outline component, takes precedence over the
+        /// glint; a scan reveal does not, so a find made by a scan press still glints.</summary>
         private static bool HasOutline(Renderer renderer)
         {
+            if (ObjectiveHintOutlines.TryGetOwner(renderer, out ObjectiveOutlineOwner owner))
+                return owner != ObjectiveOutlineOwner.Reveal;
+
             renderer.GetComponents(ComponentBuffer);
             for (int i = 0; i < ComponentBuffer.Count; i++)
             {
@@ -356,8 +366,8 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
                 if (component == null || !component.isActiveAndEnabled)
                     continue;
                 Type type = component.GetType();
-                if (type == typeof(ObjectiveOutline)
-                    || string.Equals(type.FullName, CctvOutlineTypeName, StringComparison.Ordinal))
+                if (string.Equals(type.FullName, CoreOutlineTypeName, StringComparison.Ordinal)
+                    || string.Equals(type.FullName, LegacyCctvOutlineTypeName, StringComparison.Ordinal))
                 {
                     ComponentBuffer.Clear();
                     return true;
@@ -366,6 +376,5 @@ namespace Y4NGZCompany.Contracts.ObjectiveHints
             ComponentBuffer.Clear();
             return false;
         }
-
     }
 }

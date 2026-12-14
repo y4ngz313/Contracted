@@ -9,7 +9,7 @@ namespace Y4NGZCompany.Contracts._Shared
         Idle,
         /// <summary>Counting toward the first blink. Holds (does not reset) while the gates are closed.</summary>
         Counting,
-        /// <summary>The outline and the card word pulse for <see cref="ContractPityTimerSettings.BlinkSeconds"/>.</summary>
+        /// <summary>The halo holds (then fades) and the card word pulses for <see cref="ContractPityTimerSettings.BlinkSeconds"/>.</summary>
         Blinking,
         /// <summary>Counting toward the next blink. Only reached when a repeat interval is set.</summary>
         Waiting,

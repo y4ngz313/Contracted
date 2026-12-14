@@ -190,6 +190,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => RetainedCargoDelivery(r) ? Ship.RetainedCargoLoadingPosition
                 : r.Kind == BlacksiteObjectiveKind.Payload && !Ship.IsHovering ? Ship.MagnetDockApproach
                 : Ship.CargoLoadingPosition;
+        /// <summary>#1305 K1 (R30): the cart's published leg toward <see cref="CargoDeliveryPoint"/>, always outside (dock, rope foot or deck).</summary>
+        internal PayloadCartLeg CartLeg(BlacksiteObjectiveSnapshot r, PayloadCartController cart) => cart.PublishNpcLegServer(CargoDeliveryPoint(r), destinationOutside: true);
         // #964 S14 U2: whether a Loaded record is still aboard - the difference between kinds is
         // only WHICH volume. An item is carried into the hold and placed, so the test is the cargo
         // bounds; a witness is seated in the boarding area, so his test is the boarding area or the
@@ -212,7 +214,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // cart's own block, recovery and release are its own, and cycling a fresh operator into
         // unchanged geometry is what the bench used to do.
         private bool TryStageOrLoad(int index, BlacksiteObjectiveSnapshot r, BlacksiteSoldierAI carrier,
-            NetworkObject obj, GrabbableObject prop, PayloadCartController cart)
+            GrabbableObject prop, PayloadCartController cart)
         {
             // #964 S14 U2: a witness never stages. Staging is a release onto the ground beside the
             // rendezvous container so a loader can put the thing INTO it; a man is walked aboard
@@ -248,7 +250,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // on a ground ship (#1219 B5). IsGrounded is kept from the old test so a hull that has
             // committed to leaving accepts nothing.
             if (aboard && !(Ship.IsGrounded && Ship.OnDeck(carrier.transform.position))) return false;
-            if (cart != null) cart.ReleaseNpcPusherServer();
             Vector3 point = BlacksiteDriveCarrier.ResolveReachableDropPoint(carrier.transform.position + carrier.transform.forward * .65f);
             // The slot IS the load. A record may only be called Loaded when a real anchor took the
             // object, so the anchor is resolved first and `loading` is what it answered - never a
@@ -258,7 +259,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 ? Ship.ContainerSlot(r.Slot) : null;
             bool loading = anchor != null;
             if (anchor != null) point = anchor.position;
-            ReleaseCarriedRecord(index, r, carrier, obj, prop, point, cart != null ? cart.transform.position : point, loading, true,
+            ReleaseCarriedRecord(index, carrier, point, cart != null ? cart.transform.position : point, loading, true,
                 aboard ? "loaded into the retained container aboard" : loading ? "loaded into retrieval container" : "staged at guarded rendezvous",
                 aboard ? ", into the retained container aboard the transport." : ".");
             carrier.CancelExtractionToRecoverDrive(); carrier.AnnounceCargo();
@@ -293,7 +294,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 Transform anchor = retained ? Ship.ContainerSlot(r.Slot) : Ship.CargoAnchor(r.Slot, r.Kind);
                 if (anchor == null) continue;
                 // Not CancelExtractionToRecoverDrive: that is the un-board, and he is boarding.
-                ReleaseCarriedRecord(i, r, carrier, obj, obj.GetComponent<GrabbableObject>(), anchor.position, anchor.position,
+                ReleaseCarriedRecord(i, carrier, anchor.position, anchor.position,
                     true, retained, "loaded aboard with its carrier", ", boarded with its carrier.");
                 loadedProp = true;
             }
@@ -302,22 +303,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// The one release of a carried record: the carrier puts it down at <paramref name="point"/>
-        /// (a slot, when <paramref name="loading"/>), the authored release flies it there so Refresh's
-        /// Loaded arm does not hand it back mid-flight, the haul completes, and one [UAT][Cargo] line
-        /// names it. Shared by TryStageOrLoad and the board crossing's custody event (#1219 C2).
+        /// The one release of a carried record onto the ship: the carrier puts it down at <paramref name="point"/>
+        /// (a slot, when <paramref name="loading"/>) and #1305 J2's Release closes it Delivered - the authored release
+        /// flies it there so Refresh's Loaded arm does not hand it back mid-flight, and the haul completes (#1219 A4: the
+        /// failure history clears). One [UAT][Cargo] line names it. Shared by TryStageOrLoad and the board crossing's
+        /// custody event (#1219 C2).
         /// </summary>
-        private void ReleaseCarriedRecord(int index, BlacksiteObjectiveSnapshot r, BlacksiteSoldierAI carrier, NetworkObject obj,
-            GrabbableObject prop, Vector3 point, Vector3 position, bool loading, bool containerCargo, string dropReason, string logSuffix)
+        private void ReleaseCarriedRecord(int index, BlacksiteSoldierAI carrier, Vector3 point, Vector3 position, bool loading,
+            bool containerCargo, string dropReason, string logSuffix)
         {
-            obj.GetComponent<BreachHardDriveItem>()?.DropFromSoldierServer(point, dropReason);
-            BlacksiteCarryPresentation.BeginRelease(prop, point);
-            CompleteHaul(r); // Successful staging/loading completes the haul (#1219 A4: and clears the failure history).
-            r.Phase = loading ? BlacksiteObjectivePhase.Loaded : BlacksiteObjectivePhase.Staged;
-            // #1219 B1: staged or loaded beside the carrier, so in the carrier's world (outside).
-            r.ContainerCargo = containerCargo; r.CarrierId = NoCarrier; r.Outside = BlacksiteWorld.Outside(carrier);
-            r.Position = position;
-            Records[index] = r; _retryAt.Remove(r.ObjectId); ReconcileDriveCarriers();
+            Release(index, BlacksiteReleaseCause.Delivered, dropReason, dropAt: point, settled: loading ? BlacksiteObjectivePhase.Loaded : BlacksiteObjectivePhase.Staged);
+            var r = Records[index]; r.ContainerCargo = containerCargo; r.Position = position; Records[index] = r;
             // #1066 U8: the one objective completion that is unambiguously the SQUAD's. A member
             // physically hauled this record to the ship and staged or loaded it, so the attempt
             // above closed Completed because of something a member did. The two terminal closes in
@@ -366,9 +362,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return true;
             }
             if (r.Phase == BlacksiteObjectivePhase.Reserved) { order = PickupOrder(r, soldier); return true; }
-            Vector3 goal = CargoDeliveryPoint(r);
+            // #1305 K1 (R30): a cart's carrier goes along its leg (a crossing leg: a plain crossing order); no leg is the planner's.
+            var cart = r.Kind == BlacksiteObjectiveKind.Payload ? Resolve(r.ObjectId)?.GetComponent<PayloadCartController>() : null;
+            PayloadCartLeg leg = cart != null ? CartLeg(r, cart) : default;
+            if (cart != null && !leg.Exists) return false;
+            Vector3 goal = cart != null ? leg.OrderGoal : CargoDeliveryPoint(r);
             order = BlacksiteSquadPlanner.MakeOrder(r.ContainerCargo ? BlacksiteSquadOrderKind.RecoverDrive : BlacksiteSquadOrderKind.Extract,
-                goal, r.Position, new BlacksiteApproachProfile(CargoLoadStopDistance, CargoLoadReachDistance, goal, requiresFacing: false));
+                goal, r.Position, leg.Crosses ? default : new BlacksiteApproachProfile(CargoLoadStopDistance, CargoLoadReachDistance, goal, requiresFacing: false));
             return true;
         }
         // The walk to a reserved pickup, with the action's own gate in the order: the prop's pickup ring, or #1305 G4

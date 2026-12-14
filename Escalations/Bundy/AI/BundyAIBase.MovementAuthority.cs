@@ -1,26 +1,20 @@
-using System;
-using System.Collections.Generic;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
 using UnityEngine;
 
 namespace Y4NGZCompany.Escalations.Bundy.AI;
 
-// Movement authority (direction plan, sequencing step 8).
-//
-// One resolver, one write: ResolvePursuitDestination owns the pursuit-layer priority chain and
-// UpdateMovementDestination is its only caller. Every pursuit-layer destination write passes through
-// RecordPursuitDestination, which emits the authoritative "[BundyMoveAuth]" line on change.
+// Pursuit movement authority: ResolvePursuitDestination owns the pursuit-layer priority chain and
+// UpdateMovementDestination is its only caller. It returns a PursuitResolutionKind, the chosen
+// destination, a source name (GetPursuitSourceBase strips the ':' detail suffix) and a reason; only the
+// caller writes the agent. The smart-path hold clock bounds how long a pending smart-path result is
+// waited on, and _lastPursuitResolution records the last resolution for the SEARCH roam watchdog
+// (Perception.cs) and the stuck-movement recovery (Navigation.cs).
 //
 // Layers that deliberately keep their own writes (NOT pursuit; do not fold them in here):
 //   - action approach / lunge drive (RootSync.cs DriveActionApproach) — action control overrides
-//     navigation by design while an attack is running. Job B1: BeginTimedAction still records an
-//     "action-override" marker so the hold is visible in the log rather than a silent gap; the writes
-//     themselves stay in the action layer.
+//     navigation by design while an attack is running.
 //   - battery-sabotage siege route (Actions.cs) and ship-siege prowl (Perception.cs) — siege layer.
-// A future source (jump 5a/5b, door breach Job 6) must be added to KnownPursuitSources AND issue its
-// destination with an explicit source string; an unregistered source logs an error, not a silent
-// bypass.
 public abstract partial class BundyAIBase
 {
     private enum PursuitResolutionKind
@@ -39,46 +33,6 @@ public abstract partial class BundyAIBase
         Blocked,
     }
 
-    // Base source names (the part before any ':' detail suffix) the authority system knows about.
-    private static readonly HashSet<string> KnownPursuitSources = new HashSet<string>(StringComparer.Ordinal)
-    {
-        "direct",
-        "assigned-stranger-entrance",
-        "smart-assigned",
-        "stranger-snapshot",
-        "smart",
-        "smart-task",
-        "target-approach",
-        "desired-approach",
-        "ai-node",
-        "cached",
-        "blocked",
-        // #317: the guaranteed-entry tier the unrecoverable-Blocked handler engages when the primary
-        // entrance router rejects every candidate.
-        "blocked-entrance-fallback",
-        "vanilla-target-chase",
-        "pursuit-search",
-        "blocked-hide",
-        "recovery-ai-node",
-        // #499: the movement watchdog's local sidestep (Navigation.cs TryMovementSidestep) — a real
-        // pursuit-layer destination issued when the agent stalls in place, not a marker.
-        "recovery-sidestep",
-        "door-approach",
-        // Not a pursuit destination: the marker an action leaves when it takes the agent for its
-        // duration (Job B1). It makes the action hold visible in [BundyMoveAuth] instead of a silent
-        // gap, and the next pursuit-layer line after ResumeMovementAfterAction is the release.
-        "action-override",
-        // Job 5a: drop-down follow. "jump-drop:begin" marks the airborne window (the arc owns movement
-        // and the agent is parked, so there is no navigable destination to record); the bare "jump-drop"
-        // is the real destination issued on landing once the NavMesh has been re-acquired.
-        "jump-drop",
-    };
-
-    private static readonly HashSet<string> WarnedUnknownPursuitSources = new HashSet<string>(StringComparer.Ordinal);
-
-    // One [BundyMoveAuth] line per destination CHANGE, not per tick: a change is a different base
-    // source or a destination that moved beyond this tolerance since the last logged line.
-    private const float MoveAuthorityDestinationChangeMeters = 2f;
     private const float LongRangeAsyncPathCheckMeters = 40f;
 
     // How long the pursuit layer will wait on an in-flight smart-path result before giving up on it
@@ -116,13 +70,6 @@ public abstract partial class BundyAIBase
     // tick that returns before navigation leaves the record standing.
     private PursuitResolutionKind _lastPursuitResolution = PursuitResolutionKind.Destination;
     private float _lastPursuitResolutionAt = float.NegativeInfinity;
-
-    private bool _moveAuthHasRecord;
-    private string _moveAuthLastSource;
-    private Vector3 _moveAuthLastDestination;
-    // True while a smart-path resolution is in flight; its nested raw writes are subsumed by the
-    // caller's single record.
-    private bool _moveAuthSuppressNestedRecords;
 
     // Crossing-route cache (CrossingRouteCacheSeconds): the assigned-entrance resolution is
     // deterministic in (entrance, his side, target side); the 2026-07-30 lag run re-resolved it 31
@@ -299,14 +246,16 @@ public abstract partial class BundyAIBase
                     target,
                     allowDetour: true,
                     allowReachabilityFallback: false);
-            // C1.4: the obstacle-detour rewrite used to be invisible — a substituted detour still
-            // logged as its pre-rewrite source ("source=direct" pointing somewhere the reachability
-            // layer never chose), which is what kept the two-floor oscillation undiagnosable at
-            // default verbosity. Annotate the suffix (base source is unchanged, so the MoveAuth
-            // dedupe and KnownPursuitSources are unaffected).
+            // Annotate the source with a detour suffix so a substituted detour is not reported as the
+            // pre-rewrite source; the base source is unchanged.
             if (!continuingPreviousDestination && (destination - reachableDestination).sqrMagnitude > 0.01f)
                 source += ":detour";
-            ClearBlockedPursuitTarget(target);
+            // #1746 SP5: a continuation is not a re-path. It re-commits the destination he already had
+            // (often the roam point the blocked-pursuit search arm handed him) while the sliced re-search
+            // that will answer "is there a route" is still running; clearing the blocked target here
+            // restarted the escalation clock every re-search cycle, so the warp tier could never come due.
+            if (!continuingPreviousDestination)
+                ClearBlockedPursuitTarget(target);
             reason = continuingPreviousDestination
                 ? "incremental reachability search pending; continuing last valid destination"
                 : GetPursuitSourceBase(source) == "direct"
@@ -317,38 +266,7 @@ public abstract partial class BundyAIBase
         return PursuitResolutionKind.Destination;
     }
 
-    // The single "why this destination" line (owed since Job 1; LogMovement category, verbosity 0).
-    // Call at every pursuit-layer destination write. Unknown sources are a loud error, not a silent
-    // bypass — jump (5a/5b) and door breach (Job 6) must register in KnownPursuitSources.
-    private void RecordPursuitDestination(Vector3 destination, string source, string reason)
-    {
-        if (_moveAuthSuppressNestedRecords)
-            return;
-
-        string baseSource = GetPursuitSourceBase(source);
-        if (!KnownPursuitSources.Contains(baseSource) && WarnedUnknownPursuitSources.Add(baseSource))
-        {
-            LogError(
-                $"[BundyMoveAuth] unknown destination source '{source}' — every pursuit-layer source " +
-                "must be registered in KnownPursuitSources (movement authority, plan step 8).");
-        }
-
-        bool changed = !_moveAuthHasRecord ||
-            !string.Equals(baseSource, GetPursuitSourceBase(_moveAuthLastSource), StringComparison.Ordinal) ||
-            Vector3.Distance(destination, _moveAuthLastDestination) > MoveAuthorityDestinationChangeMeters;
-        if (!changed)
-            return;
-
-        string prev = _moveAuthHasRecord ? _moveAuthLastSource : "none";
-        LogInfo(
-            BundyLogCategory.Movement,
-            0,
-            $"[BundyMoveAuth] dest={FormatVector(destination)} source={source} reason={reason} prev={prev}");
-        _moveAuthHasRecord = true;
-        _moveAuthLastSource = source;
-        _moveAuthLastDestination = destination;
-    }
-
+    // Base source name: the part of a destination source before any ':' detail suffix.
     private static string GetPursuitSourceBase(string source)
     {
         if (string.IsNullOrEmpty(source))

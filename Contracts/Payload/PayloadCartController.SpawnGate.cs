@@ -26,8 +26,7 @@ namespace Y4NGZCompany.Contracts.Payload
         internal static bool IsPusherStandClear(Vector3 cartPosition, Quaternion rotation, out string blocker, Transform ignore = null)
         {
             blocker = null;
-            int mask = StartOfRound.Instance != null
-                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : Physics.DefaultRaycastLayers;
+            int mask = PayloadCartGroundSampler.SurfaceMask;
             Vector3 stand = cartPosition + Quaternion.Euler(0f, rotation.eulerAngles.y, 0f) * Vector3.forward * FollowDistance;
 
             int count = Physics.OverlapCapsuleNonAlloc(

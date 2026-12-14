@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEngine.AI;
 using Y4NGZCompany.Facility.Elevators;
@@ -26,6 +27,11 @@ internal sealed class BundySmartPathingBridge : IDisposable
 
     private static int _interiorLinkMask = FallbackInteriorLinkMask;
     private static int _boundaryLinkMask = FallbackBoundaryLinkMask;
+
+    // Task disposal does not unregister agents; weak keys follow each agent's lifetime.
+    private static readonly ConditionalWeakTable<NavMeshAgent, object> _registeredSmartAgents = new ConditionalWeakTable<NavMeshAgent, object>();
+    private static readonly object _smartAgentRegistrationMarker = new object();
+    private static bool _registrationFailureLogged;
 
     private static bool _resolved;
     private static bool _available;
@@ -72,15 +78,21 @@ internal sealed class BundySmartPathingBridge : IDisposable
 
     internal static void TryRegisterSmartAgent(NavMeshAgent agent)
     {
-        if (agent == null || !IsAvailable)
+        if (agent == null || _registeredSmartAgents.TryGetValue(agent, out _) || !IsAvailable)
             return;
 
         try
         {
             _registerSmartAgent?.Invoke(null, new object[] { agent });
+            // Latched only after the registration returned, so a throwing Invoke is retried on the next call.
+            _registeredSmartAgents.Add(agent, _smartAgentRegistrationMarker);
         }
         catch (Exception e)
         {
+            // One line per process: a persistently failing Invoke retries every call but does not spam.
+            if (_registrationFailureLogged)
+                return;
+            _registrationFailureLogged = true;
             LogDebug($"Smart path agent registration skipped: {e.Message}");
         }
     }
@@ -266,6 +278,17 @@ internal sealed class BundySmartPathingBridge : IDisposable
         }
 
         return false;
+    }
+
+    // Ends any elevator ride at once, for the NavMesh recovery's portal relocation: an animated ride un-parents
+    // him, restores his agent and puts him at the car's door; a PathfindingLib ride forgets its stage. The next
+    // destination request starts a fresh route.
+    internal void AbortElevatorRide(EnemyAI actor, NavMeshAgent agent, string reason)
+    {
+        if (_animatedElevatorRide.RideInProgress)
+            _animatedElevatorRide.AbortRide(actor, agent, LogInfo, reason);
+        _elevatorRide.Reset();
+        _hasRequestedDestination = false;
     }
 
     public void Dispose()

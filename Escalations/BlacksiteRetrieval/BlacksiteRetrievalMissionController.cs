@@ -7,6 +7,7 @@ using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts.ShadowRaid;
 using Y4NGZCompany.Contracts.Whistleblower;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     [DefaultExecutionOrder(300)]
@@ -99,6 +100,18 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private const float WitnessTakenAlertSeconds = 8f;
         private const float WitnessFreeAlertSeconds = 6f;
         private float _nextRefreshAt;
+        // #1433 S3: the host half of the planner tick in flight, as two steps that each wait for a
+        // frame with headroom in the shared contract runtime budget. Host only; cleared with the
+        // mission (InitializeServer, OnNetworkDespawn, OnDestroy).
+        private bool _objectivesTickPending;
+        private bool _directorTickPending;
+        private readonly ContractFrameDeferral _objectivesTickDeferral = new ContractFrameDeferral();
+        private readonly ContractFrameDeferral _directorTickDeferral = new ContractFrameDeferral();
+        // #1498 B7: a planner pass that hit its slice (BlacksiteSquadPlanner.EvaluateSliceMilliseconds)
+        // left its remaining members marked; one planner-only pass per frame with headroom plans them
+        // before the next tick. Cleared with the two steps above.
+        private bool _plannerContinuationPending;
+        private readonly ContractFrameDeferral _plannerContinuationDeferral = new ContractFrameDeferral();
         private BlacksiteSquadDirector _squadDirector;
         private BlacksiteRetrievalMissionState _stateBeforeCurrent = BlacksiteRetrievalMissionState.Scheduled;
         private float _missionStateEnteredAt;
@@ -136,13 +149,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly BlacksiteDecisionQueue _decisionQueue = new BlacksiteDecisionQueue();
         internal BlacksiteDecisionQueue DecisionQueue => IsServer ? _decisionQueue : null;
 
-        [ClientRpc] internal void SyncCargoValueClientRpc(NetworkObjectReference reference,int value)
-        {
-            if(reference.TryGet(out var obj)) obj.GetComponent<GrabbableObject>()?.SetScrapValue(value);
-        }
 
         public override void OnNetworkSpawn()
         {
+            using var timing = new MoonContractTimingScope("Mission.OnNetworkSpawn");
             base.OnNetworkSpawn();
             BlacksiteHardDriveObjectiveService.RegisterMission(this);
         }
@@ -156,6 +166,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     $"despawn mission={MissionNetworkId}, state={MissionState}, drive={DriveState}, outcome={Outcome}.");
             }
             if(IsServer) _objectives?.CleanupServer();
+            // #1702 S19: every peer shows the cargo radar icons its replica hid with the hull.
+            _objectives?.ShowHiddenRadarIcons();
+            ClearHostTick();
             // #1293 R1: members the ship leaves on the moon keep the squad's table (ReleaseMission).
             _squadDirector?.ReleaseMission();
             _decisionQueue.Clear();
@@ -190,6 +203,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         public override void OnDestroy()
         {
             _blackboard?.Broker.Retire();
+            _objectives?.ShowHiddenRadarIcons();
+            ClearHostTick();
             base.OnDestroy();
         }
 
@@ -197,25 +212,95 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (!IsSpawned)
                 return;
+            // #1498 B5: the launch initializes the mission a landing step after the ship's spawn;
+            // until InitializeServer has run the host has no planner, director or squad to tick.
+            if (IsServer && !_initialized.Value)
+                return;
             using var hitch = BlacksiteHitchTracer.Scope(BlacksiteHitchScope.MissionUpdate);
+            // #1498 B6: a slow frame of this Update names its sub-steps (MoonEscalationState.UpdateTiming).
+            using var timing = new MoonEscalationState.UpdateTiming("BlacksiteRetrievalMissionController.Update");
             // #1293 R1: the squad's one perception pass keeps its own, finer clock
             // (BlacksiteSightPolicy.VisualTickSeconds); the director gates it.
             if (IsServer)
                 using (BlacksiteHitchTracer.Scope(BlacksiteHitchScope.SquadPerception))
+                using (new MoonContractTimingScope("Blacksite.Mission.Perception"))
                     _squadDirector?.UpdatePerceptionServer();
-            if (Time.time < _nextRefreshAt)
+            // #1433 S3: a host tick still in flight holds the next one, so ticks never stack.
+            if (Time.time >= _nextRefreshAt && !_objectivesTickPending && !_directorTickPending)
+            {
+                _nextRefreshAt = Time.time + RefreshInterval;
+                // #966 S14 U4: the custody one-shots run on every peer, host included, before the
+                // server gate. They read only replicated state and write only the local alert belt.
+                RefreshWitnessAlerts();
+                _objectivesTickPending = IsServer;
+            }
+
+            if (IsServer)
+                ContinueHostTickServer();
+        }
+
+        /// <summary>
+        /// #1433 S3: host only. The planner tick's host half as two steps, the objectives then the
+        /// director and the status, each waiting for a frame with headroom in the shared contract
+        /// runtime budget. A cheap tick runs both in the frame it came due, in the order it always
+        /// had. The director reads only the planner output Objectives.UpdateServer writes at its
+        /// tail (Objectives.TryGetOrder), so a frame between the two steps is safe.
+        /// </summary>
+        private void ContinueHostTickServer()
+        {
+            ContractRuntimeFrameBudget budget = ContractRuntimeFrameBudget.Shared;
+            int frame = Time.frameCount;
+            if (_objectivesTickPending)
+            {
+                if (!_objectivesTickDeferral.TryRun(budget, frame))
+                    return;
+
+                // Cleared first: a throw ends this tick's host half, as it did before.
+                _objectivesTickPending = false;
+                long objectivesStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                using (new MoonContractTimingScope("Blacksite.Mission.Objectives"))
+                    Objectives.UpdateServer();
+                budget.Charge(frame, ContractRuntimeFrameBudget.ElapsedMilliseconds(objectivesStart));
+                _directorTickPending = true;
+                // This tick's own pass took any continuation still owed; it owes its own, if any.
+                _plannerContinuationPending = Objectives.PlannerPassDeferred;
+                _plannerContinuationDeferral.Reset();
+            }
+            else if (_plannerContinuationPending && _plannerContinuationDeferral.TryRun(budget, frame))
+            {
+                _plannerContinuationPending = false;
+                long continuationStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                bool planned;
+                using (new MoonContractTimingScope("Blacksite.Mission.Objectives.PlannerContinuation"))
+                    planned = Objectives.ContinuePlannerServer();
+                budget.Charge(frame, ContractRuntimeFrameBudget.ElapsedMilliseconds(continuationStart));
+                // A continuation its gates refused (a changed contract, a resolved mission, the ship
+                // gone) is dropped, never re-armed; the marked members wait for the next tick.
+                _plannerContinuationPending = planned && Objectives.PlannerPassDeferred;
+            }
+
+            if (!_directorTickPending || !_directorTickDeferral.TryRun(budget, frame))
                 return;
-            _nextRefreshAt = Time.time + RefreshInterval;
-            // #966 S14 U4: the custody one-shots run on every peer, host included, before the
-            // server gate. They read only replicated state and write only the local alert belt.
-            RefreshWitnessAlerts();
-            if (!IsServer)
-                return;
-            Objectives.UpdateServer();
-            SquadDirector?.UpdateServer();
+
+            _directorTickPending = false;
+            long directorStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            using (new MoonContractTimingScope("Blacksite.Mission.Director"))
+                SquadDirector?.UpdateServer();
             // #959 S13: last, so the status reads the order the director has just published rather
             // than the one from a quarter of a second ago.
-            RefreshActivityStatusServer();
+            using (new MoonContractTimingScope("Blacksite.Mission.Status"))
+                RefreshActivityStatusServer();
+            budget.Charge(frame, ContractRuntimeFrameBudget.ElapsedMilliseconds(directorStart));
+        }
+
+        private void ClearHostTick()
+        {
+            _objectivesTickPending = false;
+            _directorTickPending = false;
+            _plannerContinuationPending = false;
+            _objectivesTickDeferral.Reset();
+            _directorTickDeferral.Reset();
+            _plannerContinuationDeferral.Reset();
         }
 
         /// <summary>
@@ -408,6 +493,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _targetYaw.Value = 0f;
             _squadDirector = new BlacksiteSquadDirector(this);
             _decisionQueue.Clear();
+            ClearHostTick();
             _nextRefreshAt = Time.time;
             Objectives.UpdateServer();
             if (BlacksiteDiagnostics.Enabled)
@@ -750,63 +836,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         internal MoonContractObjective BuildObjective()
         {
-            string label = "Protect the contract objective from the Blacksite team";
-            int progress = 0;
-            // #959 S13: squad-activity states defer to the belt's debounced line; the action
-            // arms below tell the player what to do about the Blacksite team.
-            bool activity = false;
-            if (IsTerminal)
-            {
-                activity = true;
-                progress = 1;
-            }
-            else if (MissionState == BlacksiteRetrievalMissionState.Inbound
-                || MissionState == BlacksiteRetrievalMissionState.Deploying
-                || MissionState == BlacksiteRetrievalMissionState.Infiltrating
-                || MissionState == BlacksiteRetrievalMissionState.Overriding
-                || MissionState == BlacksiteRetrievalMissionState.Inspecting)
-            {
-                // #725: "contesting", "overriding" and "inspecting" named internal states, not
-                // anything a player could see. The activity line says where the team is.
-                activity = true;
-            }
-            else if (MissionState == BlacksiteRetrievalMissionState.Extracting)
-                label = "Stop the Blacksite team extracting the cargo";
-            else if (MissionState == BlacksiteRetrievalMissionState.EscortingCarrier
-                || DriveState == BlacksiteHardDriveState.SoldierHeld)
-            {
-                label = "Recover the objective from the Blacksite team";
-            }
-            else if (DriveState == BlacksiteHardDriveState.PlayerHeld)
-                label = "Keep the objective away from the Blacksite team";
-            else if (DriveState == BlacksiteHardDriveState.InShip)
-            {
-                // The ship-leave capture decides payout off objective IsComplete
-                // (MoonContractRoundEndState.IsContractComplete), so InShip must report complete or
-                // the contract can never resolve as a win no matter how the fight ends.
-                label = "Hold the hard drive aboard against the Blacksite team";
-                progress = 1;
-            }
-            else if (DriveState == BlacksiteHardDriveState.Loose)
-                label = "Recover the displaced hard drive";
-            else if (DriveState == BlacksiteHardDriveState.Missing)
-            {
-                // Shadow Raid keeps its player instruction; every other contract has no drive to
-                // locate, so the line is the squad's activity instead.
-                if (Contract == MoonContractType.ShadowRaid)
-                    label = "Locate the hard drive";
-                else
-                    activity = true;
-            }
-            else if (MissionState == BlacksiteRetrievalMissionState.ApproachingExpectedDrive
-                || MissionState == BlacksiteRetrievalMissionState.TrackingMissingDrive)
-            {
-                activity = true;
-            }
-            else if (MissionState == BlacksiteRetrievalMissionState.RecoveringDrive)
-                label = "Keep the objective away from the Blacksite team";
+            // #1614 P5: the arm order lives in the pure BlacksiteObjectiveRows.Select so the
+            // headless suite pins it; this adapter only reads the replicated state and builds the row.
+            BlacksiteObjectiveRow row = BlacksiteObjectiveRows.Select(
+                IsTerminal,
+                (int)MissionState,
+                (int)DriveState,
+                Contract == MoonContractType.ShadowRaid);
 
-            if (activity)
+            if (row.Activity)
             {
                 // #959 S13: the key carries the status, so the HUD's change detection sees a new
                 // identity on every transition without depending on the display text, and the
@@ -817,7 +855,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     status, BlacksiteContractModes.Mode(Contract));
                 return new MoonContractObjective(
                     line.Text,
-                    progress,
+                    row.Progress,
                     1,
                     kind: MoonContractObjectiveKind.Status,
                     key: BlacksiteActivityText.StatusKey(status),
@@ -827,7 +865,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // Default (text) key on purpose: every player-action label marks a distinct mission
             // state with no per-tick payload, so each transition should read as a semantic
             // change on the HUD (#520).
-            return new MoonContractObjective(label, progress, 1);
+            return new MoonContractObjective(row.Label, row.Progress, 1);
         }
 
         private void SetMissionStateServer(BlacksiteRetrievalMissionState state)

@@ -17,6 +17,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             internal float NextPlan;
         }
         private readonly HashSet<ulong> _backupGuards = new HashSet<ulong>();
+        private readonly List<ulong> _expiredBackup = new List<ulong>();
         private readonly Dictionary<ulong, BackupResponse> _backupResponses = new Dictionary<ulong, BackupResponse>();
         private BackupResponse Response(ulong id)
         { if (!_backupResponses.TryGetValue(id, out var r)) _backupResponses[id] = r = new BackupResponse(); return r; }
@@ -175,21 +176,29 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             BlacksiteDiagnostics.Log("Backup", $"contact moved to a different floor: point={point}, outside={outside}, floorY={ReportedFloor().y:0.0}, floorSource={_backupFloorSource}; travel restarted.");
         }
         // A dispatched guard is no longer an eligible operator, so an existing reservation is
-        // closed explicitly as an interruption: the squad did not fail the objective.
+        // released as #1305 J2 HolderLost: the squad did not fail the objective.
         private void ReleaseReservationForBackup(BlacksiteSoldierAI guard)
         {
             for (int i = 0; i < Records.Count; i++)
-            {
-                var r = Records[i];
-                if (r.CarrierId != guard.NetworkObjectId || r.Phase != BlacksiteObjectivePhase.Reserved) continue;
-                ReleaseJob(ref r, guard, false, "guard dispatched to backup", BlacksiteObjectiveCloseCause.Reassigned, BlacksiteAttemptOutcome.Interrupted);
-                Records[i] = r;
-            }
+                if (Records[i].CarrierId == guard.NetworkObjectId && Records[i].Phase == BlacksiteObjectivePhase.Reserved)
+                    Release(i, BlacksiteReleaseCause.HolderLost, "guard dispatched to backup");
         }
         private void TickGuardBackup()
         {
-            _backupGuards.RemoveWhere(id => !_members.Any(s => s.NetworkObjectId == id && !s.isEnemyDead));
-            foreach (ulong id in _backupResponses.Keys.Where(id => !_backupGuards.Contains(id)).ToArray()) _backupResponses.Remove(id);
+            if (_backupGuards.Count == 0 && _backupResponses.Count == 0) return;
+            _expiredBackup.Clear();
+            foreach (ulong id in _backupGuards)
+            {
+                bool alive = false;
+                foreach (var member in _members)
+                    if (member.NetworkObjectId == id && !member.isEnemyDead) { alive = true; break; }
+                if (!alive) _expiredBackup.Add(id);
+            }
+            foreach (ulong id in _expiredBackup) _backupGuards.Remove(id);
+            _expiredBackup.Clear();
+            foreach (ulong id in _backupResponses.Keys)
+                if (!_backupGuards.Contains(id)) _expiredBackup.Add(id);
+            foreach (ulong id in _expiredBackup) _backupResponses.Remove(id);
             if (_backupGuards.Count == 0) return;
             // #1271 S3b: the post follows the squad - its point is the living reporter's own.
             if (_backupReporter != null && !_backupReporter.isEnemyDead)
@@ -197,9 +206,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (_members.Any(s => s.isOutside == _backupOutside && s.IsObjectiveCombatActive
                 && Vector3.Distance(s.transform.position, _backupPoint) < 18f)) _backupLastThreat = Time.time;
             Vector3 floor = ReportedFloor();
-            foreach (var guard in _members.Where(s => _backupGuards.Contains(s.NetworkObjectId)).ToArray())
+            // EndGuardBackup edits the response tables, never the living member list.
+            foreach (var guard in _members)
             {
                 ulong id = guard.NetworkObjectId;
+                if (!_backupGuards.Contains(id)) continue;
                 if (Returning) { EndGuardBackup(id, "extraction"); continue; }
                 var response = Response(id);
                 bool sameWorld = guard.isOutside == _backupOutside;

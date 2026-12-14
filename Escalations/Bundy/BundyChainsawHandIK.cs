@@ -2,7 +2,6 @@ using System;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 
 namespace Y4NGZCompany.Escalations.Bundy;
@@ -14,108 +13,79 @@ public class BundyChainsawHandIK : MonoBehaviour
     public Animator animator;
     public Transform rightHandTarget;
     public Transform chainsawProp;
-    public bool attackGripDiagnostics = true;
-    public bool disableBasicAttackIK = false;
-    [Range(0f, 1f)] public float rightHandPositionWeight = 0f;
+    public bool disableBasicAttackIK = BundyHandIkPolicy.DisableBasicAttackIk;
+    [Range(0f, 1f)] public float rightHandPositionWeight = BundyHandIkPolicy.DefaultLocomotionPositionWeight;
     [Range(0f, 1f)] public float rightHandRotationWeight = 0f;
-    [Range(0f, 1f)] public float basicAttackPositionWeight = 0f;
+    [Range(0f, 1f)] public float basicAttackPositionWeight = BundyHandIkPolicy.DefaultBasicAttackPositionWeight;
     [Range(0f, 1f)] public float basicAttackRotationWeight = 0f;
-    [Range(0f, 1f)] public float basicAttackPeakPositionWeight = 0.72f;
-    [Range(0f, 1f)] public float basicAttackPeakRotationWeight = 0.45f;
+    [Range(0f, 1f)] public float basicAttackPeakPositionWeight = BundyHandIkPolicy.DefaultBasicAttackPeakPositionWeight;
+    [Range(0f, 1f)] public float basicAttackPeakRotationWeight = 0f;
     public float basicAttackBlendSeconds = 0.12f;
-    // Legacy setup values retained because the runtime prefab configurator still
-    // assigns/logs them. The generic LateUpdate head aim intentionally ignores
-    // both; its live controls come from BundyConfig.
-    [HideInInspector] public float lookAtHeadWeight = 0.85f;
-    [HideInInspector] public float lookAtBodyWeight = 0f;
     public bool stateGatedIK = true;
-    public bool directBoneFallback = false;
-    public float maxIkReach = 0.75f;
     [Header("Canonical generic rig")]
-    public bool genericTwoBoneGrip = false;
+    public bool genericTwoBoneGrip = BundyHandIkPolicy.DefaultGenericTwoBoneGripEnabled;
     public bool overrideAnimatedRightHandTarget = false;
     public Vector3 rightHandTargetLocalAnchor = new Vector3(0.0689f, 0.1238f, -0.2321f);
 
-    private const int IkCategoryNone = 0;
-    private const int IkCategoryBlocked = 1;
-    private const int IkCategoryLocomotion = 2;
-    private const int IkCategoryBasicAttack = 3;
-
-    // Measured on the canonical rig at rest (BodyCant probe, 2026-07-16).
+    // Fallback head look axis for the canonical generic rig when rest-pose calibration is unavailable.
     private static readonly Vector3 HeadLocalLookAxis =
         new Vector3(0.02f, -1f, 0f).normalized;
 
-    private bool _warnedMissingSetup;
-    private bool _loggedSetup;
-    private bool _loggedIkCallback;
-    private bool _loggedDirectFallbackDisabled;
-    private Transform _rightHandBone;
-    private Transform _leftHandBone;
-    private Transform _rightClavicleBone;
-    private Transform _rightUpperArmBone;
-    private Transform _rightLowerArmBone;
-    private Transform _leftClavicleBone;
-    private Transform _leftUpperArmBone;
-    private bool _loggedGenericSolver;
-    private bool _loggedClavicleProtraction;
-    private bool _loggedElbowsOut;
-
-    // Generic LateUpdate facing/head-aim state.
-    private BundyAIBase _ai;
-    private UnityEngine.AI.NavMeshAgent _agent;
-    private Transform _pelvisBone;
-    private bool _pelvisBoneResolved;
-    private Transform[] _spineBones;
-    private bool _spineBonesResolved;
-    private float _currentFacingYawOffsetDegrees;
-    // R33: natural torso twist puts more of the rotation into the upper spine.
-    // Order matches _spineBones: spine_01, spine_02, spine_03.
-    private static readonly float[] SpineYawDistribution = { 0.25f, 0.35f, 0.40f };
-    private bool _lastFacingOffsetActive;
-    private string _lastFacingOffsetReason = string.Empty;
-    private float _nextFacingOffsetLogTime;
-    private Transform _neckBone;
-    private Transform _headBone;
-    private bool _headBonesResolved;
-    private Quaternion _smoothedHeadAimLocalCorrection = Quaternion.identity;
-    private float _headAimBlend = 1f;
-    private bool _lastLookActive;
-    private string _lastLookReason = string.Empty;
-    private float _nextLookLogTime;
-    private const float HeadAimGateSmoothingSeconds = 0.2f;
-    // #319: the yaw clamp used to PIN the head at the rail, so a target that walked
-    // behind Bundy left him staring sideways, and the signed yaw flipping ±180° at
-    // the rear made the pin jump rail-to-rail in one frame ("owl neck"). Fading the
-    // correction out over the last 20° before the clamp means the head is already at
-    // weight 0 (authored pose) by the time the sign can flip, so the flip is invisible.
-    // The band is wide enough to double as the hysteresis against edge flicker.
-    private const float HeadAimYawFadeDegrees = 20f;
     private const float HeadAimMovementSpeedThreshold = 0.1f;
 
-    // IK diagnostic logging state.
-    //
-    // Job 1: rig/IK diagnostics belong to the Anim workstream at the per-tick tier. Every site below
-    // used to guard on the DebugLogs master alone, so LogVerbosity and LogAnim had no effect on them —
-    // the same bypass that let DirLoco put 4,095 lines into run 7.
-    private static bool RigDiagnosticsEnabled => BundyLogGate.Allows(BundyLogCategory.Anim, 2);
-    private int _lastLoggedCategory = -2;
-    // Frame-count cache for ResolveCurrentIkCategory (#276): the category is queried 5-6x per
-    // frame (OnAnimatorIK + the LateUpdate offsets) and GetCurrentAnimatorClipInfo allocates.
-    // Same pattern as BundyAIBase.Audio.cs GetBaseLayerClip.
+    [SerializeField] private bool _restPoseCaptured;
+    [SerializeField] private bool _hasSpineReferenceFrame;
+    [SerializeField] private Vector3 _spineLocalForward = Vector3.forward;
+    [SerializeField] private Vector3 _spineLocalUp = Vector3.up;
+    [SerializeField] private bool _hasHeadLookAxis;
+    [SerializeField] private Vector3 _headLocalLookAxis = new Vector3(0.02f, -1f, 0f);
+
+    [SerializeField] private bool _hasLeftUpperTwistRest;
+    [SerializeField] private Quaternion _leftUpperArmRestLocalRot = Quaternion.identity;
+    [SerializeField] private Quaternion _leftUpperArmTwistRestLocalRot = Quaternion.identity;
+    [SerializeField] private Vector3 _leftUpperArmLocalAxis = Vector3.left;
+
+    [SerializeField] private bool _hasRightUpperTwistRest;
+    [SerializeField] private Quaternion _rightUpperArmRestLocalRot = Quaternion.identity;
+    [SerializeField] private Quaternion _rightUpperArmTwistRestLocalRot = Quaternion.identity;
+    [SerializeField] private Vector3 _rightUpperArmLocalAxis = Vector3.right;
+
+    [SerializeField] private bool _hasLeftForearmTwistRest;
+    [SerializeField] private Quaternion _leftHandRestLocalRot = Quaternion.identity;
+    [SerializeField] private Quaternion _leftLowerArmTwistRestLocalRot = Quaternion.identity;
+    [SerializeField] private Vector3 _leftForearmLocalAxis = Vector3.left;
+
+    [SerializeField] private bool _hasRightForearmTwistRest;
+    [SerializeField] private Quaternion _rightHandRestLocalRot = Quaternion.identity;
+    [SerializeField] private Quaternion _rightLowerArmTwistRestLocalRot = Quaternion.identity;
+    [SerializeField] private Vector3 _rightForearmLocalAxis = Vector3.right;
+
+    private bool _warnedMissingSetup;
+    private bool _rigBonesResolved;
+    private Transform _spine03Bone;
+    private Transform _neckBone;
+    private Transform _headBone;
+    private Transform _leftUpperArmBone;
+    private Transform _leftUpperArmTwistBone;
+    private Transform _leftLowerArmBone;
+    private Transform _leftLowerArmTwistBone;
+    private Transform _leftHandBone;
+    private Transform _rightUpperArmBone;
+    private Transform _rightUpperArmTwistBone;
+    private Transform _rightLowerArmBone;
+    private Transform _rightLowerArmTwistBone;
+    private Transform _rightHandBone;
+
+    private BundyAIBase _ai;
+    private UnityEngine.AI.NavMeshAgent _agent;
+    private BundyHeadAimState _headAimState;
+
+    // Frame-count cache for ResolveCurrentIkCategory: queried multiple times per frame while
+    // GetCurrentAnimatorClipInfo allocates.
     private int _ikCategoryFrame = -1;
-    private int _ikCategoryCached = IkCategoryNone;
-    private string _ikCategoryClipName = "<none>";
-    private float _lastLoggedPosWeight = -1f;
-    private float _lastLoggedRotWeight = -1f;
-    private float _nextThrottleTime;
-    private const float IkLogThrottleSeconds = 0.25f;
-    private bool _loggedEntry;
+    private BundyHandIkCategory _ikCategoryCached = BundyHandIkCategory.None;
     private bool _loggedDisabled;
-    private bool _loggedMissingSetup;
-    private float _nextReachRejectLogAt;
-    private float _nextGripDiagnosticLogAt;
     private float _basicAttackIkBlend;
-    private const float GripDiagnosticLogSeconds = 0.15f;
 
     private void Reset()
     {
@@ -129,153 +99,165 @@ public class BundyChainsawHandIK : MonoBehaviour
         if (rightHandTarget == null)
             rightHandTarget = FindChildRecursive(transform, "BundyChainsaw_RightHandIKTarget");
         ResolveChainsawProp();
-        ResolveRightHandBone();
-        ResolveLeftHandBone();
-        ResolveHeadBones();
+        ResolveRigBones();
+        if (!_restPoseCaptured)
+            CaptureRestPoseFromRig();
     }
 
-    private void OnAnimatorIK(int layerIndex)
+    private void OnDisable()
     {
-        if (RigDiagnosticsEnabled && !_loggedEntry)
-        {
-            _loggedEntry = true;
-            string ctrl = animator != null && animator.runtimeAnimatorController != null ? animator.runtimeAnimatorController.name : "<null>";
-            string avatar = animator != null && animator.avatar != null ? animator.avatar.name : "<null>";
-            LogIkInfo($"[BundyIK] OnAnimatorIK_ENTERED layer={layerIndex}, animator={animator != null}, ctrl={ctrl}, avatar={avatar}, human={animator?.avatar?.isHuman}");
-        }
+        _headAimState.Reset();
+        _basicAttackIkBlend = 0f;
+        RestoreTwistBonesToRest();
+    }
 
-        if (DiagnosticDisableAllIK)
+    /// <summary>
+    /// Captures bind/rest local rotations and limb axes from the unposed rig prefab (or at Awake
+    /// before Animator mutates bone transforms) so arm twist drivers and spine-relative head aim
+    /// operate against non-identity UE bone frames cleanly.
+    /// </summary>
+    internal void CaptureRestPoseFromRig()
+    {
+        if (animator == null)
+            animator = GetComponent<Animator>();
+        _rigBonesResolved = false;
+        ResolveRigBones();
+
+        _hasSpineReferenceFrame = false;
+        Transform spineRef = _spine03Bone != null ? _spine03Bone : _neckBone;
+        if (spineRef != null && animator != null)
         {
-            if (!_loggedDisabled)
+            Quaternion invSpine = Quaternion.Inverse(spineRef.rotation);
+            Vector3 localFwd = invSpine * animator.transform.forward;
+            Vector3 localUp = invSpine * animator.transform.up;
+            if (localFwd.sqrMagnitude > 1e-6f && localUp.sqrMagnitude > 1e-6f)
             {
-                _loggedDisabled = true;
-                LogIkWarning("[BundyIK] EARLY_EXIT: DiagnosticDisableAllIK=true");
-            }
-            return;
-        }
-
-        if (animator == null || rightHandTarget == null || animator.avatar == null || !animator.avatar.isHuman)
-        {
-            if (!_loggedMissingSetup)
-            {
-                _loggedMissingSetup = true;
-                string details = $"animator={animator != null}, target={rightHandTarget != null}, avatar={animator?.avatar != null}, human={animator?.avatar?.isHuman}";
-                LogIkWarning($"[BundyIK] EARLY_EXIT: missing setup; {details}");
-            }
-            return;
-        }
-
-        ResolveRightHandBone();
-        ResolveLeftHandBone();
-        ResolveChainsawProp();
-
-        string clipName;
-        int category = ResolveCurrentIkCategory(out clipName);
-
-        float positionWeight = 0f;
-        float rotationWeight = 0f;
-        UpdateBasicAttackBlend(category);
-
-        if (!stateGatedIK)
-        {
-            positionWeight = rightHandPositionWeight;
-            rotationWeight = rightHandRotationWeight;
-        }
-        else if (category == IkCategoryLocomotion)
-        {
-            positionWeight = 0f;
-            rotationWeight = 0f;
-        }
-        else if (category == IkCategoryBasicAttack)
-        {
-            positionWeight = Mathf.Lerp(
-                Mathf.Clamp01(basicAttackPositionWeight),
-                Mathf.Clamp01(basicAttackPeakPositionWeight),
-                _basicAttackIkBlend);
-            rotationWeight = Mathf.Lerp(
-                Mathf.Clamp01(basicAttackRotationWeight),
-                Mathf.Clamp01(basicAttackPeakRotationWeight),
-                _basicAttackIkBlend);
-        }
-
-        bool attackIkSuppressed = category == IkCategoryBasicAttack && disableBasicAttackIK;
-        if (attackIkSuppressed)
-        {
-            positionWeight = 0f;
-            rotationWeight = 0f;
-        }
-
-        animator.SetIKPositionWeight(AvatarIKGoal.RightHand, positionWeight);
-        animator.SetIKRotationWeight(AvatarIKGoal.RightHand, rotationWeight);
-        MaybeLogAttackGripDiagnostic(category, clipName, positionWeight, rotationWeight, attackIkSuppressed);
-
-        bool debugLogs = RigDiagnosticsEnabled;
-        bool shouldLog = false;
-        string logReason = "";
-
-        if (debugLogs && category != _lastLoggedCategory)
-        {
-            shouldLog = true;
-            logReason = "category_change";
-        }
-        else if (debugLogs &&
-                 (Mathf.Abs(positionWeight - _lastLoggedPosWeight) > 0.001f ||
-                  Mathf.Abs(rotationWeight - _lastLoggedRotWeight) > 0.001f))
-        {
-            shouldLog = true;
-            logReason = "weight_change";
-        }
-        else if (debugLogs && (positionWeight > 0f || rotationWeight > 0f))
-        {
-            if (Time.time >= _nextThrottleTime)
-            {
-                shouldLog = true;
-                logReason = "throttle";
+                localFwd.Normalize();
+                localUp -= localFwd * Vector3.Dot(localUp, localFwd);
+                if (localUp.sqrMagnitude > 1e-6f)
+                {
+                    _spineLocalForward = localFwd;
+                    _spineLocalUp = localUp.normalized;
+                    _hasSpineReferenceFrame = true;
+                }
             }
         }
 
-        if (positionWeight <= 0f && rotationWeight <= 0f)
+        _hasHeadLookAxis = false;
+        if (_headBone != null && animator != null)
         {
-            if (shouldLog)
+            Vector3 localLook = Quaternion.Inverse(_headBone.rotation) * animator.transform.forward;
+            if (localLook.sqrMagnitude > 1e-6f)
             {
-                LogIkState(category, clipName, positionWeight, rotationWeight, logReason, earlyExit: true);
-                _lastLoggedCategory = category;
-                _lastLoggedPosWeight = positionWeight;
-                _lastLoggedRotWeight = rotationWeight;
-                _nextThrottleTime = Time.time + IkLogThrottleSeconds;
+                _headLocalLookAxis = localLook.normalized;
+                _hasHeadLookAxis = true;
             }
-            return;
         }
 
-        if (!IsRightHandTargetReachable(category, clipName, positionWeight, rotationWeight))
-        {
-            _lastLoggedCategory = category;
-            _lastLoggedPosWeight = 0f;
-            _lastLoggedRotWeight = 0f;
-            _nextThrottleTime = Time.time + IkLogThrottleSeconds;
-            return;
-        }
+        _hasLeftUpperTwistRest = CaptureUpperArmTwistRest(
+            _leftUpperArmBone,
+            _leftUpperArmTwistBone,
+            _leftLowerArmBone,
+            out _leftUpperArmRestLocalRot,
+            out _leftUpperArmTwistRestLocalRot,
+            out _leftUpperArmLocalAxis);
 
-        animator.SetIKPosition(AvatarIKGoal.RightHand, rightHandTarget.position);
-        animator.SetIKRotation(AvatarIKGoal.RightHand, rightHandTarget.rotation);
+        _hasRightUpperTwistRest = CaptureUpperArmTwistRest(
+            _rightUpperArmBone,
+            _rightUpperArmTwistBone,
+            _rightLowerArmBone,
+            out _rightUpperArmRestLocalRot,
+            out _rightUpperArmTwistRestLocalRot,
+            out _rightUpperArmLocalAxis);
 
-        if (shouldLog)
-        {
-            LogIkState(category, clipName, positionWeight, rotationWeight, logReason, earlyExit: false);
-            _lastLoggedCategory = category;
-            _lastLoggedPosWeight = positionWeight;
-            _lastLoggedRotWeight = rotationWeight;
-            _nextThrottleTime = Time.time + IkLogThrottleSeconds;
-        }
+        _hasLeftForearmTwistRest = CaptureForearmTwistRest(
+            _leftLowerArmBone,
+            _leftHandBone,
+            _leftLowerArmTwistBone,
+            out _leftHandRestLocalRot,
+            out _leftLowerArmTwistRestLocalRot,
+            out _leftForearmLocalAxis);
 
-        if (debugLogs && !_loggedIkCallback)
-        {
-            _loggedIkCallback = true;
-            LogIkInfo(
-                $"[Bundy] Chainsaw right-hand Animator IK callback is active: " +
-                $"stateGated={stateGatedIK}, category={CategoryName(category)}, clip='{clipName}', " +
-                $"positionWeight={positionWeight:F2}, rotationWeight={rotationWeight:F2}.");
-        }
+        _hasRightForearmTwistRest = CaptureForearmTwistRest(
+            _rightLowerArmBone,
+            _rightHandBone,
+            _rightLowerArmTwistBone,
+            out _rightHandRestLocalRot,
+            out _rightLowerArmTwistRestLocalRot,
+            out _rightForearmLocalAxis);
+
+        _restPoseCaptured = _hasSpineReferenceFrame ||
+            _hasHeadLookAxis ||
+            _hasLeftUpperTwistRest ||
+            _hasRightUpperTwistRest ||
+            _hasLeftForearmTwistRest ||
+            _hasRightForearmTwistRest;
+    }
+
+    private static bool CaptureUpperArmTwistRest(
+        Transform upperArm,
+        Transform upperArmTwist,
+        Transform lowerArm,
+        out Quaternion upperRestLocalRot,
+        out Quaternion twistRestLocalRot,
+        out Vector3 upperLocalAxis)
+    {
+        upperRestLocalRot = Quaternion.identity;
+        twistRestLocalRot = Quaternion.identity;
+        upperLocalAxis = Vector3.right;
+
+        if (upperArm == null || upperArmTwist == null || lowerArm == null)
+            return false;
+        if (lowerArm.parent != upperArm || upperArmTwist.parent != upperArm)
+            return false;
+
+        Vector3 offset = lowerArm.localPosition;
+        if (offset.sqrMagnitude < 1e-8f)
+            return false;
+
+        upperRestLocalRot = upperArm.localRotation;
+        twistRestLocalRot = upperArmTwist.localRotation;
+        upperLocalAxis = offset.normalized;
+        return true;
+    }
+
+    private static bool CaptureForearmTwistRest(
+        Transform lowerArm,
+        Transform hand,
+        Transform lowerArmTwist,
+        out Quaternion handRestLocalRot,
+        out Quaternion twistRestLocalRot,
+        out Vector3 forearmLocalAxis)
+    {
+        handRestLocalRot = Quaternion.identity;
+        twistRestLocalRot = Quaternion.identity;
+        forearmLocalAxis = Vector3.right;
+
+        if (lowerArm == null || hand == null || lowerArmTwist == null)
+            return false;
+        if (hand.parent != lowerArm || lowerArmTwist.parent != lowerArm)
+            return false;
+
+        Vector3 offset = hand.localPosition;
+        if (offset.sqrMagnitude < 1e-8f)
+            return false;
+
+        handRestLocalRot = hand.localRotation;
+        twistRestLocalRot = lowerArmTwist.localRotation;
+        forearmLocalAxis = offset.normalized;
+        return true;
+    }
+
+    private void RestoreTwistBonesToRest()
+    {
+        if (_hasLeftUpperTwistRest && _leftUpperArmTwistBone != null)
+            _leftUpperArmTwistBone.localRotation = _leftUpperArmTwistRestLocalRot;
+        if (_hasRightUpperTwistRest && _rightUpperArmTwistBone != null)
+            _rightUpperArmTwistBone.localRotation = _rightUpperArmTwistRestLocalRot;
+        if (_hasLeftForearmTwistRest && _leftLowerArmTwistBone != null)
+            _leftLowerArmTwistBone.localRotation = _leftLowerArmTwistRestLocalRot;
+        if (_hasRightForearmTwistRest && _rightLowerArmTwistBone != null)
+            _rightLowerArmTwistBone.localRotation = _rightLowerArmTwistRestLocalRot;
     }
 
     private void ResolveAiAndAgent()
@@ -286,485 +268,209 @@ public class BundyChainsawHandIK : MonoBehaviour
             _agent = _ai.GetComponent<UnityEngine.AI.NavMeshAgent>();
     }
 
-    private void ApplyFacingYawOffset()
+    private void ResolveRigBones()
     {
-        ResolvePelvisBone();
-        ResolveAiAndAgent();
+        if (_rigBonesResolved || animator == null)
+            return;
 
-        string clipName;
-        int category = ResolveCurrentIkCategory(out clipName);
-        bool enabled = BundyPlugin.ModConfig?.ChainsawFacingYawOffsetEnabled?.Value ?? true;
-        bool squaredLocomotion =
-            BundyPlugin.ModConfig?.ChainsawSquaredLocomotionClips?.Value ?? true;
-        bool playableActive = false;
-        try { playableActive = _ai != null && BundyAttackerPlayableController.IsActive(_ai); }
-        catch { playableActive = false; }
+        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
+        Transform searchRoot = canonicalArmature != null ? canonicalArmature : animator.transform;
 
-        Vector3 horizontalVelocity = _agent != null && _agent.enabled
-            ? _agent.velocity
-            : Vector3.zero;
-        horizontalVelocity.y = 0f;
-        float horizontalSpeed = horizontalVelocity.magnitude;
+        _spine03Bone = FindChildRecursive(searchRoot, "spine_03");
+        _neckBone = FindChildRecursive(searchRoot, "neck_01");
+        _headBone = FindChildRecursive(searchRoot, "head");
 
-        float targetOffsetDegrees = 0f;
-        string reason;
-        if (!enabled)
+        if (animator.avatar != null && animator.avatar.isHuman)
         {
-            reason = "config-disabled";
-        }
-        else if (playableActive)
-        {
-            reason = "playable-active";
-        }
-        else if (_pelvisBone == null)
-        {
-            reason = "pelvis-missing";
-        }
-        else if (category != IkCategoryLocomotion)
-        {
-            reason = "non-locomotion";
-        }
-        else if (squaredLocomotion)
-        {
-            // R39b: Idle/Walk/Run/Turn are squared offline in the approved
-            // controller. Applying the old spine correction here would rotate
-            // the upper body a second time and reintroduce the facing error.
-            reason = "squared-locomotion";
-        }
-        else if (horizontalSpeed >= HeadAimMovementSpeedThreshold)
-        {
-            targetOffsetDegrees =
-                BundyPlugin.ModConfig?.ChainsawFacingYawOffsetDegrees?.Value ?? -46f;
-            reason = "locomotion-moving";
-        }
-        else
-        {
-            targetOffsetDegrees =
-                BundyPlugin.ModConfig?.ChainsawFacingYawOffsetIdleDegrees?.Value ?? 0f;
-            reason = "locomotion-idle";
+            if (_spine03Bone == null)
+                _spine03Bone = animator.GetBoneTransform(HumanBodyBones.UpperChest)
+                    ?? animator.GetBoneTransform(HumanBodyBones.Chest);
+            if (_neckBone == null)
+                _neckBone = animator.GetBoneTransform(HumanBodyBones.Neck);
+            if (_headBone == null)
+                _headBone = animator.GetBoneTransform(HumanBodyBones.Head);
         }
 
-        float smoothingSeconds = Mathf.Clamp(
-            BundyPlugin.ModConfig?.ChainsawFacingYawOffsetSmoothingSeconds?.Value ?? 0.25f,
-            0.01f,
-            2f);
-        _currentFacingYawOffsetDegrees = Mathf.Lerp(
-            _currentFacingYawOffsetDegrees,
-            targetOffsetDegrees,
-            DampingAlpha(Mathf.Max(0f, Time.deltaTime), smoothingSeconds));
-        if (Mathf.Abs(targetOffsetDegrees) < 0.0001f &&
-            Mathf.Abs(_currentFacingYawOffsetDegrees) < 0.0001f)
+        if (canonicalArmature != null)
         {
-            _currentFacingYawOffsetDegrees = 0f;
+            _leftUpperArmBone = FindChildRecursive(canonicalArmature, "upperarm_l");
+            _leftUpperArmTwistBone = FindChildRecursive(canonicalArmature, "upperarm_twist_01_l");
+            _leftLowerArmBone = FindChildRecursive(canonicalArmature, "lowerarm_l");
+            _leftLowerArmTwistBone = FindChildRecursive(canonicalArmature, "lowerarm_twist_01_l");
+            _leftHandBone = FindChildRecursive(canonicalArmature, "hand_l");
+
+            _rightUpperArmBone = FindChildRecursive(canonicalArmature, "upperarm_r");
+            _rightUpperArmTwistBone = FindChildRecursive(canonicalArmature, "upperarm_twist_01_r");
+            _rightLowerArmBone = FindChildRecursive(canonicalArmature, "lowerarm_r");
+            _rightLowerArmTwistBone = FindChildRecursive(canonicalArmature, "lowerarm_twist_01_r");
+            _rightHandBone = FindChildRecursive(canonicalArmature, "hand_r");
         }
 
-        if (Mathf.Abs(_currentFacingYawOffsetDegrees) > 0.01f)
+        if (_rightHandBone == null && animator.avatar != null && animator.avatar.isHuman)
+            _rightHandBone = animator.GetBoneTransform(HumanBodyBones.RightHand);
+        if (_rightHandBone == null)
+            _rightHandBone = FindChildRecursive(transform, "mixamorig:RightHand")
+                ?? FindChildRecursive(transform, "CC_Base_R_Hand");
+
+        if (_leftHandBone == null && animator.avatar != null && animator.avatar.isHuman)
+            _leftHandBone = animator.GetBoneTransform(HumanBodyBones.LeftHand);
+        if (_leftHandBone == null)
+            _leftHandBone = FindChildRecursive(transform, "mixamorig:LeftHand")
+                ?? FindChildRecursive(transform, "CC_Base_L_Hand");
+
+        _rigBonesResolved = true;
+    }
+
+    private void ResolveSpineReferenceFrame(out Vector3 forward, out Vector3 up, out Vector3 right)
+    {
+        Transform spineRef = _spine03Bone != null ? _spine03Bone : _neckBone;
+        if (spineRef != null && _hasSpineReferenceFrame)
         {
-            // R33: rotating the PELVIS carries the legs with it, so the authored
-            // gait (feet stepping along travel) ends up ~46° off the actual travel
-            // direction — the in-game crab-walk/tilt Lawson recorded. Applying the
-            // yaw across the spine chain squares the torso/shoulders to travel
-            // while the legs keep the authored bladed gait. The arms/saw hang off
-            // spine_03's subtree, so the grip rotates rigidly with the twist.
-            ResolveSpineBones();
-            bool spineMode =
-                (BundyPlugin.ModConfig?.ChainsawFacingYawOffsetAtSpine?.Value ?? true) &&
-                _spineBones != null;
-            if (spineMode)
+            Vector3 fwd = spineRef.rotation * _spineLocalForward;
+            Vector3 upDir = spineRef.rotation * _spineLocalUp;
+            if (fwd.sqrMagnitude > 1e-6f && upDir.sqrMagnitude > 1e-6f)
             {
-                for (int i = 0; i < _spineBones.Length; i++)
+                fwd.Normalize();
+                Vector3 rightDir = Vector3.Cross(upDir, fwd);
+                if (rightDir.sqrMagnitude > 1e-6f)
                 {
-                    _spineBones[i].rotation =
-                        Quaternion.AngleAxis(
-                            _currentFacingYawOffsetDegrees * SpineYawDistribution[i],
-                            Vector3.up) *
-                        _spineBones[i].rotation;
+                    rightDir.Normalize();
+                    forward = fwd;
+                    right = rightDir;
+                    up = Vector3.Cross(fwd, rightDir).normalized;
+                    return;
                 }
             }
-            else if (_pelvisBone != null)
-            {
-                _pelvisBone.rotation =
-                    Quaternion.AngleAxis(_currentFacingYawOffsetDegrees, Vector3.up) *
-                    _pelvisBone.rotation;
-            }
         }
 
-        MaybeLogFacingYawOffset(
-            category,
-            clipName,
-            horizontalSpeed,
-            targetOffsetDegrees,
-            _currentFacingYawOffsetDegrees,
-            reason);
+        Transform frame = animator != null ? animator.transform : transform;
+        forward = frame != null ? frame.forward : Vector3.forward;
+        up = frame != null ? frame.up : Vector3.up;
+        right = frame != null ? frame.right : Vector3.right;
     }
 
-    private void MaybeLogFacingYawOffset(
-        int category,
-        string clipName,
-        float horizontalSpeed,
-        float targetOffsetDegrees,
-        float currentOffsetDegrees,
-        string reason)
-    {
-        bool active = Mathf.Abs(currentOffsetDegrees) > 0.01f;
-        bool changed = active != _lastFacingOffsetActive ||
-            !string.Equals(reason, _lastFacingOffsetReason, StringComparison.Ordinal);
-        bool due = active && Time.time >= _nextFacingOffsetLogTime;
-        if (!changed && !due)
-            return;
-
-        _lastFacingOffsetActive = active;
-        _lastFacingOffsetReason = reason;
-        _nextFacingOffsetLogTime = Time.time + IkLogThrottleSeconds;
-        if (!RigDiagnosticsEnabled)
-            return;
-
-        LogIkInfo(
-            $"[Bundy] Facing yaw offset category={CategoryName(category)}, clip='{clipName}', " +
-            $"active={active}, reason={reason}, speed={horizontalSpeed:F2}m/s, " +
-            $"target={targetOffsetDegrees:F1}, current={currentOffsetDegrees:F1}");
-    }
-
-    // Manual head steering for the Avatar-less canonical rig. Animator has already
-    // sampled this frame's authored pose when LateUpdate runs, including the pelvis
-    // offset above, so the measured local look axis can be corrected in world space.
+    // Subtle spine-relative partial additive look for the Avatar-less canonical rig.
+    // Preserves 60% of clip-authored head bob and 100% of authored head roll/cant, and decays
+    // smoothed spine-space angles toward zero when disallowed so attacks never inherit a stale
+    // local-frame twist.
     private void ApplyGenericHeadAim()
     {
-        ResolveHeadBones();
+        ResolveRigBones();
         if (animator == null || _headBone == null)
             return;
 
         ResolveAiAndAgent();
 
-        string clipName;
-        int category = ResolveCurrentIkCategory(out clipName);
+        BundyHandIkCategory category = ResolveCurrentIkCategory();
         bool enabled = BundyPlugin.ModConfig?.ChainsawHeadAimEnabled?.Value ?? true;
-        bool playableActive = false;
-        try { playableActive = _ai != null && BundyAttackerPlayableController.IsActive(_ai); }
-        catch { playableActive = false; }
-
-        bool allowed = enabled && category == IkCategoryLocomotion && !playableActive;
+        bool allowed = enabled && category == BundyHandIkCategory.Locomotion;
         bool hasTarget = false;
         Vector3 point = Vector3.zero;
-        string reason;
 
-        if (!enabled)
+        if (allowed)
         {
-            reason = "config-disabled";
-        }
-        else if (category != IkCategoryLocomotion)
-        {
-            reason = "non-locomotion";
-        }
-        else if (playableActive)
-        {
-            reason = "playable-active";
-        }
-        else if (_ai != null && _ai.TryGetChaseLookAtPoint(out point))
-        {
-            hasTarget = true;
-            reason = "chase-target";
-        }
-        else
-        {
-            Vector3 horizontalVelocity = _agent != null && _agent.enabled
-                ? _agent.velocity
-                : Vector3.zero;
-            horizontalVelocity.y = 0f;
-            if (horizontalVelocity.sqrMagnitude >=
-                HeadAimMovementSpeedThreshold * HeadAimMovementSpeedThreshold)
+            if (_ai != null && _ai.TryGetChaseLookAtPoint(out point))
             {
-                point = _headBone.position + horizontalVelocity.normalized;
                 hasTarget = true;
-                reason = "movement-direction";
             }
             else
             {
-                reason = "authored-pose";
+                Vector3 horizontalVelocity = _agent != null && _agent.enabled
+                    ? _agent.velocity
+                    : Vector3.zero;
+                horizontalVelocity.y = 0f;
+                if (horizontalVelocity.sqrMagnitude >=
+                    HeadAimMovementSpeedThreshold * HeadAimMovementSpeedThreshold)
+                {
+                    point = _headBone.position + horizontalVelocity.normalized;
+                    hasTarget = true;
+                }
             }
         }
 
-        Quaternion authoredHeadRotation = _headBone.rotation;
-        Quaternion targetLocalCorrection = Quaternion.identity;
-        float appliedYaw = 0f;
-        float appliedPitch = 0f;
-        float aimWeight = 0f;
+        ResolveSpineReferenceFrame(out Vector3 spineFwd, out Vector3 spineUp, out Vector3 spineRight);
+        BundyIkVec3 ikSpineFwd = ToIkVec3(spineFwd);
+        BundyIkVec3 ikSpineUp = ToIkVec3(spineUp);
+        BundyIkVec3 ikSpineRight = ToIkVec3(spineRight);
+
+        Vector3 headLookAxis = _hasHeadLookAxis ? _headLocalLookAxis : HeadLocalLookAxis;
+        Vector3 authoredLook = _headBone.rotation * headLookAxis;
+        BundyIkVec3 ikAuthoredLook = ToIkVec3(authoredLook);
+
+        float targetOffsetYaw = 0f;
+        float targetOffsetPitch = 0f;
         if (allowed && hasTarget)
         {
             Vector3 toTarget = point - _headBone.position;
             if (toTarget.sqrMagnitude > 0.000001f)
             {
-                Vector3 desired = toTarget.normalized;
-                // #319: the clamp has to be measured against the body the player can
-                // SEE, not the AI root. BundyAIBase.ApplyVisualYawCorrection yaws (and
-                // rolls) the animator child relative to the root every frame, so a root
-                // basis let the head sit up to that yaw off-centre before the clamp even
-                // engaged. The animator transform is the one that correction writes to and
-                // the whole rendered body hangs off it, so its forward IS the rendered
-                // facing. Deliberately NOT the spine chain: this rig's bone axes are
-                // non-standard (see HeadLocalLookAxis, measured as -Y) so there is no
-                // verified spine forward, and the spine is both the head's parent and the
-                // target of ApplyFacingYawOffset immediately above — a moving basis the
-                // fade band would chase.
-                Transform referenceTransform = animator.transform;
-                Vector3 referenceForward = referenceTransform != null
-                    ? referenceTransform.forward
-                    : Vector3.forward;
-                referenceForward.y = 0f;
-                if (referenceForward.sqrMagnitude < 0.000001f && _ai != null)
-                {
-                    referenceForward = _ai.transform.forward;
-                    referenceForward.y = 0f;
-                }
-                if (referenceForward.sqrMagnitude < 0.000001f)
-                    referenceForward = Vector3.forward;
-                referenceForward.Normalize();
+                float yawClamp = BundyPlugin.ModConfig?.ChainsawHeadAimYawClampDegrees?.Value
+                    ?? BundyHeadAimMath.DefaultYawClampDegrees;
+                float pitchClamp = BundyPlugin.ModConfig?.ChainsawHeadAimPitchClampDegrees?.Value
+                    ?? BundyHeadAimMath.DefaultPitchClampDegrees;
 
-                Vector3 desiredHorizontal = Vector3.ProjectOnPlane(desired, Vector3.up);
-                float desiredYaw = desiredHorizontal.sqrMagnitude > 0.000001f
-                    ? Vector3.SignedAngle(
-                        referenceForward,
-                        desiredHorizontal.normalized,
-                        Vector3.up)
-                    : 0f;
-                float desiredPitch = Mathf.Atan2(
-                    desired.y,
-                    Mathf.Max(desiredHorizontal.magnitude, 0.0001f)) * Mathf.Rad2Deg;
-
-                float yawClamp = Mathf.Clamp(
-                    BundyPlugin.ModConfig?.ChainsawHeadAimYawClampDegrees?.Value ?? 60f,
-                    0f,
-                    120f);
-                float pitchClamp = Mathf.Clamp(
-                    BundyPlugin.ModConfig?.ChainsawHeadAimPitchClampDegrees?.Value ?? 25f,
-                    0f,
-                    60f);
-                // The clamp still decides the DIRECTION the head is pointed; the weight
-                // decides how much of that correction is worth applying. Full strength up
-                // to (clamp - fade), linearly out to zero at the clamp itself.
-                aimWeight = 1f - Mathf.InverseLerp(
-                    yawClamp - HeadAimYawFadeDegrees,
+                BundyHeadAimMath.ComputeSpineRelativeTargetOffset(
+                    ToIkVec3(toTarget),
+                    ikAuthoredLook,
+                    ikSpineFwd,
+                    ikSpineUp,
+                    ikSpineRight,
                     yawClamp,
-                    Mathf.Abs(desiredYaw));
-                float clampedTargetYaw = Mathf.Clamp(desiredYaw, -yawClamp, yawClamp);
-                float clampedTargetPitch = Mathf.Clamp(desiredPitch, -pitchClamp, pitchClamp);
-
-                Vector3 clampedDesiredHorizontal =
-                    Quaternion.AngleAxis(clampedTargetYaw, Vector3.up) * referenceForward;
-                float clampedPitchRadians = clampedTargetPitch * Mathf.Deg2Rad;
-                Vector3 clampedDesired = (
-                    clampedDesiredHorizontal * Mathf.Cos(clampedPitchRadians) +
-                    Vector3.up * Mathf.Sin(clampedPitchRadians)).normalized;
-
-                Vector3 currentLook = authoredHeadRotation * HeadLocalLookAxis;
-                currentLook.Normalize();
-                Vector3 currentHorizontal = Vector3.ProjectOnPlane(currentLook, Vector3.up);
-                Vector3 clampedHorizontal =
-                    Vector3.ProjectOnPlane(clampedDesired, Vector3.up);
-                if (currentHorizontal.sqrMagnitude > 0.000001f &&
-                    clampedHorizontal.sqrMagnitude > 0.000001f)
-                {
-                    appliedYaw = Vector3.SignedAngle(
-                        currentHorizontal.normalized,
-                        clampedHorizontal.normalized,
-                        Vector3.up);
-                }
-
-                Quaternion yawCorrection = Quaternion.AngleAxis(appliedYaw, Vector3.up);
-                Vector3 postYawLook = (yawCorrection * currentLook).normalized;
-                Vector3 postYawHorizontal =
-                    Vector3.ProjectOnPlane(postYawLook, Vector3.up);
-                float postYawElevation = Mathf.Atan2(
-                    postYawLook.y,
-                    Mathf.Max(postYawHorizontal.magnitude, 0.0001f)) * Mathf.Rad2Deg;
-                float desiredElevation = Mathf.Atan2(
-                    clampedDesired.y,
-                    Mathf.Max(clampedHorizontal.magnitude, 0.0001f)) * Mathf.Rad2Deg;
-                appliedPitch = desiredElevation - postYawElevation;
-
-                Vector3 postYawRight = postYawHorizontal.sqrMagnitude > 0.000001f
-                    ? Vector3.Cross(Vector3.up, postYawHorizontal.normalized)
-                    : Vector3.Cross(Vector3.up, referenceForward);
-                if (postYawRight.sqrMagnitude < 0.000001f)
-                    postYawRight = Vector3.right;
-                postYawRight.Normalize();
-
-                // Apply yaw first, then pitch about the post-yaw horizontal right
-                // axis. Omitting a twist term keeps the correction roll-free.
-                Quaternion targetWorldCorrection =
-                    Quaternion.AngleAxis(-appliedPitch, postYawRight) * yawCorrection;
-                targetLocalCorrection =
-                    Quaternion.Inverse(authoredHeadRotation) *
-                    targetWorldCorrection *
-                    authoredHeadRotation;
-                // Pitch rides the same weight rather than getting its own band: the two
-                // axes are already composed into one correction here, and a head still
-                // craned up/down at a target it has stopped tracking reads as broken.
-                // The existing ChainsawHeadAimSmoothingSeconds slerp below carries the
-                // fade in time; this only sets where it is heading.
-                targetLocalCorrection = Quaternion.Slerp(
-                    Quaternion.identity,
-                    targetLocalCorrection,
-                    aimWeight);
-            }
-            else
-            {
-                hasTarget = false;
-                reason = "target-too-close";
+                    pitchClamp,
+                    BundyHeadAimMath.DefaultPartialBlendWeight,
+                    out targetOffsetYaw,
+                    out targetOffsetPitch);
             }
         }
 
-        float deltaTime = Mathf.Max(0f, Time.deltaTime);
-        if (allowed)
+        float smoothingSeconds = BundyPlugin.ModConfig?.ChainsawHeadAimSmoothingSeconds?.Value
+            ?? BundyHeadAimMath.DefaultSmoothingSeconds;
+        BundyHeadAimMath.StepSmoothedAngles(
+            ref _headAimState,
+            allowed,
+            hasTarget,
+            targetOffsetYaw,
+            targetOffsetPitch,
+            Mathf.Max(0f, Time.deltaTime),
+            smoothingSeconds);
+
+        if (Mathf.Abs(_headAimState.SmoothedYawDegrees) < 0.0001f &&
+            Mathf.Abs(_headAimState.SmoothedPitchDegrees) < 0.0001f)
         {
-            float smoothingSeconds = Mathf.Clamp(
-                BundyPlugin.ModConfig?.ChainsawHeadAimSmoothingSeconds?.Value ?? 0.2f,
-                0.01f,
-                2f);
-            _smoothedHeadAimLocalCorrection = Quaternion.Slerp(
-                _smoothedHeadAimLocalCorrection,
-                targetLocalCorrection,
-                DampingAlpha(deltaTime, smoothingSeconds));
+            return;
         }
 
-        _headAimBlend = Mathf.Lerp(
-            _headAimBlend,
-            allowed ? 1f : 0f,
-            DampingAlpha(deltaTime, HeadAimGateSmoothingSeconds));
-        if (_headAimBlend < 0.0001f)
-            _headAimBlend = 0f;
-        else if (_headAimBlend > 0.9999f)
-            _headAimBlend = 1f;
-
-        Quaternion appliedLocalCorrection = Quaternion.Slerp(
-            Quaternion.identity,
-            _smoothedHeadAimLocalCorrection,
-            _headAimBlend);
-        Quaternion worldCorrection =
-            authoredHeadRotation * appliedLocalCorrection * Quaternion.Inverse(authoredHeadRotation);
+        float authoredYawDegrees = BundyHeadAimMath.ComputeAuthoredYawDegrees(
+            ikAuthoredLook,
+            ikSpineFwd,
+            ikSpineUp,
+            ikSpineRight);
+        Quaternion worldCorrection = ToUnityQuat(
+            BundyHeadAimMath.BuildSpineSpaceWorldOffset(
+                _headAimState.SmoothedYawDegrees,
+                _headAimState.SmoothedPitchDegrees,
+                authoredYawDegrees,
+                ikSpineFwd,
+                ikSpineUp,
+                ikSpineRight));
 
         if (_neckBone != null)
         {
             _neckBone.rotation =
-                Quaternion.Slerp(Quaternion.identity, worldCorrection, 0.35f) *
+                Quaternion.Slerp(Quaternion.identity, worldCorrection, BundyHeadAimMath.NeckShareWeight) *
                 _neckBone.rotation;
             _headBone.rotation =
-                Quaternion.Slerp(Quaternion.identity, worldCorrection, 0.65f) *
+                Quaternion.Slerp(Quaternion.identity, worldCorrection, BundyHeadAimMath.HeadShareWeight) *
                 _headBone.rotation;
         }
         else
         {
             _headBone.rotation = worldCorrection * _headBone.rotation;
         }
-
-        MaybeLogHeadAim(
-            category,
-            clipName,
-            point,
-            allowed && hasTarget,
-            reason,
-            appliedYaw,
-            appliedPitch,
-            aimWeight);
-    }
-
-    private static float DampingAlpha(float deltaTime, float timeConstant)
-    {
-        if (deltaTime <= 0f)
-            return 0f;
-        return 1f - Mathf.Exp(-deltaTime / Mathf.Max(0.0001f, timeConstant));
-    }
-
-    private void MaybeLogHeadAim(
-        int category,
-        string clipName,
-        Vector3 point,
-        bool active,
-        string reason,
-        float yaw,
-        float pitch,
-        float aimWeight)
-    {
-        bool changed = active != _lastLookActive ||
-            !string.Equals(reason, _lastLookReason, StringComparison.Ordinal);
-        bool due = active && Time.time >= _nextLookLogTime;
-        if (!changed && !due)
-            return;
-
-        _lastLookActive = active;
-        _lastLookReason = reason;
-        _nextLookLogTime = Time.time + IkLogThrottleSeconds;
-        // Job 1: 888 lines in run 5 — 30% of everything Bundy printed, and it never appeared as its own
-        // row in the run-5 breakdown because it lands under the generic [Bundy] prefix rather than a
-        // dedicated tag. Head aim is finished rig work; LogAnim / verbosity 2.
-        if (!BundyLogGate.Allows(BundyLogCategory.Anim, 2))
-            return;
-
-        string distance = active
-            ? Vector3.Distance(_headBone.position, point).ToString("F2") + "m"
-            : "<n/a>";
-        LogIkInfo(
-            $"[Bundy] Head aim category={CategoryName(category)}, clip='{clipName}', active={active}, reason={reason}, " +
-            $"blend={_headAimBlend:F2}, aimWeight={aimWeight:F2}, yaw={yaw:F1}, pitch={pitch:F1}, " +
-            $"target={FormatVector(point)}, headToTarget={distance}");
-    }
-
-    private void ResolvePelvisBone()
-    {
-        if (_pelvisBoneResolved || animator == null)
-            return;
-
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        if (canonicalArmature != null)
-            _pelvisBone = FindChildRecursive(canonicalArmature, "pelvis");
-
-        _pelvisBoneResolved = _pelvisBone != null;
-    }
-
-    private void ResolveSpineBones()
-    {
-        if (_spineBonesResolved || animator == null)
-            return;
-
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        Transform searchRoot = canonicalArmature != null ? canonicalArmature : animator.transform;
-        Transform spine1 = FindChildRecursive(searchRoot, "spine_01");
-        Transform spine2 = FindChildRecursive(searchRoot, "spine_02");
-        Transform spine3 = FindChildRecursive(searchRoot, "spine_03");
-        // All three or nothing: a partial chain would concentrate the twist in
-        // the wrong place; the caller falls back to the pelvis path instead.
-        _spineBones = spine1 != null && spine2 != null && spine3 != null
-            ? new[] { spine1, spine2, spine3 }
-            : null;
-        _spineBonesResolved = true;
-    }
-
-    private void ResolveHeadBones()
-    {
-        if (_headBonesResolved || animator == null)
-            return;
-
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        Transform searchRoot = canonicalArmature != null ? canonicalArmature : animator.transform;
-        _neckBone = FindChildRecursive(searchRoot, "neck_01");
-        _headBone = FindChildRecursive(searchRoot, "head");
-
-        // Preserve compatibility with any old Humanoid test prefab, but the
-        // production canonical rig resolves the exact generic names above.
-        if (_headBone == null && animator.avatar != null && animator.avatar.isHuman)
-            _headBone = animator.GetBoneTransform(HumanBodyBones.Head);
-        if (_neckBone == null && animator.avatar != null && animator.avatar.isHuman)
-            _neckBone = animator.GetBoneTransform(HumanBodyBones.Neck);
-
-        _headBonesResolved = _headBone != null;
     }
 
     private void LateUpdate()
     {
-        // The humanoid OnAnimatorIK path already honors this static, but the
-        // canonical generic rig runs entirely through LateUpdate. Without this
-        // gate the "disable all IK" diagnostic never actually disabled the
-        // generic two-bone grip or the target anchor restore.
         if (DiagnosticDisableAllIK)
         {
             if (!_loggedDisabled)
@@ -783,83 +489,72 @@ public class BundyChainsawHandIK : MonoBehaviour
             return;
         }
 
-        // The body-facing correction must precede head aim so the head solver sees
-        // the pelvis-adjusted authored pose. Both run before any hand or prop work.
-        ApplyFacingYawOffset();
+        ResolveRigBones();
+        if (!_restPoseCaptured)
+            CaptureRestPoseFromRig();
+
         ApplyGenericHeadAim();
-
-        if (rightHandTarget == null)
-            rightHandTarget = FindChildRecursive(transform, "BundyChainsaw_RightHandIKTarget");
-        ResolveChainsawProp();
-        RestoreCanonicalTargetAnchor();
-        ResolveRightHandBone();
-        ResolveLeftHandBone();
-
-        // Locomotion shoulder shaping stays upstream of the grip solver so it
-        // can restore the authored hands-on-saw contact after both offsets.
-        ApplyClavicleProtractionOffset();
         ApplyElbowsOutOffset();
 
-        if (rightHandTarget == null)
+        if (genericTwoBoneGrip)
         {
-            WarnMissingSetupOnce();
-            return;
-        }
+            if (rightHandTarget == null)
+                rightHandTarget = FindChildRecursive(transform, "BundyChainsaw_RightHandIKTarget");
+            ResolveChainsawProp();
+            RestoreCanonicalTargetAnchor();
 
-        LogSetupOnce();
-
-        bool humanoid = animator.avatar != null && animator.avatar.isHuman;
-        if (!humanoid)
-        {
-            if (genericTwoBoneGrip)
-                ApplyGenericTwoBoneGrip();
-            else if (!(BundyPlugin.ModConfig?.ChainsawDisableGenericGripSolver?.Value ?? false))
+            if (rightHandTarget == null)
                 WarnMissingSetupOnce();
-            return;
+            else
+                ApplyGenericTwoBoneGrip();
         }
 
-        // Direct hand-bone forcing produced stretched arms and underground bodies (see
-        // Decisions/2026-05-28). Use Animator IK only, with state gating, so finishers
-        // and non-chainsaw reactions keep their authored paired motion.
-        // Refuse to write the right-hand bone regardless of inspector toggles.
-        if (directBoneFallback && !_loggedDirectFallbackDisabled)
+        // Runs last after Animator, head aim, shoulder offset, and any optional hand IK so
+        // upper-arm and forearm twist bones distribute axial roll cleanly every frame.
+        ApplyArmTwistDrivers();
+    }
+
+    private void ApplyArmTwistDrivers()
+    {
+        if (_hasLeftUpperTwistRest && _leftUpperArmBone != null && _leftUpperArmTwistBone != null)
         {
-            _loggedDirectFallbackDisabled = true;
-            LogIkWarning(
-                "[Bundy] Chainsaw right-hand direct bone fallback was requested but is permanently disabled in code.");
+            _leftUpperArmTwistBone.localRotation = ToUnityQuat(
+                BundyArmTwistMath.ComputeUpperArmCounterTwistLocal(
+                    ToIkQuat(_leftUpperArmRestLocalRot),
+                    ToIkQuat(_leftUpperArmBone.localRotation),
+                    ToIkQuat(_leftUpperArmTwistRestLocalRot),
+                    ToIkVec3(_leftUpperArmLocalAxis)));
         }
-    }
 
-    private void ResolveRightHandBone()
-    {
-        if (_rightHandBone != null || animator == null)
-            return;
+        if (_hasRightUpperTwistRest && _rightUpperArmBone != null && _rightUpperArmTwistBone != null)
+        {
+            _rightUpperArmTwistBone.localRotation = ToUnityQuat(
+                BundyArmTwistMath.ComputeUpperArmCounterTwistLocal(
+                    ToIkQuat(_rightUpperArmRestLocalRot),
+                    ToIkQuat(_rightUpperArmBone.localRotation),
+                    ToIkQuat(_rightUpperArmTwistRestLocalRot),
+                    ToIkVec3(_rightUpperArmLocalAxis)));
+        }
 
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        if (canonicalArmature != null)
-            _rightHandBone = FindChildRecursive(canonicalArmature, "hand_r");
-        if (_rightHandBone == null && animator.avatar != null && animator.avatar.isHuman)
-            _rightHandBone = animator.GetBoneTransform(HumanBodyBones.RightHand);
-        if (_rightHandBone == null)
-            _rightHandBone = FindChildRecursive(transform, "mixamorig:RightHand");
-        if (_rightHandBone == null)
-            _rightHandBone = FindChildRecursive(transform, "CC_Base_R_Hand");
-    }
+        if (_hasLeftForearmTwistRest && _leftHandBone != null && _leftLowerArmTwistBone != null)
+        {
+            _leftLowerArmTwistBone.localRotation = ToUnityQuat(
+                BundyArmTwistMath.ComputeForearmWristTwistLocal(
+                    ToIkQuat(_leftHandRestLocalRot),
+                    ToIkQuat(_leftHandBone.localRotation),
+                    ToIkQuat(_leftLowerArmTwistRestLocalRot),
+                    ToIkVec3(_leftForearmLocalAxis)));
+        }
 
-    private void ResolveLeftHandBone()
-    {
-        if (_leftHandBone != null || animator == null)
-            return;
-
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        if (canonicalArmature != null)
-            _leftHandBone = FindChildRecursive(canonicalArmature, "hand_l");
-        if (_leftHandBone == null && animator.avatar != null && animator.avatar.isHuman)
-            _leftHandBone = animator.GetBoneTransform(HumanBodyBones.LeftHand);
-        if (_leftHandBone == null)
-            _leftHandBone = FindChildRecursive(transform, "mixamorig:LeftHand");
-        if (_leftHandBone == null)
-            _leftHandBone = FindChildRecursive(transform, "CC_Base_L_Hand");
+        if (_hasRightForearmTwistRest && _rightHandBone != null && _rightLowerArmTwistBone != null)
+        {
+            _rightLowerArmTwistBone.localRotation = ToUnityQuat(
+                BundyArmTwistMath.ComputeForearmWristTwistLocal(
+                    ToIkQuat(_rightHandRestLocalRot),
+                    ToIkQuat(_rightHandBone.localRotation),
+                    ToIkQuat(_rightLowerArmTwistRestLocalRot),
+                    ToIkVec3(_rightForearmLocalAxis)));
+        }
     }
 
     private void ResolveChainsawProp()
@@ -872,223 +567,37 @@ public class BundyChainsawHandIK : MonoBehaviour
             chainsawProp = FindChildRecursive(transform, "BundyProp_Chainsaw");
     }
 
-    private void LogSetupOnce()
-    {
-        // #716 F3: check the gate before burning the once-flag, so a session that reopens
-        // diagnostics later still gets the setup receipt.
-        if (_loggedSetup || !RigDiagnosticsEnabled)
-            return;
-
-        _loggedSetup = true;
-        string boneName = _rightHandBone != null ? _rightHandBone.name : "<missing>";
-        string leftBoneName = _leftHandBone != null ? _leftHandBone.name : "<missing>";
-        string avatarName = animator.avatar != null ? animator.avatar.name : "<generic/no-avatar>";
-        string targetPath = rightHandTarget != null ? GetPath(transform, rightHandTarget) : "<missing>";
-        string propPath = chainsawProp != null ? GetPath(transform, chainsawProp) : "<missing>";
-        LogIkInfo(
-            $"[Bundy] Chainsaw hand IK setup: animator='{animator.name}', avatar='{avatarName}', " +
-            $"leftHandBone='{leftBoneName}', rightHandBone='{boneName}', target='{targetPath}', prop='{propPath}', stateGated={stateGatedIK}, " +
-            $"locoWeights=({rightHandPositionWeight:F2},{rightHandRotationWeight:F2}), " +
-            $"attackWeights=({basicAttackPositionWeight:F2},{basicAttackRotationWeight:F2}), " +
-            $"attackPeak=({basicAttackPeakPositionWeight:F2},{basicAttackPeakRotationWeight:F2}), attackBlend={basicAttackBlendSeconds:F2}s, " +
-            $"maxReach={maxIkReach:F2}m, " +
-            $"attackGripDiagnostics={attackGripDiagnostics}, disableBasicAttackIK={disableBasicAttackIK}, " +
-            $"genericTwoBone={genericTwoBoneGrip}, overrideAnimatedTarget={overrideAnimatedRightHandTarget}, " +
-            $"targetLocalAnchor={FormatVector(rightHandTargetLocalAnchor)}, directFallback={directBoneFallback}.");
-    }
-
     private void RestoreCanonicalTargetAnchor()
     {
         if (!overrideAnimatedRightHandTarget || rightHandTarget == null)
             return;
 
-        // The direct-sampled clips contain stale transform curves for this helper
-        // object. Restore the measured canonical grip after Animator evaluation so
-        // every state presents the same reachable handle target to the solver.
         rightHandTarget.localPosition = rightHandTargetLocalAnchor;
     }
 
-    // Attacks already read cleanly, so clavicle protraction is restricted to
-    // locomotion and leaves their authored shoulder contact untouched.
-    private void ApplyClavicleProtractionOffset()
-    {
-        float leftDegrees =
-            BundyPlugin.ModConfig?.ChainsawClavicleProtractLeftDegrees?.Value ?? 0f;
-        float rightDegrees =
-            BundyPlugin.ModConfig?.ChainsawClavicleProtractRightDegrees?.Value ?? 0f;
-        if ((Mathf.Abs(leftDegrees) < 0.01f && Mathf.Abs(rightDegrees) < 0.01f) ||
-            animator == null)
-        {
-            return;
-        }
-
-        string clipName;
-        int category = ResolveCurrentIkCategory(out clipName);
-        if (category != IkCategoryLocomotion)
-            return;
-
-        ResolveClavicleBones();
-        ResolveGenericRightArmChain();
-        ResolveLeftUpperArm();
-
-        Vector3 axis = animator.transform.up;
-        Vector3 forward = animator.transform.forward;
-        float leftRawDegrees = ResolveProtractionRawDegrees(
-            _leftClavicleBone,
-            _leftUpperArmBone,
-            leftDegrees,
-            axis,
-            forward);
-        float rightRawDegrees = ResolveProtractionRawDegrees(
-            _rightClavicleBone,
-            _rightUpperArmBone,
-            rightDegrees,
-            axis,
-            forward);
-
-        bool leftApplied = Mathf.Abs(leftRawDegrees) >= 0.01f;
-        bool rightApplied = Mathf.Abs(rightRawDegrees) >= 0.01f;
-        if (leftApplied)
-        {
-            _leftClavicleBone.RotateAround(
-                _leftClavicleBone.position,
-                axis,
-                leftRawDegrees);
-        }
-        if (rightApplied)
-        {
-            _rightClavicleBone.RotateAround(
-                _rightClavicleBone.position,
-                axis,
-                rightRawDegrees);
-        }
-
-        if ((leftApplied || rightApplied) &&
-            !_loggedClavicleProtraction &&
-            RigDiagnosticsEnabled)
-        {
-            _loggedClavicleProtraction = true;
-            LogIkInfo(
-                $"[BundyIK] Clavicle protraction active: left={leftDegrees:F1} " +
-                $"(raw={leftRawDegrees:F1}), right={rightDegrees:F1} " +
-                $"(raw={rightRawDegrees:F1}), clip='{clipName}'.");
-        }
-    }
-
-    private static float ResolveProtractionRawDegrees(
-        Transform clavicle,
-        Transform upperArm,
-        float configuredDegrees,
-        Vector3 axis,
-        Vector3 forward)
-    {
-        if (clavicle == null || upperArm == null || Mathf.Abs(configuredDegrees) < 0.01f)
-            return 0f;
-
-        Vector3 radius = upperArm.position - clavicle.position;
-        if (radius.sqrMagnitude < 0.000001f)
-            return 0f;
-
-        // About world up, d(radius)/d(angle) = up x radius; the +/- probe with
-        // the larger forward projection is therefore protraction on that side.
-        float positiveForward = Vector3.Dot(
-            Quaternion.AngleAxis(1f, axis) * radius,
-            forward);
-        float negativeForward = Vector3.Dot(
-            Quaternion.AngleAxis(-1f, axis) * radius,
-            forward);
-        float rawSign = positiveForward >= negativeForward ? 1f : -1f;
-        return configuredDegrees * rawSign;
-    }
-
-    private void ResolveClavicleBones()
-    {
-        if ((_leftClavicleBone != null && _rightClavicleBone != null) || animator == null)
-            return;
-
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        if (canonicalArmature == null)
-            return;
-
-        if (_leftClavicleBone == null)
-            _leftClavicleBone = FindChildRecursive(canonicalArmature, "clavicle_l");
-        if (_rightClavicleBone == null)
-            _rightClavicleBone = FindChildRecursive(canonicalArmature, "clavicle_r");
-    }
-
-    // The chainsaw clips were authored for the bulkier original pack body and
-    // read too adducted (arms pinched against the torso) on the slimmer R29
-    // body. This rotates both upper arms away from the torso around the
-    // character's forward axis, after Animator evaluation, during locomotion
-    // and basic attacks only — paired finishers and staggers keep their
-    // authored arm contact. The chainsaw is parented under hand_l, so the saw
-    // travels coherently with the offset left arm. Degrees come live from
-    // config so the Bundy debug tab can dial it in-game.
+    // Optional locomotion-only upper-arm flare controlled from the debug API (defaults to 0 deg).
     private void ApplyElbowsOutOffset()
     {
         float degrees = BundyPlugin.ModConfig?.ChainsawArmElbowsOutDegrees?.Value ?? 0f;
         if (Mathf.Abs(degrees) < 0.01f || animator == null)
             return;
 
-        string clipName;
-        int category = ResolveCurrentIkCategory(out clipName);
-        // Locomotion only (was locomotion+basic-attack): attacks read authored
-        // and the R37 pass proved these offsets separate the hands from the
-        // grip with the solver disabled — keep them away from attack poses.
-        if (category != IkCategoryLocomotion)
+        BundyHandIkCategory category = ResolveCurrentIkCategory();
+        if (category != BundyHandIkCategory.Locomotion)
             return;
 
-        ResolveGenericRightArmChain();
-        ResolveLeftUpperArm();
         if (_rightUpperArmBone == null && _leftUpperArmBone == null)
             return;
 
         Vector3 axis = animator.transform.forward;
-        // Positive rotation about forward lifts the +X (right) side outward;
-        // the left arm mirrors with the opposite sign.
         if (_rightUpperArmBone != null)
             _rightUpperArmBone.rotation = Quaternion.AngleAxis(degrees, axis) * _rightUpperArmBone.rotation;
         if (_leftUpperArmBone != null)
             _leftUpperArmBone.rotation = Quaternion.AngleAxis(-degrees, axis) * _leftUpperArmBone.rotation;
-
-        if (!_loggedElbowsOut && RigDiagnosticsEnabled)
-        {
-            _loggedElbowsOut = true;
-            LogIkInfo(
-                $"[BundyIK] Elbows-out offset active: degrees={degrees:F1}, clip='{clipName}', " +
-                $"left={_leftUpperArmBone != null}, right={_rightUpperArmBone != null}.");
-        }
-    }
-
-    private void ResolveLeftUpperArm()
-    {
-        if (_leftUpperArmBone != null || animator == null)
-            return;
-
-        Transform canonicalArmature = FindChildRecursive(animator.transform, "Armature");
-        if (canonicalArmature != null)
-            _leftUpperArmBone = FindChildRecursive(canonicalArmature, "upperarm_l");
-    }
-
-    private void ResolveGenericRightArmChain()
-    {
-        if (_rightUpperArmBone != null && _rightLowerArmBone != null && _rightHandBone != null)
-            return;
-
-        Transform canonicalArmature = animator != null
-            ? FindChildRecursive(animator.transform, "Armature")
-            : null;
-        if (canonicalArmature == null)
-            return;
-
-        _rightUpperArmBone = FindChildRecursive(canonicalArmature, "upperarm_r");
-        _rightLowerArmBone = FindChildRecursive(canonicalArmature, "lowerarm_r");
-        _rightHandBone = FindChildRecursive(canonicalArmature, "hand_r");
     }
 
     private void ApplyGenericTwoBoneGrip()
     {
-        ResolveGenericRightArmChain();
         if (_rightUpperArmBone == null || _rightLowerArmBone == null ||
             _rightHandBone == null || rightHandTarget == null)
         {
@@ -1096,23 +605,16 @@ public class BundyChainsawHandIK : MonoBehaviour
             return;
         }
 
-        string clipName;
-        int category = ResolveCurrentIkCategory(out clipName);
-        float positionWeight = 0f;
-        if (!stateGatedIK || category == IkCategoryLocomotion)
-            positionWeight = Mathf.Clamp01(rightHandPositionWeight);
-        else if (category == IkCategoryBasicAttack && !disableBasicAttackIK)
-        {
-            UpdateBasicAttackBlend(category);
-            positionWeight = Mathf.Lerp(
-                Mathf.Clamp01(basicAttackPositionWeight),
-                Mathf.Clamp01(basicAttackPeakPositionWeight),
-                _basicAttackIkBlend);
-        }
-        else
-        {
-            UpdateBasicAttackBlend(category);
-        }
+        BundyHandIkCategory category = ResolveCurrentIkCategory();
+        UpdateBasicAttackBlend(category);
+        float positionWeight = BundyHandIkPolicy.ResolvePositionWeight(
+            category,
+            stateGatedIK,
+            disableBasicAttackIK,
+            rightHandPositionWeight,
+            basicAttackPositionWeight,
+            basicAttackPeakPositionWeight,
+            _basicAttackIkBlend);
 
         if (positionWeight <= 0.001f)
             return;
@@ -1126,99 +628,48 @@ public class BundyChainsawHandIK : MonoBehaviour
         if (upperLength < 0.001f || lowerLength < 0.001f)
             return;
 
-        Vector3 toTarget = requested - shoulder;
-        float distance = toTarget.magnitude;
-        if (distance < 0.001f)
+        // Evaluate the anatomical elbow pole in spine_03 space when bound so optional two-bone
+        // IK aligns with upper-body posture rather than fighting root facing.
+        ResolveSpineReferenceFrame(out Vector3 frameFwd, out Vector3 frameUp, out Vector3 frameRight);
+        BundyTwoBoneIkResult solved = BundyHandIkMath.SolveTwoBoneArm(
+            ToIkVec3(shoulder),
+            ToIkVec3(elbow),
+            ToIkVec3(hand),
+            ToIkVec3(requested),
+            upperLength,
+            lowerLength,
+            ToIkVec3(frameFwd),
+            ToIkVec3(frameUp),
+            ToIkVec3(frameRight),
+            isRightArm: true);
+        if (!solved.Solved)
             return;
 
-        float minimum = Mathf.Abs(upperLength - lowerLength) + 0.001f;
-        float maximum = upperLength + lowerLength - 0.001f;
-        distance = Mathf.Clamp(distance, minimum, maximum);
-        Vector3 direction = toTarget.normalized;
-        Vector3 clampedTarget = shoulder + direction * distance;
+        // Preserve the authored world-space wrist orientation so forearm rotation never twists
+        // hand_r off the saw handle; the forearm twist driver distributes any residual roll.
+        Quaternion authoredHandRotation = _rightHandBone.rotation;
+        _rightUpperArmBone.rotation = ToUnityQuat(solved.UpperDeltaRotation) * _rightUpperArmBone.rotation;
+        _rightLowerArmBone.rotation = ToUnityQuat(solved.LowerDeltaRotation) * _rightLowerArmBone.rotation;
 
-        Vector3 bendNormal = Vector3.Cross(elbow - shoulder, hand - elbow);
-        if (bendNormal.sqrMagnitude < 0.000001f)
-            bendNormal = Vector3.Cross(direction, animator.transform.up);
-        if (bendNormal.sqrMagnitude < 0.000001f)
-            bendNormal = Vector3.Cross(direction, animator.transform.right);
-        bendNormal.Normalize();
-
-        Vector3 bendDirection = Vector3.Cross(bendNormal, direction).normalized;
-        float along = (upperLength * upperLength - lowerLength * lowerLength + distance * distance) /
-            (2f * distance);
-        float height = Mathf.Sqrt(Mathf.Max(0f, upperLength * upperLength - along * along));
-        Vector3 elbowA = shoulder + direction * along + bendDirection * height;
-        Vector3 elbowB = shoulder + direction * along - bendDirection * height;
-        Vector3 desiredElbow = Vector3.SqrMagnitude(elbowA - elbow) <= Vector3.SqrMagnitude(elbowB - elbow)
-            ? elbowA
-            : elbowB;
-
-        Vector3 upperCurrent = _rightLowerArmBone.position - _rightUpperArmBone.position;
-        Vector3 upperDesired = desiredElbow - _rightUpperArmBone.position;
-        if (upperCurrent.sqrMagnitude > 0.000001f && upperDesired.sqrMagnitude > 0.000001f)
-            _rightUpperArmBone.rotation = Quaternion.FromToRotation(upperCurrent, upperDesired) *
-                _rightUpperArmBone.rotation;
-
-        Vector3 lowerCurrent = _rightHandBone.position - _rightLowerArmBone.position;
-        Vector3 lowerDesired = clampedTarget - _rightLowerArmBone.position;
-        if (lowerCurrent.sqrMagnitude > 0.000001f && lowerDesired.sqrMagnitude > 0.000001f)
-            _rightLowerArmBone.rotation = Quaternion.FromToRotation(lowerCurrent, lowerDesired) *
-                _rightLowerArmBone.rotation;
-
-        float rotationWeight = category == IkCategoryBasicAttack
+        float rotationWeight = category == BundyHandIkCategory.BasicAttack
             ? Mathf.Clamp01(basicAttackRotationWeight)
             : Mathf.Clamp01(rightHandRotationWeight);
-        if (rotationWeight > 0.001f)
-            _rightHandBone.rotation = Quaternion.Slerp(_rightHandBone.rotation, rightHandTarget.rotation, rotationWeight);
-
-        // #716 F3: gate first, so the once-flag is only spent on a line that printed.
-        if (!_loggedGenericSolver && RigDiagnosticsEnabled)
-        {
-            _loggedGenericSolver = true;
-            LogIkInfo(
-                $"[BundyIK] Canonical generic two-bone grip active: clip='{clipName}', " +
-                $"category={CategoryName(category)}, upperLength={upperLength:F3}m, lowerLength={lowerLength:F3}m, " +
-                $"handToTarget={Vector3.Distance(hand, rightHandTarget.position):F3}m, weight={positionWeight:F2}.");
-        }
+        _rightHandBone.rotation = rotationWeight > 0.001f
+            ? Quaternion.Slerp(authoredHandRotation, rightHandTarget.rotation, rotationWeight)
+            : authoredHandRotation;
     }
 
-    private void UpdateBasicAttackBlend(int category)
+    private static BundyIkVec3 ToIkVec3(Vector3 v) => new BundyIkVec3(v.x, v.y, v.z);
+
+    private static BundyIkQuat ToIkQuat(Quaternion q) => new BundyIkQuat(q.x, q.y, q.z, q.w);
+
+    private static Quaternion ToUnityQuat(BundyIkQuat q) => new Quaternion(q.X, q.Y, q.Z, q.W);
+
+    private void UpdateBasicAttackBlend(BundyHandIkCategory category)
     {
         float blendSeconds = Mathf.Max(0.01f, basicAttackBlendSeconds);
-        float target = category == IkCategoryBasicAttack ? 1f : 0f;
+        float target = category == BundyHandIkCategory.BasicAttack && !disableBasicAttackIK ? 1f : 0f;
         _basicAttackIkBlend = Mathf.MoveTowards(_basicAttackIkBlend, target, Time.deltaTime / blendSeconds);
-    }
-
-    private bool IsRightHandTargetReachable(int category, string clipName, float positionWeight, float rotationWeight)
-    {
-        if (maxIkReach <= 0f || (positionWeight <= 0f && rotationWeight <= 0f))
-            return true;
-
-        ResolveRightHandBone();
-        if (_rightHandBone == null || rightHandTarget == null)
-            return true;
-
-        float distance = Vector3.Distance(_rightHandBone.position, rightHandTarget.position);
-        if (distance <= maxIkReach)
-            return true;
-
-        animator.SetIKPositionWeight(AvatarIKGoal.RightHand, 0f);
-        animator.SetIKRotationWeight(AvatarIKGoal.RightHand, 0f);
-
-        // #716 F3: REACH_REJECT is a per-second diagnostic of a normal outcome (the clip moved the
-        // hand past maxIkReach and IK stood down), not a fault - so it is gated Info with the rest
-        // of the rig diagnostics rather than a warning in a clean log.
-        if (RigDiagnosticsEnabled && Time.time >= _nextReachRejectLogAt)
-        {
-            _nextReachRejectLogAt = Time.time + 1f;
-            LogIkInfo(
-                $"[BundyIK] REACH_REJECT category={CategoryName(category)}, clip='{clipName}', " +
-                $"handToTarget={distance:F3}m > maxReach={maxIkReach:F3}m, " +
-                $"targetWorld={FormatVector(rightHandTarget.position)}, handWorld={FormatVector(_rightHandBone.position)}");
-        }
-
-        return false;
     }
 
     private void WarnMissingSetupOnce()
@@ -1236,8 +687,9 @@ public class BundyChainsawHandIK : MonoBehaviour
         if (parent == null)
             return null;
 
-        foreach (Transform child in parent)
+        for (int i = 0; i < parent.childCount; i++)
         {
+            Transform child = parent.GetChild(i);
             if (child.name == childName)
                 return child;
 
@@ -1262,66 +714,41 @@ public class BundyChainsawHandIK : MonoBehaviour
         return null;
     }
 
-    private static string GetPath(Transform root, Transform target)
-    {
-        if (root == null || target == null)
-            return "<null>";
-        if (root == target)
-            return "<root>";
-
-        string path = target.name;
-        Transform current = target.parent;
-        while (current != null && current != root)
-        {
-            path = current.name + "/" + path;
-            current = current.parent;
-        }
-
-        return path;
-    }
-
-    private int ResolveCurrentIkCategory(out string clipName)
+    private BundyHandIkCategory ResolveCurrentIkCategory()
     {
         if (_ikCategoryFrame == Time.frameCount)
-        {
-            clipName = _ikCategoryClipName;
             return _ikCategoryCached;
-        }
 
         _ikCategoryFrame = Time.frameCount;
-        _ikCategoryCached = ResolveCurrentIkCategoryUncached(out _ikCategoryClipName);
-        clipName = _ikCategoryClipName;
+        _ikCategoryCached = ResolveCurrentIkCategoryUncached();
         return _ikCategoryCached;
     }
 
-    private int ResolveCurrentIkCategoryUncached(out string clipName)
+    private BundyHandIkCategory ResolveCurrentIkCategoryUncached()
     {
-        clipName = "<none>";
         if (animator == null || animator.layerCount <= 0)
-            return IkCategoryBlocked;
+            return BundyHandIkCategory.Blocked;
 
         if (!stateGatedIK)
-            return IkCategoryLocomotion;
+            return BundyHandIkCategory.Locomotion;
 
         if (animator.IsInTransition(0))
         {
-            int nextCategory = ClassifyClipInfos(animator.GetNextAnimatorClipInfo(0), out clipName);
-            if (nextCategory != IkCategoryNone)
+            BundyHandIkCategory nextCategory = ClassifyClipInfos(animator.GetNextAnimatorClipInfo(0));
+            if (nextCategory != BundyHandIkCategory.None)
                 return nextCategory;
         }
 
-        return ClassifyClipInfos(animator.GetCurrentAnimatorClipInfo(0), out clipName);
+        return ClassifyClipInfos(animator.GetCurrentAnimatorClipInfo(0));
     }
 
-    private static int ClassifyClipInfos(AnimatorClipInfo[] clips, out string clipName)
+    private static BundyHandIkCategory ClassifyClipInfos(AnimatorClipInfo[] clips)
     {
-        clipName = "<none>";
         if (clips == null || clips.Length == 0)
-            return IkCategoryNone;
+            return BundyHandIkCategory.None;
 
         bool sawClip = false;
         bool sawLocomotion = false;
-        string locomotionClip = "<none>";
 
         for (int i = 0; i < clips.Length; i++)
         {
@@ -1330,256 +757,19 @@ public class BundyChainsawHandIK : MonoBehaviour
                 continue;
 
             sawClip = true;
-            if (clipName == "<none>")
-                clipName = clip.name;
 
-            int category = ClassifyClipName(clip.name);
-            if (category == IkCategoryBasicAttack)
-            {
-                clipName = clip.name;
-                return IkCategoryBasicAttack;
-            }
+            BundyHandIkCategory category = BundyHandIkPolicy.ClassifyClipName(clip.name);
+            if (category == BundyHandIkCategory.BasicAttack)
+                return BundyHandIkCategory.BasicAttack;
 
-            if (category == IkCategoryLocomotion)
-            {
+            if (category == BundyHandIkCategory.Locomotion)
                 sawLocomotion = true;
-                locomotionClip = clip.name;
-            }
         }
 
         if (sawLocomotion)
-        {
-            clipName = locomotionClip;
-            return IkCategoryLocomotion;
-        }
+            return BundyHandIkCategory.Locomotion;
 
-        return sawClip ? IkCategoryBlocked : IkCategoryNone;
-    }
-
-    private static int ClassifyClipName(string clipName)
-    {
-        if (string.IsNullOrEmpty(clipName))
-            return IkCategoryBlocked;
-
-        if (clipName.StartsWith("Atk_Attack_", StringComparison.OrdinalIgnoreCase) ||
-            clipName.IndexOf("Chainsaw_Attack_", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            clipName.IndexOf("_Attack_", StringComparison.OrdinalIgnoreCase) >= 0)
-            return IkCategoryBasicAttack;
-
-        // Chainsaw_Taunt_* belongs here, not in the "blocked" fallthrough below. The prop is parented
-        // to the LEFT hand, so with the right-hand grip solver at weight 0 the taunt flung a heavy
-        // two-handed saw around one-handed — the "weightless balloon" read that kept
-        // BundyAIChainsaw.TauntsEnabled off. Locomotion is the correct bucket: it is the full-grip
-        // (0.92) case, and like locomotion the taunt is an authored upper-body clip that should keep
-        // both hands on the tool. Attacks deliberately stay on their own lower blended weights.
-        if (clipName.IndexOf("Chainsaw_Idle", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            clipName.IndexOf("Chainsaw_Walk", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            clipName.IndexOf("Chainsaw_Run", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            clipName.IndexOf("Chainsaw_Turn", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            clipName.IndexOf("Chainsaw_Taunt", StringComparison.OrdinalIgnoreCase) >= 0)
-            return IkCategoryLocomotion;
-
-        return IkCategoryBlocked;
-    }
-
-    private static string CategoryName(int category)
-    {
-        switch (category)
-        {
-            case IkCategoryLocomotion:
-                return "idle/loco";
-            case IkCategoryBasicAttack:
-                return "basic-attack";
-            case IkCategoryBlocked:
-                return "blocked";
-            default:
-                return "none";
-        }
-    }
-
-    private void LogIkState(int category, string clipName, float posWeight, float rotWeight, string reason, bool earlyExit)
-    {
-        if (animator == null || rightHandTarget == null)
-            return;
-
-        Vector3 targetWorldPos = rightHandTarget.position;
-        Vector3 handWorldPos = _rightHandBone != null ? _rightHandBone.position : Vector3.zero;
-        float handToTargetDist = Vector3.Distance(handWorldPos, targetWorldPos);
-        bool controllerNull = animator.runtimeAnimatorController == null;
-
-        var ai = GetComponentInParent<BundyAIBase>();
-        bool attackerPlayableActive = false;
-        try
-        {
-            attackerPlayableActive = ai != null && BundyAttackerPlayableController.IsActive(ai);
-        }
-        catch { }
-
-        string targetPath = GetPath(transform, rightHandTarget);
-        string handBoneName = _rightHandBone != null ? _rightHandBone.name : "<missing>";
-
-        string prefix = earlyExit ? "[BundyIK] EARLY_EXIT" : "[BundyIK] ACTIVE";
-        LogIkInfo(
-            $"{prefix} reason={reason}, category={CategoryName(category)}, clip='{clipName}', " +
-            $"posW={posWeight:F2}, rotW={rotWeight:F2}, " +
-            $"target='{targetPath}', targetWorld={FormatVector(targetWorldPos)}, " +
-            $"handBone='{handBoneName}', handWorld={FormatVector(handWorldPos)}, " +
-            $"handToTarget={handToTargetDist:F3}m, controllerNull={controllerNull}, attackerPlayableActive={attackerPlayableActive}");
-    }
-
-    private void MaybeLogAttackGripDiagnostic(int category, string clipName, float posWeight, float rotWeight, bool attackIkSuppressed)
-    {
-        if (!RigDiagnosticsEnabled ||
-            !attackGripDiagnostics ||
-            Time.time < _nextGripDiagnosticLogAt)
-        {
-            return;
-        }
-
-        bool attackClipPresent = category == IkCategoryBasicAttack || AnimatorHasBasicAttackClip();
-        if (!attackClipPresent)
-            return;
-
-        _nextGripDiagnosticLogAt = Time.time + GripDiagnosticLogSeconds;
-        ResolveLeftHandBone();
-        ResolveRightHandBone();
-        ResolveChainsawProp();
-
-        Vector3 leftWorld = _leftHandBone != null ? _leftHandBone.position : Vector3.zero;
-        Vector3 rightWorld = _rightHandBone != null ? _rightHandBone.position : Vector3.zero;
-        Vector3 targetWorld = rightHandTarget != null ? rightHandTarget.position : Vector3.zero;
-        bool hasLeft = _leftHandBone != null;
-        bool hasRight = _rightHandBone != null;
-        bool hasTarget = rightHandTarget != null;
-        bool hasProp = chainsawProp != null;
-
-        float leftToTarget = hasLeft && hasTarget ? Vector3.Distance(leftWorld, targetWorld) : -1f;
-        float rightToTarget = hasRight && hasTarget ? Vector3.Distance(rightWorld, targetWorld) : -1f;
-        float handSeparation = hasLeft && hasRight ? Vector3.Distance(leftWorld, rightWorld) : -1f;
-
-        string propLeftLocal = hasProp && hasLeft ? FormatVector(chainsawProp.InverseTransformPoint(leftWorld)) : "<n/a>";
-        string propRightLocal = hasProp && hasRight ? FormatVector(chainsawProp.InverseTransformPoint(rightWorld)) : "<n/a>";
-        string propTargetLocal = hasProp && hasTarget ? FormatVector(chainsawProp.InverseTransformPoint(targetWorld)) : "<n/a>";
-        string targetLocal = hasTarget ? FormatVector(rightHandTarget.localPosition) : "<n/a>";
-        string propPath = hasProp ? GetPath(transform, chainsawProp) : "<missing>";
-
-        AnimatorStateInfo state = default;
-        bool haveState = false;
-        bool inTransition = false;
-        string currentClips = "<none>";
-        string nextClips = "<not-in-transition>";
-        try
-        {
-            state = animator.GetCurrentAnimatorStateInfo(0);
-            haveState = true;
-            inTransition = animator.IsInTransition(0);
-            currentClips = FormatClipInfo(animator.GetCurrentAnimatorClipInfo(0));
-            nextClips = inTransition ? FormatClipInfo(animator.GetNextAnimatorClipInfo(0)) : "<not-in-transition>";
-        }
-        catch
-        {
-        }
-
-        if (_ai == null)
-            _ai = GetComponentInParent<BundyAIBase>();
-
-        string aiPhase = _ai != null ? _ai.AttackPhaseForDiagnostics : "<none>";
-        int attackIndex = _ai != null ? _ai.ActiveAttackIndexForDiagnostics : -1;
-        float attackElapsed = _ai != null ? _ai.AttackElapsedForDiagnostics : -1f;
-        float activeWindowRemaining = _ai != null ? _ai.AttackActiveWindowRemainingForDiagnostics : 0f;
-        bool lungeActive = _ai != null && _ai.AttackLungeActiveForDiagnostics;
-
-        LogIkInfo(
-            $"[BundyIKGrip] category={CategoryName(category)}, clip='{clipName}', norm={(haveState ? state.normalizedTime.ToString("F3") : "<n/a>")}, " +
-            $"inTransition={inTransition}, currentClips={currentClips}, nextClips={nextClips}, " +
-            $"attackIndex={attackIndex}, aiPhase={aiPhase}, attackElapsed={attackElapsed:F3}, activeWindowRemaining={activeWindowRemaining:F3}, lunge={lungeActive}, " +
-            $"blend={_basicAttackIkBlend:F2}, posW={posWeight:F2}, rotW={rotWeight:F2}, attackIkSuppressed={attackIkSuppressed}, " +
-            $"leftWorld={(hasLeft ? FormatVector(leftWorld) : "<missing>")}, rightWorld={(hasRight ? FormatVector(rightWorld) : "<missing>")}, " +
-            $"targetWorld={(hasTarget ? FormatVector(targetWorld) : "<missing>")}, prop='{propPath}', " +
-            $"leftToTarget={FormatDistance(leftToTarget)}, rightToTarget={FormatDistance(rightToTarget)}, handSeparation={FormatDistance(handSeparation)}, " +
-            $"propLeftLocal={propLeftLocal}, propRightLocal={propRightLocal}, propTargetLocal={propTargetLocal}, targetLocal={targetLocal}");
-    }
-
-    private bool AnimatorHasBasicAttackClip()
-    {
-        if (animator == null || animator.layerCount <= 0)
-            return false;
-
-        try
-        {
-            if (ClipInfosContainBasicAttack(animator.GetCurrentAnimatorClipInfo(0)))
-                return true;
-
-            return animator.IsInTransition(0) &&
-                ClipInfosContainBasicAttack(animator.GetNextAnimatorClipInfo(0));
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool ClipInfosContainBasicAttack(AnimatorClipInfo[] clipInfos)
-    {
-        if (clipInfos == null)
-            return false;
-
-        for (int i = 0; i < clipInfos.Length; i++)
-        {
-            AnimationClip clip = clipInfos[i].clip;
-            if (clip != null && ClassifyClipName(clip.name) == IkCategoryBasicAttack)
-                return true;
-        }
-
-        return false;
-    }
-
-    private static string FormatClipInfo(AnimatorClipInfo[] clipInfos)
-    {
-        if (clipInfos == null || clipInfos.Length == 0)
-            return "<none>";
-
-        string result = "";
-        for (int i = 0; i < clipInfos.Length; i++)
-        {
-            AnimationClip clip = clipInfos[i].clip;
-            if (clip == null)
-                continue;
-
-            if (result.Length > 0)
-                result += ",";
-
-            result += clip.name + "@" + clipInfos[i].weight.ToString("F2");
-        }
-
-        return result.Length > 0 ? result : "<none>";
-    }
-
-    private static string FormatDistance(float distance)
-    {
-        return distance >= 0f ? distance.ToString("F3") + "m" : "<n/a>";
-    }
-
-    private static string FormatVector(Vector3 v)
-    {
-        return $"({v.x:F3}, {v.y:F3}, {v.z:F3})";
-    }
-
-    // #716 F3: the IK diagnostics wrote straight to UnityEngine.Debug, which put them in the log
-    // under Unity's own source with no Bundy gate of their own - a handful of the once-per-session
-    // lines had no gate at all. They now go through BepInEx's Bundy logger, and every Info line
-    // sits behind the same Anim/verbosity-2 tier RigDiagnosticsEnabled already used. The
-    // "[BundyIK]"/"[Bundy]" prefixes inside the messages are deliberately left as they are; a later
-    // pass unifies prefixes repo-wide.
-    private static void LogIkInfo(string message)
-    {
-        if (!RigDiagnosticsEnabled)
-            return;
-
-        if (BundyPlugin.Log != null)
-            BundyPlugin.Log.LogInfo(message);
-        else
-            Debug.Log(message);
+        return sawClip ? BundyHandIkCategory.Blocked : BundyHandIkCategory.None;
     }
 
     private static void LogIkWarning(string message)

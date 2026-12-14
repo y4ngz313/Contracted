@@ -6,7 +6,6 @@ using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Contracts.Defuse;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Contracts.Payload;
 using Y4NGZCompany.Escalations._Shared;
@@ -20,7 +19,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly NetworkVariable<bool> _doorOpen = new NetworkVariable<bool>();
         private readonly NetworkVariable<byte> _lockerDoors = new NetworkVariable<byte>();
         private readonly NetworkVariable<float> _thrust = new NetworkVariable<float>(1f);
-        // #873: the landing gear result, ship-local, replicated so every peer shares the passage
+        // The server-clock instant (CargoNow) a ground departure reaches the top of its climb, written once
+        // with the Departing phase. The departure's start and length are host-only, so this is the one value a peer and a
+        // late joiner need to hide the hull exactly where the host retires it (ApplyHullPresentation).
+        private readonly NetworkVariable<double> _departureHideAt = new NetworkVariable<double>();
+        // The landing gear result, ship-local, replicated so every peer shares the passage
         // envelope: the measured deck height, the drop landing beyond the lip and the validated
         // ladder (index 255 = none). The pure struct is assembled from them on demand.
         private readonly NetworkVariable<bool> _hoverDeployment = new NetworkVariable<bool>();
@@ -29,7 +32,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly NetworkVariable<Vector3> _ladderMountLocal = new NetworkVariable<Vector3>();
         private readonly NetworkVariable<Vector3> _ladderTopLocal = new NetworkVariable<Vector3>();
         private readonly NetworkVariable<byte> _ladderIndex = new NetworkVariable<byte>(255);
-        // #1305 H1: the hull's own magnet lever (R20), read by polling (LeverOn); the hull is spawned
+        // The hull's own magnet lever, read by polling (LeverOn); the hull is spawned
         // per round, so a round starts with the lever off.
         private readonly NetworkVariable<bool> _magnetLever = new NetworkVariable<bool>();
         internal BlacksiteLandingAccess Access => new BlacksiteLandingAccess
@@ -46,19 +49,19 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal Vector3 DropLandingPosition => transform.TransformPoint(_dropLandingLocal.Value);
         internal Vector3 LadderMountPosition => transform.TransformPoint(_ladderMountLocal.Value);
         internal Vector3 LadderTopPosition => transform.TransformPoint(_ladderTopLocal.Value);
-        // #874 Q4: the rope foot at the pose the hull landed on and returns to (server-only, like
+        // The rope foot at the pose the hull landed on and returns to (server-only, like
         // LandingPosition): a returning member walks to it here and never under the hull flying
         // its corridor; once the hull is Landed the two poses are the same.
         internal Vector3 LandedDropLandingPosition
             => Matrix4x4.TRS(_landingPosition, _landingRotation, transform.lossyScale).MultiplyPoint3x4(_dropLandingLocal.Value);
         /// <summary>
-        /// #1219 C2: where a board crossing starts - the Board order's goal. Grounded: the ladder
+        /// Where a board crossing starts - the Board order's goal. Grounded: the ladder
         /// mount (a ground hull always has a ladder; a hover hull's mount IS the rope foot). While
         /// a hover hull is away, the rope foot at its landing pose.
         /// </summary>
         internal Vector3 BoardingLinkStart => IsGrounded ? LadderMountPosition : LandedDropLandingPosition;
         /// <summary>
-        /// #1219 C2: the board crossing's two ends without a NavMesh link: the ladder mount and the
+        /// The board crossing's two ends without a NavMesh link: the ladder mount and the
         /// ladder top sampled onto the deck exactly as the ladder link's end is
         /// (<see cref="BlacksiteShipNavigation.TrySampleLadderTop"/>), else the raw top. Refused
         /// while the hull is not grounded or has no ladder.
@@ -94,14 +97,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private float _landingAltitude;
         private Quaternion _previousShipRotation;
         private Quaternion _landingRotation;
-        // #874 (2026-09-23): the pose the hull landed on and returns to. Server-only values (the
+        // The pose the hull landed on and returns to. Server-only values (the
         // fields are written in InitializeServer). A hover ship leaves station during the raid, so
         // a footprint test against the live transform would measure the flying hull while it is away.
-        // #1233 S7: every flight is BlacksiteFlightCorridor over this pose at this proven altitude, so
-        // these three ARE the flight plan; the inbound start, the departure end and the offsite hold are all its Entry.
+        // Every flight is BlacksiteFlightCorridor over this pose at this proven altitude, so
+        // these three ARE the flight plan; the inbound start and the offsite hold are its Entry, and a ground departure ends at its Top.
         internal Vector3 LandingPosition => _landingPosition;
         internal Quaternion LandingRotation => _landingRotation;
         private float _began, _duration, _lastDoorUse, _boardAt;
+        // Server-only - when the departure lifted off, on the server clock _departureHideAt is stamped on.
+        private double _departureAt;
         private Animator _door;
         private bool _visualDoorOpen, _deploymentNotified;
         private float _landedAt;
@@ -117,7 +122,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private byte _audibleLockers;
         private bool _audioInitialized;
         private AudioClip _arriveClip, _departClip, _landClip, _doorOpenClip, _doorCloseClip;
-        // #943 S11 U5: one source per locker, parented to that locker, with the crew ship's own
+        // One source per locker, parented to that locker, with the crew ship's own
         // closet clips. The hangar-door pair above stays with the actual ship door.
         private AudioSource[] _lockerAudio;
         private readonly List<ContractAudioPropagation> _lockerPropagation = new List<ContractAudioPropagation>();
@@ -127,44 +132,43 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private BlacksiteRetrievalMissionController _mission;
         private NavMeshDataInstance _navigation;
         private NavMeshData _navigationData;
-        // #874 Q11: the deck bake in flight. The hull is not Landed while it is Baking.
+        // The deck bake in flight. The hull is not Landed while it is Baking.
         private AsyncOperation _navigationBuild;
         private BlacksiteDeckBake _deckBake;
         private float _bakeBegan;
         private readonly List<NavMeshLinkInstance> _links = new List<NavMeshLinkInstance>();
         private bool _ladderLinked;
         private readonly InteractTrigger[] _playerLadders = new InteractTrigger[2];
-        // #987: no longer readonly - a saturated occupancy query grows it and asks again.
+        // Not readonly - a saturated occupancy query grows it and asks again.
         private Collider[] _doorOccupants = new Collider[32];
         internal BlacksiteShipPhase Phase => (BlacksiteShipPhase)_phase.Value;
         internal bool DoorsOpen => _doorOpen.Value;
         internal bool IsGrounded => Phase == BlacksiteShipPhase.Landed || Phase == BlacksiteShipPhase.Boarding;
-        // #874 (2026-09-20): the hull has committed to leaving and is no longer a place anything
+        // The hull has committed to leaving and is no longer a place anything
         // can board or be taken out of. The manifest's Loaded records read it as their cutoff, so
-        // an 18 s climb can never be mistaken for cargo falling out of the hold.
+        // the climb (hidden and despawned at its top, 8.64 s into the 18 s departure) can never be mistaken for cargo falling out of the hold.
         internal bool IsDeparting => Phase == BlacksiteShipPhase.Departing || Phase == BlacksiteShipPhase.Departed;
         internal Vector3 BoardingPosition => transform.Find("BoardingPoint").position;
         internal Vector3 ApproachPosition => transform.Find("DoorApproach").position;
         internal Transform CargoAnchor(int slot, BlacksiteObjectiveKind kind)
         {
-            // #874 Q4: an item on the cable hook is anchored to the hook for the whole trip, so
+            // An item on the cable hook is anchored to the hook for the whole trip, so
             // every peer draws it on the rope from the replicated hook state and its own record.
             if (HookCarries(slot, kind)) return CableHookAnchor;
-            string name = kind == BlacksiteObjectiveKind.Payload ? "CartStorage" : kind == BlacksiteObjectiveKind.Survey ? "DroneSlot" + slot % 4
+            string name = kind == BlacksiteObjectiveKind.Payload ? "CartStorage"
                 : kind == BlacksiteObjectiveKind.Apparatus ? "ApparatusSlot" : "CargoSlot" + slot % 8;
             return transform.Find(name);
         }
-        // #943 S11 U5: where the recovered cache stands once it is winched aboard. It used to be
-        // CargoAnchor(0, Loot) = "CargoSlot0", the BOTTOM SHELF of the storage rack and the same
-        // shelf SpawnStorageLoot has already filled with loot item 0, so a 1.20 x 0.79 m crate was
-        // pinned every frame half outside a 1.1 m cabinet, on top of a piece of scrap.
+        // Where the recovered cache stands once it is winched aboard: not CargoAnchor(0, Loot) =
+        // "CargoSlot0", the BOTTOM SHELF of the storage rack and the same shelf SpawnStorageLoot
+        // fills with loot item 0, which would pin a 1.20 x 0.79 m crate half outside a 1.1 m
+        // cabinet, on top of a piece of scrap.
         //
         // The point below is MEASURED, not chosen: tests/BlacksiteLandingCombatChecks/CargoDeckChecks.cs
         // sweeps the deck of the shipped ship prefab in 25 mm steps and keeps every standing point
         // that (a) has the ship's own floor under it, (b) holds the whole crate box clear of every
         // ship collider, (c) keeps its footprint inside the CargoBounds trigger the aboard test
-        // uses, and (d) clears every reserved cell. Measured off the shipped bundle (evidence in
-        // artifacts/s11u5-evidence/failing-reproduction.txt):
+        // uses, and (d) clears every reserved cell. Measured off the shipped bundle:
         //   crate footprint         1.200 x 0.566 x 0.788 m, half (0.600, 0.283, 0.394)
         //   deck plate              ship-local y = -0.037 across the hold
         //   CargoBounds interior    centre (0.000, 1.500, 2.500), size (5.400, 3.400, 12.000)
@@ -191,8 +195,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         //     0.200 m inside the CargoBounds trigger on both axes, so the cache is aboard
         //   standing on the measured deck plate (ship-local -0.037, taken to the centimetre)
         // Radii are the production layout's own clearances (BlacksiteCargoLayout.AgentRadius .45,
-        // LaneClearance .6, CartClearance .95), not new numbers. The point the plan guessed,
-        // (-0.4, 0.12, 2.8), is CartStorage itself, and (0, deckY, 1.0) is inside the deployment
+        // LaneClearance .6, CartClearance .95), not new numbers. The point (-0.4, 0.12, 2.8)
+        // is CartStorage itself, and (0, deckY, 1.0) is inside the deployment
         // column; neither is free.
         // x and z are the sweep's own grid sample, not a hand-rounded value; y is the measured deck
         // plate to the centimetre. Re-run the check to re-derive them if the ship prefab changes.
@@ -222,7 +226,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _boardedPositions.Clear();
             foreach (var pair in _reservedBoardingSeats) if (pair.Key != member) _boardedPositions.Add(transform.TransformPoint(pair.Value));
             var enemies = RoundManager.Instance != null ? RoundManager.Instance.SpawnedEnemies : null;
-            // #1283 S4: a member still crossing (walking his deck leg to his seat) is not standing where he is;
+            // A member still crossing (walking his deck leg to his seat) is not standing where he is;
             // his reservation above stands for him, or every walker in the aisle pushes the next seat shallower.
             if (enemies != null) foreach (var enemy in enemies)
                 if (enemy is BlacksiteSoldierAI other && other != member && !other.isEnemyDead
@@ -237,45 +241,120 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         public override void OnNetworkSpawn()
         {
+            long lookupStart = MoonContractTimingScope.Timestamp();
             _mission = GetComponent<BlacksiteRetrievalMissionController>();
             _previousShipPosition = transform.position; _previousShipRotation = transform.rotation;
             _door = GetComponentsInChildren<Animator>(true).FirstOrDefault(a => a.name == "AnimatedShipDoor");
             var closet = GetComponentsInChildren<Transform>(true).First(t => t.name == "StorageCloset");
+            _storageCloset = closet;
             _lockers = closet.GetComponentsInChildren<Animator>(true);
             if(_door!=null)_door.cullingMode=AnimatorCullingMode.AlwaysAnimate;
             foreach(var locker in _lockers)locker.cullingMode=AnimatorCullingMode.AlwaysAnimate;
+            InvalidateDoorWrites();
             _cargoBounds = transform.Find("CargoBounds").GetComponent<BoxCollider>();
-            // #943 S11 U5: the deck stand for the winched cache, beside the authored anchors.
+            // The deck stand for the winched cache, beside the authored anchors.
             EnsureCargoDeck(transform);
-            BlacksiteRappelDavit.Create(transform);
+            MoonContractTimingScope.Record("Ship.OnNetworkSpawn.Lookups", lookupStart);
+            lookupStart = MoonContractTimingScope.Timestamp();
             _flames = GetComponentsInChildren<Renderer>(true).Where(r => r.name == "ThrusterFlame").ToArray();
             _thrusterLights = GetComponentsInChildren<Light>(true).Where(l => l.name == "ThrusterLight").ToArray();
-            _thrusterAudio = GetComponentsInChildren<AudioSource>(true).Where(a => a.name.Contains("Thruster")).ToArray();
-            InitializeAudio();
-            BindButton("StartButton", 1); BindButton("StopButton", 0);
-            // #1305 H1: the hull's magnet and its lever, a static mesh (the builder strips its
-            // animator) bound like the door buttons.
-            var magnet = GetComponentsInChildren<Transform>(true).FirstOrDefault(t => t.name == "GiantCylinderMagnet");
-            _magnetPoint = magnet != null ? magnet.Find("MagnetPoint") : null;
-            _magnetLeverTransform = GetComponentsInChildren<Transform>(true).FirstOrDefault(t => t.name == "MagnetLever");
-            if (_magnetLeverTransform != null)
-                (_magnetLeverTrigger = BindControl(_magnetLeverTransform, "Magnet lever (off) : [E]")).onInteract.AddListener(player => { if (player != null && player.IsOwner) UseMagnetLeverServerRpc(); });
-            for (int i = 0; i < BlacksiteLandingGearPolicy.Ladders.Length; i++) BindLadder(i);
-            for (int i = 0; i < _lockers.Length; i++) BindInteraction(_lockers[i].transform.Find("Cube") ?? _lockers[i].transform, i + 2, "Open / close storage : [E]", Vector3.one);
-            var blocker = new GameObject("BlacksiteDoorNavigation"); blocker.transform.SetParent(transform, false);
-            blocker.transform.localPosition = new Vector3(0, 2f, 8.9f);
-            _doorObstacle = blocker.AddComponent<NavMeshObstacle>(); _doorObstacle.shape = NavMeshObstacleShape.Box;
-            _doorObstacle.size = new Vector3(4.5f, 4.1f, .45f); _doorObstacle.carving = true;
-            // #872: fixed walls, the porch sides and one box per railing collider (the front railing
-            // remnants), so moon navmesh under the deck plate cannot route agents into the rails.
-            var blockerNotes = BlacksiteDiagnostics.Enabled ? new List<string>() : null;
-            foreach (var spec in BlacksiteHullBlockers.Specs(transform, closet, blockerNotes))
+            _thrusterAudio = GetComponentsInChildren<AudioSource>(true).Where(a => a.name.Contains(ThrusterSourceName)).ToArray();
+            MoonContractTimingScope.Record("Ship.OnNetworkSpawn.Lookups", lookupStart);
+            // The hull's local furniture follows one stage per frame (AdvanceSpawnSetup).
+            _spawnSetupStage = 0;
+            ApplyBoarding();
+            // A late joiner spawns a hull already Offsite (or past the climb) hidden, before its first frame.
+            // The hull stays hidden until the ship's materials are warmed (TickShipPrewarm).
+            _awaitingShipPrewarm = !BlacksiteRuntimePrewarm.ShipMaterialsReady;
+            ApplyHullPresentation();
+        }
+
+        // OnNetworkSpawn keeps the lookups every replicated-state reader needs; the davit,
+        // audio, controls, ladders and carving obstacles are built here, one stage per Update, on
+        // every peer (a late joiner included). None of it writes replicated state, every Apply* in
+        // Update already reads a part that is not built yet as absent, and the stages finish within
+        // five frames of the spawn - the host's inbound flight only starts at InitializeServer.
+        private const int SpawnSetupStageCount = 5;
+        private int _spawnSetupStage = SpawnSetupStageCount;
+        private Transform _storageCloset;
+        // The ship's own Update runs outside UpdateRuntime's collection, so the stages are measured
+        // here and reported as one Blacksite.Ship.SpawnSetup line once the last ends (they
+        // also join the ship's own slow-Update line as Blacksite.Ship.SpawnSetup.<stage>).
+        private static readonly string[] SpawnSetupStageNames = { "Davit", "Audio", "Controls", "Ladders", "Obstacles" };
+        private static readonly string[] SpawnSetupStepNames =
+        {
+            "Blacksite.Ship.SpawnSetup.Davit", "Blacksite.Ship.SpawnSetup.Audio", "Blacksite.Ship.SpawnSetup.Controls",
+            "Blacksite.Ship.SpawnSetup.Ladders", "Blacksite.Ship.SpawnSetup.Obstacles",
+        };
+        private readonly double[] _spawnSetupMilliseconds = new double[SpawnSetupStageCount];
+
+        private void AdvanceSpawnSetup()
+        {
+            int stage = _spawnSetupStage++;
+            long stageStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            switch (stage)
             {
-                AddHullBlocker(spec.Label, spec.Center, spec.Size);
-                if (!spec.Fixed) BlacksiteDiagnostics.Log("ShipAccess", $"hull blocker {spec.Label}: localCenter={spec.Center}, size={spec.Size}.");
+                case 0:
+                    BlacksiteRappelDavit.Create(transform);
+                    break;
+                case 1:
+                    InitializeAudio();
+                    break;
+                case 2:
+                    {
+                        BindButton("StartButton", 1); BindButton("StopButton", 0);
+                        // The hull's magnet and its lever, a static mesh (the builder strips its
+                        // animator) bound like the door buttons.
+                        var magnet = GetComponentsInChildren<Transform>(true).FirstOrDefault(t => t.name == "GiantCylinderMagnet");
+                        _magnetPoint = magnet != null ? magnet.Find("MagnetPoint") : null;
+                        _magnetLeverTransform = GetComponentsInChildren<Transform>(true).FirstOrDefault(t => t.name == "MagnetLever");
+                        if (_magnetLeverTransform != null)
+                            (_magnetLeverTrigger = BindControl(_magnetLeverTransform, "Magnet lever (off)")).onInteract.AddListener(player => { if (player != null && player.IsOwner) UseMagnetLeverServerRpc(); });
+                        for (int i = 0; i < _lockers.Length; i++) BindInteraction(_lockers[i].transform.Find("Cube") ?? _lockers[i].transform, i + 2, "Open / close storage", Vector3.one);
+                    }
+                    break;
+                case 3:
+                    for (int i = 0; i < BlacksiteLandingGearPolicy.Ladders.Length; i++) BindLadder(i);
+                    break;
+                case 4:
+                    {
+                        var blocker = new GameObject("BlacksiteDoorNavigation"); blocker.transform.SetParent(transform, false);
+                        blocker.transform.localPosition = new Vector3(0, 2f, 8.9f);
+                        _doorObstacle = blocker.AddComponent<NavMeshObstacle>(); _doorObstacle.shape = NavMeshObstacleShape.Box;
+                        _doorObstacle.size = new Vector3(4.5f, 4.1f, .45f); _doorObstacle.carving = true;
+                        // Fixed walls, the porch sides and one box per railing collider (the front railing
+                        // remnants), so moon navmesh under the deck plate cannot route agents into the rails.
+                        var blockerNotes = BlacksiteDiagnostics.Enabled ? new List<string>() : null;
+                        foreach (var spec in BlacksiteHullBlockers.Specs(transform, _storageCloset, blockerNotes))
+                        {
+                            AddHullBlocker(spec.Label, spec.Center, spec.Size);
+                            if (!spec.Fixed) BlacksiteDiagnostics.Log("ShipAccess", $"hull blocker {spec.Label}: localCenter={spec.Center}, size={spec.Size}.");
+                        }
+                        if (blockerNotes != null) foreach (var note in blockerNotes) BlacksiteDiagnostics.Log("ShipAccess", note);
+                        ApplyDoors();
+                    }
+                    break;
             }
-            if (blockerNotes != null) foreach (var note in blockerNotes) BlacksiteDiagnostics.Log("ShipAccess", note);
-            ApplyBoarding(); ApplyDoors();
+
+            _spawnSetupMilliseconds[stage] = ContractRuntimeFrameBudget.ElapsedMilliseconds(stageStart);
+            MoonContractTimingScope.Record(SpawnSetupStepNames[stage], stageStart);
+            if (_spawnSetupStage < SpawnSetupStageCount)
+                return;
+
+            // A stage at or over the slow-pass threshold prints at Warning whatever
+            // Performance Timing Logging says; the switch keeps the every-spawn Info line.
+            bool slow = false;
+            for (int i = 0; i < SpawnSetupStageCount; i++)
+                slow |= _spawnSetupMilliseconds[i] >= MoonEscalationState.SlowPassThresholdMilliseconds;
+            if (!slow && ContractsBootstrap.PerformanceTimingLogging?.Value != true)
+                return;
+
+            var line = new System.Text.StringBuilder("[MoonContracts.Timing] Blacksite.Ship.SpawnSetup");
+            for (int i = 0; i < SpawnSetupStageCount; i++)
+                line.Append(' ').Append(SpawnSetupStageNames[i]).Append('=')
+                    .Append(_spawnSetupMilliseconds[i].ToString("0.00")).Append("ms");
+            if (slow) ContractsBootstrap.Log?.LogWarning(line.ToString());
+            else ContractsBootstrap.Log?.LogInfo(line.ToString());
         }
         private readonly Dictionary<NavMeshObstacle, BlacksiteHullBlockerSpec> _groundCarves = new Dictionary<NavMeshObstacle, BlacksiteHullBlockerSpec>();
         private void AddHullBlocker(string label,Vector3 center,Vector3 size)
@@ -289,23 +368,23 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private void BindButton(string name, int command)
         {
             var t = GetComponentsInChildren<Transform>(true).FirstOrDefault(t => t.name == name);
-            if (t != null) BindInteraction(t, command, command == 1 ? "Open Blacksite ship : [E]" : "Close Blacksite ship : [E]");
+            if (t != null) BindInteraction(t, command, command == 1 ? "Open Blacksite ship" : "Close Blacksite ship");
         }
-        private void BindInteraction(Transform target, int command, string label, Vector3? size = null)
-            => BindControl(target, label, size).onInteract.AddListener(player => { if (player != null && player.IsOwner) UseDoorServerRpc(command); });
-        private static InteractTrigger BindControl(Transform target, string label, Vector3? size = null)
+        private void BindInteraction(Transform target, int command, string verb, Vector3? size = null)
+            => BindControl(target, verb, size).onInteract.AddListener(player => { if (player != null && player.IsOwner) UseDoorServerRpc(command); });
+        private static InteractTrigger BindControl(Transform target, string verb, Vector3? size = null)
         {
             var go = BlacksiteShipPresentation.CreateControlVolume(target, size ?? Vector3.one * .4f).gameObject;
-            var trigger = go.AddComponent<InteractTrigger>(); DefuseInteractor.ConfigureCommonTrigger(trigger, false, .1f);
-            trigger.hoverTip = label;
-            // #1066 U1: the control volume is authored interactable today, so the null disabled tip
-            // was latent rather than live - state it anyway, because a future gate on this button
+            var trigger = go.AddComponent<InteractTrigger>(); InteractTriggerSetup.ConfigureCommonTrigger(trigger, false, .1f);
+            InteractPrompt.Set(trigger, verb);
+            // The control volume is authored interactable, so the null disabled tip
+            // is latent rather than live - state it anyway, because a future gate on this button
             // would reproduce the ladder's LateUpdate NRE.
             trigger.disabledHoverTip = "[ Control locked ]";
             return trigger;
         }
-        // #873: players climb the hull's short ladders through the vanilla ladder trigger when the
-        // bundle carries the anchors the rebuild writes. The shipped bundle predates them: then the
+        // Players climb the hull's short ladders through the vanilla ladder trigger when the
+        // bundle carries the anchors the rebuild writes. Without them the
         // deck sits exactly as high as the crew ship's and players jump aboard the catwalk.
         private void BindLadder(int index)
         {
@@ -315,12 +394,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 throw new System.InvalidOperationException("BlacksiteGeometryV2 ladder anchors missing");
             int layer = LayerMask.NameToLayer("InteractableObject"); volume.gameObject.layer = layer < 0 ? 9 : layer; volume.gameObject.tag = "InteractTrigger";
             var trigger = volume.GetComponent<InteractTrigger>() ?? volume.gameObject.AddComponent<InteractTrigger>();
-            DefuseInteractor.ConfigureCommonTrigger(trigger, false, .1f);
-            trigger.isLadder = true; trigger.interactable = false; _playerLadders[index] = trigger; trigger.hoverTip = "Use ladder : [LMB]";
-            // #1066 U1: ApplyPlayerLadders holds interactable = false for most of a deployment (always
+            InteractTriggerSetup.ConfigureCommonTrigger(trigger, false, .1f);
+            trigger.isLadder = true; trigger.interactable = false; _playerLadders[index] = trigger; InteractPrompt.Set(trigger, "Use ladder");
+            // ApplyPlayerLadders holds interactable = false for most of a deployment (always
             // in mode=hover), and vanilla's hover path reads disabledHoverTip and then calls .Replace
             // on it, so a null here is an NRE out of PlayerControllerB.LateUpdate on every frame the
-            // player looks at a stowed ladder (136x in the 2026-09-15 session).
+            // player looks at a stowed ladder.
             trigger.disabledHoverTip = "[ Ladder stowed ]";
             trigger.bottomOfLadderPosition = bottom; trigger.topOfLadderPosition = top; trigger.ladderPlayerPositionNode = node; trigger.ladderHorizontalPosition = horizontal;
             BlacksiteDiagnostics.Log("ShipAccess", $"ladder {BlacksiteLandingGearPolicy.Ladders[index].Side} bound for players: bottom={bottom.localPosition}, top={top.localPosition}.");
@@ -354,12 +433,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             WriteAccessServer(plan.Access, footToDeck); ApplyBoarding(); _landingPosition = landing; _landingRotation = rotation; _landingAltitude = plan.Access.Altitude; _duration = Mathf.Max(3, seconds); _began = Time.time;
             _extractionStepAt = Time.time;
             _phase.Value = (byte)BlacksiteShipPhase.Inbound; _doorOpen.Value = false; _thrust.Value = 1; FlyCorridorServer(0f);
+            _flightInitialized = true;
         }
+        // The launch initializes the hull a landing step after its spawn, so the server
+        // tick waits for the flight it flies rather than flying an unset corridor.
+        private bool _flightInitialized;
         internal void BeginBoardingServer() { if (IsServer && Phase == BlacksiteShipPhase.Landed) { _phase.Value = (byte)BlacksiteShipPhase.Boarding; _boardAt = Time.time; } }
         internal void EnsureAccessServer() { if (IsServer && IsGrounded && Time.time - _lastDoorUse > 4f) _doorOpen.Value = true; }
         /// <summary>
-        /// #1219 A1: the lift-off, executed for the departure verdict. False when not the server,
-        /// not grounded (Departing included, which is the latch) or boarding is not open. #1293 R2: the
+        /// The lift-off, executed for the departure verdict. False when not the server,
+        /// not grounded (Departing included, which is the latch) or boarding is not open. The
         /// physical veto over the doorway box and the ladder column (<see cref="LiftOffVetoed"/>) is a
         /// fold with no clock: it holds only on terms that end on their own event - a living, controlled
         /// player in a box or on the rope, the FIFO holder, cargo on the cable, and a cart someone is
@@ -369,9 +452,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// </summary>
         internal bool TryBeginDepartureServer(float seconds)
         {
-            if (!IsServer || !IsGrounded || !CargoReadyForDeparture) return false; // not-a-wait: its one caller runs only on a PersonnelClimb departure verdict, where boarding is open; not grounded is the Departing latch
+            if (!IsServer || !IsGrounded || !CargoReadyForDeparture) return false; // its one caller runs only on a PersonnelClimb departure verdict, where boarding is open; not grounded is the Departing latch
             float now = Time.time;
-            if (LiftOffVetoed(out BlacksiteLiftOffHold doorway, out BlacksiteLiftOffHold ladder)) // not-a-wait: every veto term ends on its own event (a player steps out, a crossing or the crate's or hook's trip ends or the ledger's stall answer releases the FIFO holder, an attached cart is let go)
+            if (LiftOffVetoed(out BlacksiteLiftOffHold doorway, out BlacksiteLiftOffHold ladder)) // every veto term ends on its own event (a player steps out, a crossing or the crate's or hook's trip ends or the ledger's stall answer releases the FIFO holder, an attached cart is let go)
             {
                 if (now >= _nextDepartureRefusedLog)
                 {
@@ -382,14 +465,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return false;
             }
             _phase.Value = (byte)BlacksiteShipPhase.Departing; _doorOpen.Value = false;
-            _duration = Mathf.Max(8, seconds); _began = now; ReleaseNavigation();
-            // #1271 S8: the one-shot edge to Departing (not grounded is the latch above).
+            _duration = Mathf.Max(8, seconds); _departureAt = CargoNow; ReleaseNavigation();
+            // Every peer hides the hull from this instant on, where the host's flight reaches the top of the climb.
+            _departureHideAt.Value = _departureAt + _duration * BlacksiteFlightCorridor.DepartureHideFraction;
+            // The one-shot edge to Departing (not grounded is the latch above).
             if (_mission != null) _mission.SquadDirector?.ReportDeparture();
             return true;
         }
-        // #1233 S7: the one flight. Inbound and the recall fly the proven corridor forward (the leg
-        // at its altitude, then straight down the column); the departure and the hover station leave
-        // fly it in reverse (straight up the column first, then the leg), so the hull only ever
+        // The one flight. Inbound and the recall fly the proven corridor forward (the leg
+        // at its altitude, then straight down the column); the hover station leave flies it in
+        // reverse (straight up the column first, then the leg) and a ground departure flies only the climb, ending at its Top where the hull is hidden and despawned, so the hull only ever
         // crosses air the landing search swept. Callers pass the inbound share: 1 - t when leaving.
         private void FlyCorridorServer(float inboundShare)
             => transform.SetPositionAndRotation(BlacksiteFlightCorridor.Point(_landingPosition, _landingRotation, _landingAltitude, inboundShare), _landingRotation);
@@ -397,50 +482,87 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (!IsSpawned) return;
             using var hitch = BlacksiteHitchTracer.Scope(BlacksiteHitchScope.ShipUpdate);
-            ApplyBoarding(); ApplyAudio(); ApplyDoors(); ApplyMagnetLever(); ApplyThrusters(); ApplyPlayerLadders(); ApplyCableHook();
-            if (!IsServer) return;
-            TickRendezvousServer();
+            // A slow frame of this Update names its sub-steps (MoonEscalationState.UpdateTiming).
+            using var timing = new MoonEscalationState.UpdateTiming("BlacksiteShipController.Update");
+            // Every step of this Update is named, so a slow frame cannot print an empty
+            // line.
+            // Every peer finishes an unfinished ship shader warm-up here, before this frame's presentation and whatever the spawn setup stage is.
+            if (_awaitingShipPrewarm)
+                using (new MoonContractTimingScope("Blacksite.Ship.SpawnSetup.Prewarm")) TickShipPrewarm();
+            if (_spawnSetupStage < SpawnSetupStageCount)
+                using (new MoonContractTimingScope("Blacksite.Ship.SpawnSetup")) AdvanceSpawnSetup();
+            using (new MoonContractTimingScope("Blacksite.Ship.Boarding")) ApplyBoarding();
+            using (new MoonContractTimingScope("Blacksite.Ship.Presentation")) ApplyHullPresentation();
+            using (new MoonContractTimingScope("Blacksite.Ship.Audio")) ApplyAudio();
+            using (new MoonContractTimingScope("Blacksite.Ship.Doors")) ApplyDoors();
+            using (new MoonContractTimingScope("Blacksite.Ship.MagnetLever")) ApplyMagnetLever();
+            using (new MoonContractTimingScope("Blacksite.Ship.Thrusters")) ApplyThrusters();
+            using (new MoonContractTimingScope("Blacksite.Ship.PlayerLadders")) ApplyPlayerLadders();
+            using (new MoonContractTimingScope("Blacksite.Ship.CableHook")) ApplyCableHook();
+            if (!IsServer || !_flightInitialized) return;
+            using (new MoonContractTimingScope("Blacksite.Ship.Rendezvous")) TickRendezvousServer();
             if (Phase == BlacksiteShipPhase.Inbound || Phase == BlacksiteShipPhase.Returning)
             {
-                // #874 Q4: only a hover ship is ever recalled (a ground ship stays landed), and it
-                // stops fourteen metres over the rope foot, so the recall lands on nothing and the
-                // 23 September touchdown hold for a returning ground hull is gone with it.
+                // Only a hover ship is ever recalled (a ground ship stays landed), and it
+                // stops fourteen metres over the rope foot, so the recall lands on nothing.
                 float t = Mathf.Clamp01((Time.time - _began) / _duration);
-                FlyCorridorServer(t);
-                // #874 (2026-09-23): the recalled hover ship picks up the crate it parked on the way
+                using (new MoonContractTimingScope("Blacksite.Ship.Corridor")) FlyCorridorServer(t);
+                // The recalled hover ship picks up the crate it parked on the way
                 // out, in the same statement that makes it Landed, so no member can be admitted to
                 // the rope between the two and climb ahead of the lift.
-                // #874 Q11 (F11): arrival starts the deck bake and holds this pose, still Inbound or
+                // Arrival starts the deck bake and holds this pose, still Inbound or
                 // Returning, until the bake completes; only then is the hull Landed. Deployment,
                 // the access seal, passage and ladder admission, the rehook and the hull carving
                 // all key on IsGrounded, so none of them ever sees a hull without its deck.
                 if (_deckBake == BlacksiteDeckBake.Baking && (_navigationBuild == null || _navigationBuild.isDone))
                     _deckBake = BlacksiteDeckBake.Ready;
                 var touchdown = BlacksiteTouchdownPolicy.Arrival(t >= 1, _deckBake);
-                if (touchdown == BlacksiteTouchdownStep.BeginBake) BeginNavigationBuild();
+                if (touchdown == BlacksiteTouchdownStep.BeginBake)
+                {
+                    using (new MoonContractTimingScope("Blacksite.Touchdown.BeginBake")) BeginNavigationBuild();
+                }
                 else if (BlacksiteTouchdownPolicy.Grounds(touchdown))
                 {
-                    // #1219 C3: a recalled hull proves its passage again; the first Inbound landing
+                    using var groundTiming = new MoonContractTimingScope("Blacksite.Touchdown.Ground");
+                    // A recalled hull proves its passage again; the first Inbound landing
                     // publishes the sealed plan (SealAccessServer) before the escalation releases the squad.
                     bool relanding = Phase == BlacksiteShipPhase.Returning;
-                    _phase.Value = (byte)BlacksiteShipPhase.Landed; _thrust.Value = IsHovering ? .35f : 0f; _doorOpen.Value = true; FinishNavigation(); _landedAt = Time.time;
-                    if (relanding) ProveRelandingServer();
-                    RehookParkedCargoServer();
+                    using (new MoonContractTimingScope("Blacksite.Touchdown.State"))
+                    {
+                        _phase.Value = (byte)BlacksiteShipPhase.Landed; _thrust.Value = IsHovering ? .35f : 0f; _doorOpen.Value = true;
+                    }
+                    using (new MoonContractTimingScope("Blacksite.Touchdown.FinishNavigation")) FinishNavigation();
+                    _landedAt = Time.time;
+                    if (relanding)
+                        using (new MoonContractTimingScope("Blacksite.Touchdown.ProveRelanding")) ProveRelandingServer();
+                    using (new MoonContractTimingScope("Blacksite.Touchdown.RehookCargo"))
+                        RehookParkedCargoServer();
                 }
             }
             else if (Phase == BlacksiteShipPhase.Landed && !_deploymentNotified && Time.time - _landedAt >= 1.5f)
             {
-                _deploymentNotified = true; MoonEscalationState.NotifyBlacksiteShipLanded(this, _landingPosition, _landingRotation);
+                _deploymentNotified = true;
+                using (new MoonContractTimingScope("Blacksite.Ship.NotifyLanded"))
+                    MoonEscalationState.NotifyBlacksiteShipLanded(this, _landingPosition, _landingRotation);
             }
             else if (Phase == BlacksiteShipPhase.Departing)
             {
-                float t = Mathf.Clamp01((Time.time - _began) / _duration); _thrust.Value = Mathf.Clamp01(t * 5);
-                if (t > .2f) FlyCorridorServer(1f - (t - .2f) / .8f);
-                if (t >= 1) { EnterExtractionStepServer(BlacksiteExtractionStep.Departed); _phase.Value = (byte)BlacksiteShipPhase.Departed; MoonEscalationState.NotifyBlacksiteShipDeparted(this); }
+                // On the server clock _departureHideAt is stamped on, so the host's climb and every peer's hide agree.
+                float t = Mathf.Clamp01((float)(CargoNow - _departureAt) / _duration); _thrust.Value = Mathf.Clamp01(t * 5);
+                if (t > BlacksiteFlightCorridor.DepartureSpool)
+                    using (new MoonContractTimingScope("Blacksite.Ship.Departure.Corridor")) FlyCorridorServer(BlacksiteFlightCorridor.DepartureShare(t));
+                // The hull is gone at the top of the climb on every peer, so the departure completes there and never flies the leg.
+                if (BlacksiteFlightCorridor.DepartureDone(t))
+                {
+                    // Each piece of the departure frame is named, so a slow frame says which one it was.
+                    using (new MoonContractTimingScope("Blacksite.Ship.Departure.ExtractionStep")) EnterExtractionStepServer(BlacksiteExtractionStep.Departed);
+                    using (new MoonContractTimingScope("Blacksite.Ship.Departure.Phase")) _phase.Value = (byte)BlacksiteShipPhase.Departed;
+                    using (new MoonContractTimingScope("Blacksite.Ship.Departure.Notify")) MoonEscalationState.NotifyBlacksiteShipDeparted(this);
+                }
             }
         }
         /// <summary>
-        /// #1219 A1: the ShipReady wait's fallback on the hull. A recalled ship whose return flight
+        /// The ShipReady wait's fallback on the hull. A recalled ship whose return flight
         /// is over but whose deck bake has not reported done is still holding in the air at the
         /// landing bound; the bake is declared Ready so it grounds on the next frame. Every other
         /// state is left alone (the sequence simply goes on).
@@ -462,7 +584,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 var cabin = new Bounds(_cargoBounds.transform.localPosition + _cargoBounds.center, _cargoBounds.size);
                 if (cabin.Contains(relative)) player.transform.position = transform.TransformPoint(relative);
             }
-            // #874 (2026-09-20): the passengers ride the hull in the same place and for the same
+            // The passengers ride the hull in the same place and for the same
             // reason the local player does - one frame-accurate write after the hull has moved -
             // and on EVERY peer, because a damped chase of a departing hull is what leaves a body
             // trailing under the deck. See BlacksiteShipController.Passengers.cs.
@@ -472,34 +594,35 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             ApplyPassengers();
             ApplyHoverVisual();
         }
-        // #1219 A1: the doorway box, shared by the door button (which respects every body) and the
-        // lift-off veto (#1293 R2: which counts only the bodies whose hold ends on its own event).
+        // The doorway box, shared by the door button (which respects every body) and the
+        // lift-off veto (which counts only the bodies whose hold ends on its own event).
         private Vector3 DoorwayProbeCenter => transform.TransformPoint(new Vector3(0, 1.6f, 8.5f));
         private static readonly Vector3 DoorwayProbeHalf = new Vector3(2f, 1.6f, .65f);
         private bool DoorwayOccupied() => Occupied(DoorwayProbeCenter, DoorwayProbeHalf);
 
-        // #1293 R2: the lift-off veto's one fold, over the doorway box and the ladder column.
+        // The lift-off veto's one fold, over the doorway box, the ladder column, and any player inside the cabin (A13-F1).
         private bool LiftOffVetoed(out BlacksiteLiftOffHold doorway, out BlacksiteLiftOffHold ladder)
         {
             doorway = LiftOffBodies(DoorwayProbeCenter, DoorwayProbeHalf);
+            if (PlayerAboardShip)
+                doorway |= BlacksiteLiftOffHolds.Of(BlacksiteLiftOffBody.Player, active: true);
             ladder = LadderHold();
             return (doorway | ladder) != BlacksiteLiftOffHold.None;
         }
 
-        // #873: nobody on the ladder column when the ship lifts off.
-        // #987: the hover column is BOUNDED. Before this it was one box
-        // |top.y - mount.y| * .5 + 1 half-height tall - a formula written for a six-metre ground
-        // ladder. On the 2026-09-12 fourteen-metre rappel that made a 1.6 x 15.97 x 1.6 m shaft
+        // Nobody on the ladder column when the ship lifts off. The hover column is BOUNDED: one box
+        // |top.y - mount.y| * .5 + 1 half-height tall is a formula for a six-metre ground
+        // ladder, and on the fourteen-metre rappel it would make a 1.6 x 15.97 x 1.6 m shaft
         // that ran from a metre over the moon floor up THROUGH the ship's own bow and three metres
-        // out of the top of it, and the 32-slot query inside it saturated on the ship's own deck
-        // plate, lip, hull and rails, which the old Occupied() read as "occupied". The rope itself
+        // out of the top of it, and the 32-slot query inside it would saturate on the ship's own deck
+        // plate, lip, hull and rails, which Occupied() would read as "occupied". The rope itself
         // is already owned by the two authoritative tests above (the ship FIFO for soldiers,
         // RappelUsedByPlayer for a climbing player), so the box only has to cover the two places a
         // body can stand that neither of those sees: the rope foot and the deck lip. Each is one
         // swept body column tall (BlacksiteWorldLadderColumn.BodyColumnMetres, 1.96 m), which is
         // the same height every other Blacksite occupancy probe uses for a standing body.
         //
-        // #874 (2026-09-23): the probe answers WHICH terms held, not whether any did, so the
+        // The probe answers WHICH terms held, not whether any did, so the
         // refusal line names them without probing twice. The cache's term is the rope only: a
         // crate standing on the moon, hooked or parked, is not a rope occupant.
         private BlacksiteLiftOffHold LadderHold()
@@ -508,7 +631,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             Vector3 mount = LadderMountPosition, top = LadderTopPosition;
             if (IsHovering)
             {
-                // #874 Q4: the cable hook carrying cargo is the rope's too.
+                // The cable hook carrying cargo is the rope's too.
                 var hold = BlacksiteLiftOffHolds.Rope(Ladder.HasOccupant(Time.time), RappelUsedByPlayer, CargoUsesCable || HookBusy);
                 float body = BlacksiteWorldLadderColumn.BodyColumnMetres;
                 var column = new Vector3(.8f, body * .5f, .8f);
@@ -519,7 +642,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return LiftOffBodies((mount + top) * .5f + Vector3.up, new Vector3(.8f, Mathf.Abs(top.y - mount.y) * .5f + 1f, .8f));
         }
 
-        // #1293 R2 (A1d): the lift-off's body probe. Each body in the box is classified and folded by
+        // The lift-off's body probe. Each body in the box is classified and folded by
         // BlacksiteLiftOffHolds.Of: a living, controlled player and a cart someone is attached to hold
         // it; a dead or uncontrolled player, an unattached cart, an enemy and any Blacksite member do
         // not, because nothing of ours would ever end them (a member is stranded by the time the
@@ -546,10 +669,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             return hold;
         }
 
-        // #987: the buffer cap is a query limit, never a verdict. The probe boxes sit ON the ship,
+        // The buffer cap is a query limit, never a verdict. The probe boxes sit ON the ship,
         // so the ship's own colliders are most of what any of them can see, and answering
-        // "occupied" on a full buffer made the departure decision a function of the hull's collider
-        // count. Own children and body capsules are filtered as they always were; a saturated query
+        // "occupied" on a full buffer would make the departure decision a function of the hull's collider
+        // count. Own children and body capsules are filtered; a saturated query
         // grows the shared buffer and asks again, up to MaxOccupantProbe slots, so the answer is
         // decided by what is actually in the box. If even the grown buffer saturates - 256 colliders
         // inside a box that is at most 4 x 3.2 x 1.3 m - the filtered scan's verdict stands, because
@@ -565,7 +688,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
         }
 
-        // #874 S2.2: the body capsule is player separation, not an occupant; the ship's own children
+        // The body capsule is player separation, not an occupant; the ship's own children
         // are the hull; registered passengers are aboard, not crossing the boarding lane.
         private bool ForeignBody(Collider c)
             => c != null && !c.transform.IsChildOf(transform) && !BlacksiteBodyCollision.IsBody(c) && !IsPassengerCollider(c);
@@ -584,7 +707,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
             return false;
         }
-        // #987 / #1219 A1: a live player standing ON the ship is the hover station rule's
+        // A live player standing ON the ship is the hover station rule's
         // PlayerAboard veto, the one risk of leaving station that the rope vetoes do not cover (the
         // doorway and ladder probes belong to the lift-off, TryBeginDepartureServer). The volume is
         // every place a body can stand on the hull, not just the cabin:
@@ -609,24 +732,106 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return false;
             }
         }
+        // ApplyDoors runs every Update on every peer. It computes each desired value every call but writes a
+        // component only when the value differs from the one it last wrote (-1 = unknown, so the first call after spawn,
+        // a late joiner's included, writes every state once). Nothing else writes these components, so only a changed
+        // replicated value, a recreated component or a re-initialised Animator needs a rewrite; the cache is dropped for
+        // each of those (identity checks below, the Animator.isInitialized edge, InvalidateDoorWrites).
+        private const sbyte WriteUnknown = -1;
+        private static readonly int OpenInOrbitHash = Animator.StringToHash("OpenInOrbit");
+        private static readonly int ClosedHash = Animator.StringToHash("Closed");
+        private struct LockerWrite { public int OpenHash; public sbyte HasOpen, Written; }
+        private readonly List<sbyte> _hullObstacleWritten = new List<sbyte>();
+        private NavMeshObstacle _doorObstacleWrittenFor;
+        private sbyte _doorObstacleWritten = WriteUnknown;
+        private Animator _doorAnimatorWrittenFor;
+        private sbyte _doorOrbitWritten = WriteUnknown, _doorClosedWritten = WriteUnknown;
+        private Animator[] _lockersWrittenFor;
+        private LockerWrite[] _lockerWrites;
+        // Every cache entry back to unknown: the next ApplyDoors rewrites every obstacle and Animator bool.
+        private void InvalidateDoorWrites()
+        {
+            for (int i = 0; i < _hullObstacleWritten.Count; i++) _hullObstacleWritten[i] = WriteUnknown;
+            _doorObstacleWritten = WriteUnknown;
+            InvalidateAnimatorWrites();
+        }
+        // The door and locker bool cache only: an Animator that was deactivated or rebound loses its parameters.
+        private void InvalidateAnimatorWrites()
+        {
+            _doorOrbitWritten = _doorClosedWritten = WriteUnknown;
+            if (_lockerWrites != null) for (int i = 0; i < _lockerWrites.Length; i++) _lockerWrites[i].Written = WriteUnknown;
+        }
         private void ApplyDoors()
         {
             if(_visualDoorOpen!=DoorsOpen){_visualDoorOpen=DoorsOpen;_doorChangedAt=Time.time;}
-            foreach(var hull in _hullObstacles)if(hull!=null)
+            using (new MoonContractTimingScope("Blacksite.Ship.Doors.Hull"))
             {
-                bool active=IsGrounded && !IsHovering;
-                if(active && !hull.enabled && _groundCarves.TryGetValue(hull,out var spec)) BlacksiteHullBlockers.ConfigureGroundObstacle(transform,hull,spec);
-                hull.enabled=active;
+                sbyte active = IsGrounded && !IsHovering ? (sbyte)1 : (sbyte)0;
+                while (_hullObstacleWritten.Count < _hullObstacles.Count) _hullObstacleWritten.Add(WriteUnknown);
+                for (int i = 0; i < _hullObstacles.Count; i++)
+                {
+                    var hull = _hullObstacles[i];
+                    if (hull == null || _hullObstacleWritten[i] == active) continue;
+                    if (active == 1 && _groundCarves.TryGetValue(hull, out var spec)) BlacksiteHullBlockers.ConfigureGroundObstacle(transform, hull, spec);
+                    hull.enabled = active == 1;
+                    _hullObstacleWritten[i] = active;
+                }
             }
-            if (_doorObstacle != null) _doorObstacle.enabled = IsGrounded && (!DoorsOpen || Time.time-_doorChangedAt<1f);
-            if (_door != null) { _door.SetBool("OpenInOrbit", false); _door.SetBool("Closed", !_doorOpen.Value); }
-            if (_lockers == null) return;
-            for (int i = 0; i < _lockers.Length; i++) foreach (var p in _lockers[i].parameters)
-                if (p.type == AnimatorControllerParameterType.Bool && p.name == "Open") _lockers[i].SetBool(p.nameHash, (_lockerDoors.Value & (1 << i)) != 0);
+            using (new MoonContractTimingScope("Blacksite.Ship.Doors.DoorObstacle"))
+            {
+                if (!ReferenceEquals(_doorObstacle, _doorObstacleWrittenFor)) { _doorObstacleWrittenFor = _doorObstacle; _doorObstacleWritten = WriteUnknown; }
+                if (_doorObstacle != null)
+                {
+                    sbyte block = IsGrounded && (!DoorsOpen || Time.time-_doorChangedAt<1f) ? (sbyte)1 : (sbyte)0;
+                    if (_doorObstacleWritten != block) { _doorObstacle.enabled = block == 1; _doorObstacleWritten = block; }
+                }
+            }
+            using (new MoonContractTimingScope("Blacksite.Ship.Doors.DoorAnimator"))
+            {
+                if (!ReferenceEquals(_door, _doorAnimatorWrittenFor)) { _doorAnimatorWrittenFor = _door; _doorOrbitWritten = _doorClosedWritten = WriteUnknown; }
+                if (_door != null)
+                {
+                    // An Animator that is not initialised (deactivated, or its controller not built yet) keeps no parameters:
+                    // write through without remembering, so the first call after it initialises writes both again.
+                    if (!_door.isInitialized) _doorOrbitWritten = _doorClosedWritten = WriteUnknown;
+                    sbyte closed = _doorOpen.Value ? (sbyte)0 : (sbyte)1;
+                    if (_doorOrbitWritten != 0) { _door.SetBool(OpenInOrbitHash, false); _doorOrbitWritten = _door.isInitialized ? (sbyte)0 : WriteUnknown; }
+                    if (_doorClosedWritten != closed) { _door.SetBool(ClosedHash, closed == 1); _doorClosedWritten = _door.isInitialized ? closed : WriteUnknown; }
+                }
+            }
+            using (new MoonContractTimingScope("Blacksite.Ship.Doors.Lockers"))
+            {
+                var lockers = _lockers;
+                if (lockers == null) return;
+                if (!ReferenceEquals(lockers, _lockersWrittenFor))
+                {
+                    _lockersWrittenFor = lockers; _lockerWrites = new LockerWrite[lockers.Length];
+                    for (int i = 0; i < _lockerWrites.Length; i++) _lockerWrites[i] = new LockerWrite { HasOpen = WriteUnknown, Written = WriteUnknown };
+                }
+                for (int i = 0; i < lockers.Length; i++)
+                {
+                    var locker = lockers[i];
+                    if (locker == null) continue;
+                    ref LockerWrite write = ref _lockerWrites[i];
+                    // Animator.parameters is empty until the controller is built: nothing to write, and nothing resolved, yet.
+                    if (!locker.isInitialized) { write.Written = WriteUnknown; continue; }
+                    if (write.HasOpen == WriteUnknown)
+                    {
+                        write.HasOpen = 0;
+                        foreach (var p in locker.parameters)
+                            if (p.type == AnimatorControllerParameterType.Bool && p.name == "Open") { write.HasOpen = 1; write.OpenHash = p.nameHash; break; }
+                    }
+                    if (write.HasOpen == 0) continue;
+                    sbyte open = (_lockerDoors.Value & (1 << i)) != 0 ? (sbyte)1 : (sbyte)0;
+                    if (write.Written == open) continue;
+                    locker.SetBool(write.OpenHash, open == 1);
+                    write.Written = open;
+                }
+            }
         }
         private void ApplyThrusters()
         {
-            if (_flames == null) return; bool active = _thrust.Value > .01f;
+            if (_flames == null) return; bool active = _thrust.Value > .01f && !_hullHidden;
             foreach (var flame in _flames)
             {
                 for (var parent = flame.transform.parent; parent != null && parent != transform; parent = parent.parent) parent.gameObject.SetActive(true); flame.gameObject.SetActive(active); if (active && GameNetworkManager.Instance?.localPlayerController?.gameplayCamera != null)
@@ -637,6 +842,60 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             foreach (var l in _thrusterLights) l.enabled = active;
             foreach (var a in _thrusterAudio) { a.enabled = true; a.loop = true; a.volume = _thrust.Value * .65f; if (active && !a.isPlaying) a.Play(); else if (!active && a.isPlaying) a.Stop(); }
         }
+        // The hull is gone from the top of a ground departure's climb (every peer, from the replicated
+        // hide instant; the host despawns it at the same point) and while a hover hull waits Offsite at Entry. It is read
+        // from the replicated phase every frame and on spawn, so a late joiner and every phase change get it, not only a
+        // transition edge. Rendering is forced off rather than disabled: Renderer.enabled stays whatever its owner made it
+        // (the hover pass rewrites its sources and copies every frame), and the recall gives back exactly the renderers,
+        // lights, particle systems and looping sources this pass turned off - nothing that was already off. A child built
+        // while hidden (the davit a late joiner's spawn setup adds, the rope) changes the hierarchy count and is hidden then.
+        // Colliders stay: the departing hull is despawned on the frame it is hidden, and the offsite one is 185 m out at
+        // the proven altitude, in air the corridor sweep cleared, still holding the rack and a retained crate.
+        // Internal for what rides the hull without being its child - the manifest's Loaded cargo
+        // (BlacksiteObjectiveManifestController.LateUpdateReplica) and a crate on its deck stand or rope
+        // (ShadowRaidCargoCrate) - so each reads this rule from the same replicated state on every peer, never
+        // _hullHidden (the applied answer, which lags until this hull's own Update has run).
+        internal bool HullHidden => Phase == BlacksiteShipPhase.Offsite || Phase == BlacksiteShipPhase.Departed
+            || (Phase == BlacksiteShipPhase.Departing && _departureHideAt.Value > 0 && CargoNow >= _departureHideAt.Value);
+        private bool _hullHidden;
+        private int _hiddenHierarchy;
+        private readonly List<Renderer> _hullRenderers = new List<Renderer>(), _renderersOff = new List<Renderer>();
+        private readonly List<Light> _hullLights = new List<Light>(), _lightsOff = new List<Light>();
+        private readonly List<ParticleSystem> _hullParticles = new List<ParticleSystem>(), _particlesOff = new List<ParticleSystem>();
+        private readonly List<AudioSource> _hullAudio = new List<AudioSource>(), _loopsOff = new List<AudioSource>();
+        // True from spawn until BlacksiteRuntimePrewarm.ShipMaterialsReady; the ship's own Update finishes the warm-up it was spawned ahead of.
+        private bool _awaitingShipPrewarm;
+        private void TickShipPrewarm()
+        {
+            if (!_awaitingShipPrewarm) return;
+            BlacksiteRuntimePrewarm.AdvanceShipMaterialsForSpawn();
+            _awaitingShipPrewarm = !BlacksiteRuntimePrewarm.ShipMaterialsReady;
+        }
+        private void ApplyHullPresentation()
+        {
+            // While the ship's shader warm-up is unfinished the hull is hidden exactly as an Offsite hull is (presentation only; HullHidden is untouched).
+            bool hide = HullHidden || _awaitingShipPrewarm;
+            if (hide == _hullHidden && (!hide || transform.hierarchyCount == _hiddenHierarchy)) return;
+            _hullHidden = hide;
+            if (!hide)
+            {
+                foreach (var r in _renderersOff) if (r != null) r.forceRenderingOff = false;
+                foreach (var l in _lightsOff) if (l != null) l.enabled = true;
+                foreach (var p in _particlesOff) if (p != null) p.Play(false);
+                foreach (var a in _loopsOff) if (a != null) a.Play();
+                _renderersOff.Clear(); _lightsOff.Clear(); _particlesOff.Clear(); _loopsOff.Clear();
+                return;
+            }
+            _hiddenHierarchy = transform.hierarchyCount;
+            GetComponentsInChildren<Renderer>(true, _hullRenderers);
+            foreach (var r in _hullRenderers) if (!r.forceRenderingOff) { r.forceRenderingOff = true; _renderersOff.Add(r); }
+            GetComponentsInChildren<Light>(true, _hullLights);
+            foreach (var l in _hullLights) if (l.enabled) { l.enabled = false; _lightsOff.Add(l); }
+            GetComponentsInChildren<ParticleSystem>(true, _hullParticles);
+            foreach (var p in _hullParticles) if (p.isPlaying) { p.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear); _particlesOff.Add(p); }
+            GetComponentsInChildren<AudioSource>(true, _hullAudio);
+            foreach (var a in _hullAudio) { if (a.isPlaying && a.loop) _loopsOff.Add(a); a.Stop(); }
+        }
         private void InitializeAudio()
         {
             // Sources cloned from the scene may be disabled or depend on the crew-ship scripts.
@@ -645,6 +904,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _flightAudio.playOnAwake = false; _flightAudio.spatialBlend = 1f;
             _flightAudio.minDistance = 15f; _flightAudio.maxDistance = 180f;
             _flightAudio.rolloffMode = AudioRolloffMode.Linear;
+            // B6-F22: give the Blacksite transport a heavier, low-passed military dropship timbre
+            // distinct from the crew's autopilot ship.
+            AudioLowPassFilter flightFilter = gameObject.AddComponent<AudioLowPassFilter>();
+            flightFilter.cutoffFrequency = 3600f;
             _doorAudio = gameObject.AddComponent<AudioSource>();
             _doorAudio.playOnAwake = false; _doorAudio.spatialBlend = 1f;
             _doorAudio.minDistance = 3f; _doorAudio.maxDistance = 35f;
@@ -655,13 +918,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _doorOpenClip = round.openingHangarDoorAudio;
             }
             var sources = GetComponentsInChildren<AudioSource>(true);
-            _landClip = sources.FirstOrDefault(a => a.name.Contains("LandingTurbulence") && a.clip != null)?.clip;
-            // #943 S11 U5: the Resources.FindObjectsOfTypeAll<AudioClip>() name scan is gone. It
-            // swept every loaded asset in the process, so on a modded profile the ship door's clip
-            // was whichever bundle happened to load first. Vanilla itself has exactly one hangar
-            // door clip and plays it in both directions (StartOfRound.PlayerLoadedShipDoorAnimation
+            _landClip = sources.FirstOrDefault(a => a.name.Contains(LandingTurbulenceSourceName) && a.clip != null)?.clip;
+            // The ship door's clip is the serialized field, not a name scan of every loaded asset,
+            // which on a modded profile would find whichever bundle's clip loaded first. Vanilla itself
+            // has exactly one hangar door clip and plays it in both directions
+            // (StartOfRound.PlayerLoadedShipDoorAnimation
             // -> shipDoorAudioSource.PlayOneShot(openingHangarDoorAudio, 1f)), so the serialized
-            // field is the whole answer for the ship door, and the lockers no longer borrow it.
+            // field is the whole answer for the ship door; the lockers do not borrow it.
             _doorCloseClip = _doorOpenClip;
             TryResolveLockerClips(out _lockerOpenClips, out _lockerCloseClips);
             _lockerPropagation.Clear();
@@ -677,8 +940,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 a.maxDistance = a.name.Contains("Ambient") ? 140f : 35f;
                 a.rolloffMode = AudioRolloffMode.Linear; a.playOnAwake = false;
             }
+            // The loop above activates every ancestor of a thruster source; an Animator under one that was inactive starts afresh.
+            InvalidateAnimatorWrites();
         }
-        // #943 S11 U5: the storage lockers are cabinets, not the hangar door.
+        // The storage lockers are cabinets, not the hangar door.
         //
         // minDistance 1.00 m: the closet's own carve box is 1.1 m wide (BlacksiteHullBlockers
         // "Closet"), so 0.55 m is its half width; plus a soldier/player agent radius (0.45 m, the
@@ -742,9 +1007,24 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (close == null || close.Length == 0) close = open;
             return open != null && open.Length > 0;
         }
+        internal const string LandingTurbulenceSourceName = "LandingTurbulence", ThrusterSourceName = "Thruster";
+        /// <summary>The vanilla clips this ship's audio plays: the borrowed ship cues and the crew closet's locker clips. Entries may repeat.</summary>
+        internal static void CollectVanillaAudioClips(List<AudioClip> into)
+        {
+            var round = StartOfRound.Instance;
+            if (round != null) { into.Add(round.shipArriveSFX); into.Add(round.shipDepartSFX); into.Add(round.openingHangarDoorAudio); }
+            if (TryResolveLockerClips(out var open, out var close)) { into.AddRange(open); into.AddRange(close); }
+        }
+        /// <summary>The hull's own landing and thruster clips, which only the ship bundle carries.</summary>
+        internal static void CollectHullAudioClips(GameObject hull, List<AudioClip> into)
+        {
+            foreach (var source in hull.GetComponentsInChildren<AudioSource>(true))
+                if (source.clip != null && (source.name.Contains(LandingTurbulenceSourceName) || source.name.Contains(ThrusterSourceName))) into.Add(source.clip);
+        }
         private void ApplyAudio()
         {
-            for (int i = 0; i < _lockerPropagation.Count; i++) _lockerPropagation[i]?.Tick();
+            using (new MoonContractTimingScope("Blacksite.Ship.Audio.Lockers"))
+                for (int i = 0; i < _lockerPropagation.Count; i++) _lockerPropagation[i]?.Tick();
             if (_flightAudio == null) return;
             if (!_audioInitialized || _audiblePhase != Phase)
             {
@@ -752,28 +1032,38 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 AudioClip clip = Phase == BlacksiteShipPhase.Inbound ? _arriveClip
                     : Phase == BlacksiteShipPhase.Departing ? _departClip
                     : Phase == BlacksiteShipPhase.Landed && _audioInitialized && !IsHovering ? _landClip : null;
-                if (clip != null) _flightAudio.PlayOneShot(clip, .8f);
+                if (clip != null)
+                {
+                    _flightAudio.pitch = Phase == BlacksiteShipPhase.Inbound ? 0.78f
+                        : Phase == BlacksiteShipPhase.Departing ? 0.82f
+                        : 0.92f;
+                    using (new MoonContractTimingScope("Blacksite.Ship.Audio.Flight")) _flightAudio.PlayOneShot(clip, .8f);
+                }
                 _audiblePhase = Phase;
             }
             if (_audioInitialized && _visualDoorOpen != DoorsOpen)
             {
                 var clip = DoorsOpen ? _doorOpenClip : _doorCloseClip;
-                if (clip != null) _doorAudio.PlayOneShot(clip, .7f);
+                if (clip != null)
+                    using (new MoonContractTimingScope("Blacksite.Ship.Audio.Door")) _doorAudio.PlayOneShot(clip, .7f);
             }
-            // #943 S11 U5: one cue per changed locker, at that locker, open and close told apart.
+            // One cue per changed locker, at that locker, open and close told apart.
             if (_audioInitialized && _audibleLockers != _lockerDoors.Value && _lockerAudio != null)
             {
-                int changed = _audibleLockers ^ _lockerDoors.Value;
-                for (int i = 0; i < _lockerAudio.Length; i++)
+                using (new MoonContractTimingScope("Blacksite.Ship.Audio.LockerCues"))
                 {
-                    if ((changed & (1 << i)) == 0) continue;
-                    bool opening = (_lockerDoors.Value & (1 << i)) != 0;
-                    var clips = opening ? _lockerOpenClips : _lockerCloseClips;
-                    var source = _lockerAudio[i];
-                    if (source == null || clips == null || clips.Length == 0) continue;
-                    // Vanilla picks a random clip out of the same array rather than pitching one.
-                    var clip = clips[UnityEngine.Random.Range(0, clips.Length)];
-                    if (clip != null) source.PlayOneShot(clip, LockerCueVolume);
+                    int changed = _audibleLockers ^ _lockerDoors.Value;
+                    for (int i = 0; i < _lockerAudio.Length; i++)
+                    {
+                        if ((changed & (1 << i)) == 0) continue;
+                        bool opening = (_lockerDoors.Value & (1 << i)) != 0;
+                        var clips = opening ? _lockerOpenClips : _lockerCloseClips;
+                        var source = _lockerAudio[i];
+                        if (source == null || clips == null || clips.Length == 0) continue;
+                        // Vanilla picks a random clip out of the same array rather than pitching one.
+                        var clip = clips[UnityEngine.Random.Range(0, clips.Length)];
+                        if (clip != null) source.PlayOneShot(clip, LockerCueVolume);
+                    }
                 }
             }
             _audibleLockers = _lockerDoors.Value; _audioInitialized = true;
@@ -789,8 +1079,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             using var hitch = BlacksiteHitchTracer.Scope(BlacksiteHitchScope.TouchdownNavigation);
             _navigationBuild = null;
-            _navigation = NavMesh.AddNavMeshData(_navigationData);
-            ConnectAccessLinks(HasLadder);
+            using (new MoonContractTimingScope("Blacksite.Touchdown.NavMeshAdd"))
+                _navigation = NavMesh.AddNavMeshData(_navigationData);
+            using (new MoonContractTimingScope("Blacksite.Touchdown.ConnectLinks"))
+                ConnectAccessLinks(HasLadder);
             ContractsBootstrap.Log?.LogInfo($"[MoonContracts.Blacksite] Independent ship navigation added after a {Time.time - _bakeBegan:0.00}s bake; moon access links={_links.Count} (drop={(_links.Count > 0 ? 1 : 0)}, ladders={(_ladderLinked ? 1 : 0)}), boarding={BoardingPosition}; crew navmesh retained.");
         }
         // The drop link and, while the ladder is trusted, the ladder link. Re-run when the touchdown
@@ -805,7 +1097,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private void ReleaseNavigation()
         {
             ReleaseLinks();
-            // #874 Q11: a hull despawned mid-bake (round end, abort) cancels the bake before its data goes.
+            // A hull despawned mid-bake (round end, abort) cancels the bake before its data goes.
             if (_navigationBuild != null && !_navigationBuild.isDone && _navigationData != null) NavMeshBuilder.Cancel(_navigationData);
             _navigationBuild = null; _deckBake = BlacksiteDeckBake.None;
             if (_navigation.valid) _navigation.Remove(); if (_navigationData != null) UnityEngine.Object.Destroy(_navigationData); _navigationData = null;
@@ -813,7 +1105,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         public override void OnNetworkDespawn()
         {
             if (IsServer && _cargoMotion.Value == 3 && CargoContainer != null && CargoContainer.NetworkObject.IsSpawned) CargoContainer.NetworkObject.Despawn(true);
-            // #874 (2026-09-20): the hull is going away, so nothing may still be riding it. A
+            // The hull is going away, so nothing may still be riding it. A
             // round that ends mid-escort, an abort and an ordinary post-departure despawn all
             // arrive here, and each of them has to leave a surviving witness standing in the
             // world with his own agent rather than frozen where the ship used to be.

@@ -11,6 +11,12 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         internal const string BundleName = "y4ngz-shadow-raid-surfaces.bundle";
         private static bool _attempted;
         private static AssetBundle _bundle;
+
+        /// <summary>Whether the bundle is loaded now; loads nothing.</summary>
+        internal static bool BundleLoaded => _bundle != null;
+
+        /// <summary>Whether a load has been tried; loads nothing.</summary>
+        internal static bool LoadAttempted => _attempted;
         private static Material _container, _floor, _crate;
         private static GameObject _containerLabel, _crateLabel, _floorWear;
 

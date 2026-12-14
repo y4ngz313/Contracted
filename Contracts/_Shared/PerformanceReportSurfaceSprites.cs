@@ -64,6 +64,90 @@ namespace Y4NGZCompany.Contracts._Shared
                 $"boxFrame={DescribeSprite(_vanillaBoxFrameSprite)} at {_vanillaOutlineSheetPixelsPerUnit:0.00}px/unit (fallback=procedural seeded grain).");
         }
 
+        private static readonly Dictionary<int, Sprite> CarvedBoxBySheet = new Dictionary<int, Sprite>();
+        private static readonly Func<Sprite, Sprite> CarveVanillaBoxOnce = CarveVanillaBoxUncached;
+        private static readonly Dictionary<int, Sprite> WrappedScanlineByTexture = new Dictionary<int, Sprite>();
+        private static readonly Func<Texture2D, Sprite> WrapTextureOnce = TryWrapTexture;
+
+        /// <summary>
+        /// #1433 S14: queues the GPU readbacks a round-end report would otherwise pay - each
+        /// step at most one - through the same caches the report reads, so the report finds
+        /// every one of them already made. Only the readbacks: what the report selects, and
+        /// what it measures from the live layout, it still decides itself at round end.
+        /// Under a colored preset the theme pass shows the report through neutral copies, so
+        /// those copies, and the report art derived from them, are warmed as well.
+        /// </summary>
+        internal static void QueuePrewarmSteps(Transform animatorRoot, Transform cleanupRoot, List<Action> steps)
+        {
+            bool themed = UiTheme.CurrentPreset != HudColorPreset.Default;
+            var queued = new HashSet<int>();
+            if (themed && animatorRoot != null)
+            {
+                // The theme pass's own neutral copies, first: the report art below is derived
+                // from them.
+                Image[] images = animatorRoot.GetComponentsInChildren<Image>(true);
+                for (int i = 0; i < images.Length; i++)
+                {
+                    Image image = images[i];
+                    if (image == null || IsModOwned(image.transform))
+                        continue;
+
+                    Sprite sprite = image.sprite;
+                    if (IsVanillaSprite(sprite)
+                        && PerformanceReportThemeApplicator.ShouldNeutralizeSprite(sprite)
+                        && queued.Add(sprite.GetInstanceID()))
+                    {
+                        steps.Add(() => PerformanceReportThemeMeshEffect.GetNeutralCopy(sprite));
+                    }
+                }
+            }
+
+            if (cleanupRoot == null)
+                return;
+
+            Sprite panel = FindSpriteByName(cleanupRoot, VanillaPanelSpriteName);
+            if (panel != null)
+            {
+                steps.Add(() => TryGetPanelArt(panel, out _));
+                if (themed && IsVanillaSprite(panel))
+                    steps.Add(() => TryGetPanelArt(PerformanceReportThemeMeshEffect.GetNeutralCopy(panel), out _));
+            }
+
+            // The report's own sourcing runs once per process; after that it reads nothing back.
+            if (_primed)
+                return;
+
+            Sprite scanline = FindVanillaScanlineSprite(cleanupRoot);
+            if (scanline != null)
+            {
+                steps.Add(() => Neutralize(scanline));
+                if (themed && IsVanillaSprite(scanline))
+                    steps.Add(() => Neutralize(PerformanceReportThemeMeshEffect.GetNeutralCopy(scanline)));
+            }
+
+            Sprite sheet = FindSpriteByName(cleanupRoot, VanillaBoxSheetSpriteName);
+            if (sheet != null)
+            {
+                steps.Add(() => Neutralize(CarveVanillaBox(sheet)));
+                if (themed && IsVanillaSprite(sheet))
+                {
+                    steps.Add(() =>
+                    {
+                        Sprite neutralSheet = PerformanceReportThemeMeshEffect.GetNeutralCopy(sheet);
+                        if (neutralSheet != null)
+                            Neutralize(CarveVanillaBox(neutralSheet));
+                    });
+                }
+            }
+        }
+
+        // "_Y4NGZ" marks a copy this mod derived (neutral, trimmed, carved); its own copies are
+        // never asked for.
+        private static bool IsVanillaSprite(Sprite sprite)
+        {
+            return sprite != null && !ContainsIgnoreCase(sprite.name, "_Y4NGZ");
+        }
+
         private static float _vanillaOutlineSheetPixelsPerUnit = 1f;
 
         /// <summary>
@@ -147,7 +231,8 @@ namespace Y4NGZCompany.Contracts._Shared
                     && raw.texture is Texture2D texture
                     && (ContainsIgnoreCase(texture.name, "scanline") || ContainsIgnoreCase(raw.name, "scanline")))
                 {
-                    return TryWrapTexture(texture);
+                    return PerformanceReportSpriteWarmup.GetOrMeasure(
+                        WrappedScanlineByTexture, texture.GetInstanceID(), texture, WrapTextureOnce);
                 }
             }
 
@@ -190,6 +275,15 @@ namespace Y4NGZCompany.Contracts._Shared
             }
 
             return CarveVanillaBox(sheet);
+        }
+
+        /// <summary>
+        /// #1433 S14: carved once per sheet, so the neutral copy the landing prewarm made of a
+        /// carve is the one the report's own neutralize finds in the cache.
+        /// </summary>
+        private static Sprite CarveVanillaBox(Sprite sheet)
+        {
+            return PerformanceReportSpriteWarmup.GetOrMeasure(CarvedBoxBySheet, sheet.GetInstanceID(), sheet, CarveVanillaBoxOnce);
         }
 
         /// <summary>
@@ -256,7 +350,7 @@ namespace Y4NGZCompany.Contracts._Shared
         /// corners and rule weight survive any cell size. The vanilla asset is referenced,
         /// never modified.
         /// </summary>
-        private static Sprite CarveVanillaBox(Sprite sheet)
+        private static Sprite CarveVanillaBoxUncached(Sprite sheet)
         {
             try
             {
@@ -469,6 +563,7 @@ namespace Y4NGZCompany.Contracts._Shared
         private const int PanelEdgeTolerancePixels = 2;
 
         private static readonly Dictionary<int, VanillaPanelArt> PanelArtBySprite = new Dictionary<int, VanillaPanelArt>();
+        private static readonly Func<Sprite, VanillaPanelArt> MeasurePanelArtOrFallback = MeasurePanelArt;
         private static readonly Dictionary<int, Sprite> PanelBandSpriteBySprite = new Dictionary<int, Sprite>();
 
         /// <summary>
@@ -483,32 +578,32 @@ namespace Y4NGZCompany.Contracts._Shared
             if (panelSprite == null)
                 return false;
 
-            int id = panelSprite.GetInstanceID();
-            if (PanelArtBySprite.TryGetValue(id, out art))
-                return true;
+            // #1433 S14: the same cache check the round-end prewarm fills, so a sprite it
+            // measured during landing is never read back again at round end.
+            art = PerformanceReportSpriteWarmup.GetOrMeasure(
+                PanelArtBySprite, panelSprite.GetInstanceID(), panelSprite, MeasurePanelArtOrFallback);
+            return true;
+        }
 
-            if (!TryMeasurePanelArt(panelSprite, out art))
+        private static VanillaPanelArt MeasurePanelArt(Sprite panelSprite)
+        {
+            if (TryMeasurePanelArt(panelSprite, out VanillaPanelArt art))
+                return art;
+
+            Rect rect = panelSprite.rect;
+            if (ContainsIgnoreCase(panelSprite.name, VanillaPanelSpriteName)
+                && Mathf.Approximately(rect.width, 964f)
+                && Mathf.Approximately(rect.height, 864f))
             {
-                Rect rect = panelSprite.rect;
-                if (ContainsIgnoreCase(panelSprite.name, VanillaPanelSpriteName)
-                    && Mathf.Approximately(rect.width, 964f)
-                    && Mathf.Approximately(rect.height, 864f))
-                {
-                    art = VanillaPanelArtTable;
-                }
-                else
-                {
-                    Rect trimmed = panelSprite.textureRect;
-                    float left = trimmed.x - rect.x;
-                    float bottom = trimmed.y - rect.y;
-                    art = new VanillaPanelArt(
-                        left, left + trimmed.width, bottom, bottom + trimmed.height,
-                        bottom, bottom, bottom, "textureRect");
-                }
+                return VanillaPanelArtTable;
             }
 
-            PanelArtBySprite[id] = art;
-            return true;
+            Rect trimmed = panelSprite.textureRect;
+            float left = trimmed.x - rect.x;
+            float bottom = trimmed.y - rect.y;
+            return new VanillaPanelArt(
+                left, left + trimmed.width, bottom, bottom + trimmed.height,
+                bottom, bottom, bottom, "textureRect");
         }
 
         /// <summary>
@@ -590,6 +685,7 @@ namespace Y4NGZCompany.Contracts._Shared
                     hideFlags = HideFlags.HideAndDontSave,
                 };
                 readable.ReadPixels(new Rect(0f, 0f, width, height), 0, 0, false);
+                PerformanceReportSpriteWarmup.Shared.RecordReadback();
                 return TryAnalyzePanelPixels(readable.GetPixels32(), width, height, out art);
             }
             catch (Exception ex)

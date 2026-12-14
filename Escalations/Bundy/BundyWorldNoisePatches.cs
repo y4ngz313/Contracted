@@ -1,5 +1,4 @@
 using System;
-using System.Reflection;
 using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
@@ -55,27 +54,12 @@ namespace Y4NGZCompany.Escalations.Bundy
 
             return players[playerIndex];
         }
-
-        internal static void LogApplied(string what)
-        {
-            Bootstrap.BundyPlugin.Log?.LogInfo($"[Bundy] BundyWorldNoisePatches applied: {what} (3b noise bus).");
-        }
     }
 
     /// <summary>Breaker levers. Runs on every client via the shared setter.</summary>
     [HarmonyPatch]
     internal static class BundyBreakerNoisePatch
     {
-        // HarmonyX calls Prepare twice for an attributed class -- once class-level (original ==
-        // null) and once per patched method -- so every receipt in this file gates on the
-        // class-level call or run logs show each hook "applied" twice. Same pattern in all seven.
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("BreakerBox.SwitchBreaker postfix is live");
-            return true;
-        }
-
         [HarmonyPatch(typeof(BreakerBox), nameof(BreakerBox.SwitchBreaker))]
         [HarmonyPostfix]
         private static void PostSwitchBreaker(BreakerBox __instance)
@@ -95,13 +79,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     [HarmonyPatch]
     internal static class BundyBigDoorNoisePatch
     {
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("TerminalAccessibleObject.SetDoorOpen postfix is live");
-            return true;
-        }
-
         [HarmonyPatch(typeof(TerminalAccessibleObject), nameof(TerminalAccessibleObject.SetDoorOpen))]
         [HarmonyPostfix]
         private static void PostSetDoorOpen(TerminalAccessibleObject __instance, bool open)
@@ -119,13 +96,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     [HarmonyPatch]
     internal static class BundyShipHornNoisePatch
     {
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("ShipAlarmCord.PullCordClientRpc postfix is live");
-            return true;
-        }
-
         [HarmonyPatch(typeof(ShipAlarmCord), nameof(ShipAlarmCord.PullCordClientRpc))]
         [HarmonyPostfix]
         private static void PostPullCord(ShipAlarmCord __instance, int playerPullingCord)
@@ -147,13 +117,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     [HarmonyPatch]
     internal static class BundyTurretNoisePatch
     {
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("Turret.EnterBerserkModeClientRpc postfix is live");
-            return true;
-        }
-
         [HarmonyPatch(typeof(Turret), nameof(Turret.EnterBerserkModeClientRpc))]
         [HarmonyPostfix]
         private static void PostEnterBerserkMode(Turret __instance, int playerWhoTriggered)
@@ -175,13 +138,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     [HarmonyPatch]
     internal static class BundyTerminalNoisePatch
     {
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("Terminal.PlayTerminalAudioClientRpc postfix is live");
-            return true;
-        }
-
         [HarmonyPatch(typeof(Terminal), nameof(Terminal.PlayTerminalAudioClientRpc))]
         [HarmonyPostfix]
         private static void PostPlayTerminalAudio(Terminal __instance)
@@ -198,13 +154,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     [HarmonyPatch]
     internal static class BundyScanPingNoisePatch
     {
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("HUDManager.PingScan_performed postfix is live (local-only)");
-            return true;
-        }
-
         [HarmonyPatch(typeof(HUDManager), "PingScan_performed")]
         [HarmonyPostfix]
         private static void PostPingScan()
@@ -225,13 +174,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     [HarmonyPatch]
     internal static class BundyWalkieNoisePatch
     {
-        private static bool Prepare(MethodBase original)
-        {
-            if (original == null)
-                BundyWorldNoisePatchSupport.LogApplied("WalkieTalkie.SetLocalClientSpeaking postfix is live (local-only)");
-            return true;
-        }
-
         [HarmonyPatch(typeof(WalkieTalkie), nameof(WalkieTalkie.SetLocalClientSpeaking))]
         [HarmonyPostfix]
         private static void PostSetLocalClientSpeaking(bool speaking)

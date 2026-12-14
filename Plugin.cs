@@ -11,12 +11,21 @@ using Y4NGZCore.Lifecycle;
 namespace Y4NGZCompany
 {
     [BepInPlugin(Guid, Name, Version)]
-    // Hard: Contracted compiles against Y4NGZCore (placement layer, shared keypad,
-    // compat shims) and must load after it.
-    [BepInDependency("com.y4ngz.core", "1.0.10")]
-    // Soft, not hard (#731): #660 moved the theme/visibility/motion substrate into Y4NGZUI.dll,
-    // and Y4NGZUI is an optional companion of every Y4NGZ package, this one included. Contracted
-    // no longer references that assembly: the legacy probe facades read Y4NGZCore's neutral
+    // Hard: Contracted compiles against Y4NGZCore (placement layer, compat shims
+    // and the HUD theme-package registry, HudThemePackages and HudSurfaceSlot, from Core 1.0.12;
+    // FixtureReservationRegistry.TryReserveObstacle, from Core 1.0.13; HudRoundEndVanillaSource.FilledStockRows
+    // and HandsReportToStock, from Core 1.0.14: the Hairline round-end report is handed back to the stock
+    // report through them; HudRoundEndStamps.ScrapLostOwned, from Core 1.0.15: the wipe stamps leave the
+    // scrap loss to Contracted's report; BindingLabel, from Core 1.0.16: prompts name the bound key;
+    // BundySpawnedSignal, BundySummonRegistry and AlertTakeoverHudSignal, from Core 1.0.19 (#2220); HudRoundEndNoteLine,
+    // the seven-argument HudRoundEndVanillaSource.SetReportOverride and HudRoundEndFooterCell.Tone, from Core 1.0.20:
+    // the themed report's note lines carry their XP and the CONTRACT cell its tone; ScanNodeRole.Objective and
+    // ScanNodePolicy.ApplyRange, from Core 1.0.20) and must load after it.
+    // 1.0.21 adds objective cue routing, motion preferences and structured report updates.
+    [BepInDependency("com.y4ngz.core", "1.0.21")]
+    // Soft: the theme/visibility/motion substrate lives in Y4NGZUI.dll, and Y4NGZUI is an
+    // optional companion of every Y4NGZ package, this one included. Contracted does not
+    // reference that assembly: the probe facades read Y4NGZCore's neutral
     // substrate (UiThemeState, UiThemeCommands, the two HUD signals), which Y4NGZUI publishes
     // into when installed and which answers with the Default palette, a visible HUD and a
     // resting offset when it is not. The flag only guarantees Y4NGZUI chainloads first when
@@ -26,80 +35,59 @@ namespace Y4NGZCompany
     [BepInDependency("com.github.teamxiaolan.dawnlib", BepInDependency.DependencyFlags.HardDependency)]
     // Soft: the terminal takeover reflects into ITAPI when present; contractlist works without it.
     [BepInDependency("WhiteSpike.InteractiveTerminalAPI", BepInDependency.DependencyFlags.SoftDependency)]
-    [BepInDependency("com.sigurd.csync", BepInDependency.DependencyFlags.HardDependency)]
-    [BepInDependency("LethalNetworkAPI", BepInDependency.DependencyFlags.HardDependency)]
-    [BepInDependency("com.rune580.LethalCompanyInputUtils", BepInDependency.DependencyFlags.HardDependency)]
-    [BepInDependency("Zaggy1024.OpenBodyCams", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("imabatby.lethallevelloader", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("darmuh.TerminalStuff", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("com.github.darmuh.LethalConstellations", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("Zaggy1024.PathfindingLib", BepInDependency.DependencyFlags.SoftDependency)]
-    // Soft: the atmosphere plugin owns its own lifecycle since #393 and this mod plays
+    // Soft: the atmosphere plugin owns its own lifecycle and this mod plays
     // fine without it. The flag only guarantees it chainloads first, so Bundy's
     // escalation music bridge sees it registered on the first perception tick.
     [BepInDependency("com.y4ngz.atmosphere", BepInDependency.DependencyFlags.SoftDependency)]
-    // Soft: the blood FX plugin owns its own lifecycle since #393. Bundy's blood goes
+    // Soft: the blood FX plugin owns its own lifecycle. Bundy's blood goes
     // through BundyBloodFXBridge, which falls back to the legacy particle rigs when this
     // is absent. The flag only guarantees it chainloads first, so the bridge's one-time
     // availability probe sees it registered.
     [BepInDependency("com.y4ngz.bloodfx", BepInDependency.DependencyFlags.SoftDependency)]
-    // Soft, not hard: FacilityMeltdown only adds the apparatus-pull security shutdown and
-    // the meltdown alarm-light sync, so this mod stays installable without it. The flag
-    // also guarantees Meltdown chainloads first, which is what lets FacilityMeltdownCompat
-    // resolve MeltdownAPI by name during our own load.
-    [BepInDependency("me.loaforc.facilitymeltdown", BepInDependency.DependencyFlags.SoftDependency)]
-    // Soft (#727): WeatherRegistry only lends its weather names to the mid-round weather
+    // Soft: WeatherRegistry only lends its weather names to the mid-round weather
     // alert on the contract card. Detection itself reads vanilla fields, so this mod works
     // without it; the flag guarantees the registry chainloads first so the name lookup can
     // resolve its API by name on the first alert.
     [BepInDependency(Core.Compatibility.WeatherChangeAlerts.WeatherRegistryGuid, BepInDependency.DependencyFlags.SoftDependency)]
-    // Soft (#802): Lategame Upgrades owns its five contracts; Contracted only decides which one
+    // Soft: Lategame Upgrades owns its five contracts; Contracted only decides which one
     // a moon gets and hands it over through LategameUpgradesCompat by reflection, so this mod
     // works unchanged without it. The flag guarantees LGU chainloads first, which is what lets
     // the shim resolve its contract singleton and attach the shop-suppression prefixes during
     // our own load instead of waiting for a later retry.
     [BepInDependency(Core.Compatibility.LategameUpgradesCompat.PluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
-    // Soft (#1195): Wesley's Interiors secondary objectives become the card's side objective,
+    // Soft: Wesley's Interiors secondary objectives become the card's side objective,
     // read by name through WesleysInteriorToolsCompat, so this mod works unchanged without them;
     // the flag only guarantees Wesley's tools chainload first when present.
     [BepInDependency(Core.Compatibility.WesleysInteriorToolsCompat.PluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
-    // #613 task 2.1: the Wider Ship Mod / 2 Story Ship / CustomPosters soft dependencies that
-    // used to be declared here moved to Y4NGZShipSystems' own plugin attribute list, with the
-    // ShipLayoutModIntegration code that is their only reason to exist. Contracted does nothing
-    // with those three mods, and naming their GUID constants would mean referencing a Ship
-    // Systems type from Contracted — the one direction this split does not allow.
-    //
-    // Soft: Ship Systems is a separate plugin since #613. Contracted works without it; the flag
+    // Soft: Ship Systems is a separate plugin. Contracted works without it; the flag
     // only guarantees it chainloads first when present, so a monitor claim probe or a ship-layout
     // subscription it publishes into Y4NGZCore is already there on Contracted's first frame.
     [BepInDependency(Y4NGZCore.Lifecycle.ModuleHarmonyIds.ShipSystems, BepInDependency.DependencyFlags.SoftDependency)]
+    // Soft: First Person View chainloads first when present, so the Payload cart's stand-down
+    // (PayloadFirstPersonViewCompat) patches it at load, before Mono can inline its IsCouch check.
+    [BepInDependency(Contracts.Payload.PayloadFirstPersonViewCompat.PluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
     {
-        // #612 task 1.4: the identity Contracted keeps through the split. Aliased to the Core
-        // constant so the three plugin GUIDs are declared in one table; the literal value is
-        // unchanged, which is what keeps existing config files and save data readable.
+        // Aliased to the Core constant so the plugin GUIDs are declared in one table; the value
+        // keeps existing config files and save data readable.
         public const string Guid = ModuleHarmonyIds.Contracted;
-        // #694: the display name mod managers show for this plugin's config. The GUID
-        // (and therefore the config filename and save identity) is unchanged.
+        // The display name mod managers show for this plugin's config. The GUID, not the name,
+        // fixes the config filename and save identity.
         public const string Name = "Contracted";
-        // 0.2.0: CctvSupportApi.DetectionTimeMultiplierProvider seam for companion mods
-        // (per-player camera detection-time scaling, used by Y4NGZUpgrades' Chameleon).
-        // 0.3.0: QuotaOverhaulRules.DeathPenaltyFractionModifier seam (Y4NGZUpgrades'
-        // Veteran) and CctvSupportApi.TryDisableCamera/IsCameraDisabled per-camera
-        // shutdown API (Y4NGZUpgrades' Field Mechanic). Also CctvSupportApi
-        // TryBeginLockdown/TryEndLockdown/IsLockdownActive lockdown seam and
-        // GetCameraIds/GetCameraLabel camera enumeration (Y4NGZUpgrades'
-        // Field Operations tablet).
-        public const string Version = "1.0.0";
+        public const string Version = "1.0.9";
 
         /// <summary>
         /// This build's wire-protocol revision, advertised through
-        /// <see cref="Y4NGZCore.Modules.Net.ModuleHandshakeService"/> (#613 task 2.2). Covers this
+        /// <see cref="Y4NGZCore.Modules.Net.ModuleHandshakeService"/>. Covers this
         /// assembly's named messages, RPCs and replicated NetworkVariable layouts, not
         /// <see cref="Version"/>. Bump when an older peer would misread the wire contract.
         /// </summary>
-        // Revision 3: replicated Blacksite traversal and animation clocks change the soldier wire layout.
-        public const int ContractedProtocolRevision = 3;
+        // Revision 10: the Payload cart drops its magnet pull NetworkVariable (_magnetPulling) and gains PlayPayloadMagnetConnectClientRpc, so an older peer's layout and RPC table differ.
+        public const int ContractedProtocolRevision = 10;
 
         internal static Plugin Instance { get; private set; }
         internal static ManualLogSource Log { get; private set; }
@@ -113,24 +101,15 @@ namespace Y4NGZCompany
         /// <summary>
         /// The MonoBehaviour anything in this assembly should run a coroutine on. Never use the
         /// plugin component itself: it lives on BepInEx's shared, externally destroyable
-        /// manager object (see the #393 note in <see cref="Awake"/>), while this is our own.
+        /// manager object (see the note in <see cref="Awake"/>), while this is our own.
         /// </summary>
         internal static MonoBehaviour CoroutineHost { get; private set; }
 
-        // #612 task 1.4: one Harmony owner per future assembly, not one shared owner for all
-        // three. Before this, every bootstrap alias resolved to com.y4ngz.company and a single
-        // instance was handed to all six modules, so UnpatchSelf() from any future DLL would
-        // have stripped the other two's patches. The instances are all created here only
-        // because the build is still monolithic; at the split each moves to its own plugin's
-        // Awake and nothing else about the wiring changes.
+        // One Harmony owner per plugin assembly, not one shared owner: UnpatchSelf() from one DLL
+        // must not strip another's patches. Ship Systems and Monitor Takeover construct their own
+        // Harmony on their own ids in their own plugin's Awake; Contracted must not construct,
+        // patch under or UnpatchSelf those ids.
         private Harmony _harmonyContracted;
-        // #613 task 2.1: _harmonyShipSystems is gone — Ship Systems constructs its own Harmony
-        // from the same id inside its own plugin's Awake.
-        // #614 task 3.1: so is _harmonyTakeover, for the same reason. Monitor Takeover is
-        // Y4NGZMonitorTakeover.dll now and constructs a Harmony on
-        // ModuleHarmonyIds.MonitorTakeover in MonitorTakeoverPlugin.Awake. Contracted must not
-        // construct it, must not patch under it, and — critically — must not UnpatchSelf it: that
-        // is the whole reason the ids were split apart in #612 task 1.4.
         private Y4NGZCompanyHost _host;
 
         /// <summary>
@@ -142,21 +121,29 @@ namespace Y4NGZCompany
         /// </summary>
         private bool _applicationQuitting;
 
+        /// <summary>
+        /// Pure BepInEx config migration and binding entrypoint usable without Unity or Harmony
+        /// (for game-free config startup proofs).
+        /// </summary>
+        internal void BindConfig()
+        {
+            ManualLogSource log = Y4NGZCompany.Bootstrap.ContractsBootstrap.Log ?? Logger;
+            Y4NGZCompanyConfigMigration.MigrateConfigSafely(Config, log);
+            _ = new Y4NGZCompany.Escalations.Bundy.BundyConfig(Config);
+            Y4NGZCompany.Bootstrap.ContractsBootstrap.BindConfig(Config, log, warmEffectCaches: false);
+        }
+
         private void Awake()
         {
             Instance = this;
             Log = Logger;
 
-            // #612 task 1.4 / #613 task 2.1: bind this plugin's own log channels before anything
-            // can log. This was ModuleLog.BindAll(Logger) while the build was one DLL. It cannot
-            // stay BindAll now that Ship Systems is a separate plugin: BepInEx chainload order is
-            // not ours to choose, and if Contracted awoke second, BindAll would silently rebind
-            // Ship Systems' three channels back to Contracted's logger — every Ship Systems line
-            // for the rest of the session would carry the wrong plugin's prefix.
-            //
-            // #614 task 3.1: Contracted binds Contracts and Bundy, and nothing else. The Takeover
-            // channel left with the code — Y4NGZMonitorTakeover binds it in its own Awake — for
-            // exactly the reason the ShipSystems/Store/Terminal channels are not bound here.
+            // Bind this plugin's own log channels before anything can log, and only its own.
+            // BepInEx chainload order is not ours to choose: binding another plugin's channels
+            // here would, whenever Contracted awoke second, rebind them to Contracted's logger,
+            // and every line on them for the rest of the session would carry the wrong plugin's
+            // prefix. Contracted binds Contracts and Bundy; Ship Systems binds ShipSystems, Store
+            // and Terminal, and Y4NGZMonitorTakeover binds Takeover, each in its own Awake.
             //
             // With Ship Systems NOT installed, nothing ever binds those three. That is handled,
             // not left dangling: every ModuleLog accessor falls back to CoreDiagnostics.Log
@@ -165,16 +152,14 @@ namespace Y4NGZCompany
             // Y4NGZCore's own BepInEx source instead of throwing.
             ModuleLog.Contracts = Logger;
             ModuleLog.Bundy = Logger;
-            ModuleTickRegistry.WarningSink = message => Logger.LogWarning(message);
 
-            // #393: do not put runtime components on BepInEx's shared "BepInEx_Manager" object.
+            // Do not put runtime components on BepInEx's shared "BepInEx_Manager" object.
             // Verified against BepInEx 5.4.23.5 Chainloader.Start IL: DontDestroyOnLoad on the
             // manager object is unconditional, and Chainloader/HideManagerGameObject gates only
             // the hideFlags = HideAndDontSave store. With the BepInEx default (false) the shared
             // object is therefore findable via GameObject.Find("BepInEx_Manager"), and any mod
-            // doing Find-based cleanup can destroy it plus every plugin component on it — which
-            // is how LethalCCTV's bootstrap died at frame 0 in one profile. A self-owned,
-            // hide-flagged host is unreachable by name, so our lifetime is ours alone.
+            // doing Find-based cleanup can destroy it plus every plugin component on it. A
+            // self-owned, hide-flagged host is unreachable by name, so our lifetime is ours alone.
             var hostObject = new GameObject(HostObjectName)
             {
                 hideFlags = HideFlags.HideAndDontSave,
@@ -185,7 +170,7 @@ namespace Y4NGZCompany
 
             NetcodeRuntimeBootstrap.Initialize(Logger, typeof(Plugin).Assembly);
 
-            // #613 task 2.2 - the cross-plugin module handshake. Contracted joins it for the same
+            // The cross-plugin module handshake. Contracted joins it for the same
             // reason Ship Systems does: what the handshake compares is the module SET of the whole
             // install, and a plugin that does not announce is indistinguishable from a plugin that
             // is not there. Revision covers this assembly's own named messages (the contract
@@ -197,86 +182,66 @@ namespace Y4NGZCompany
                 Version);
 
             Y4NGZCompanyConfigMigration.MigrateConfigSafely(Config, Logger);
-            // #660: UiTheme and the whole "06 - UI Theme" block (player HUD included) moved to
+            // UiTheme and the whole "06 - UI Theme" block (player HUD included) live in
             // Y4NGZUI.dll, which binds them on its own ConfigFile in its own Awake — before this
             // one when it is installed, because our plugin attribute soft-depends on com.y4ngz.ui.
-            // What this assembly still owns are the contract-side seams Y4NGZUI must not know
-            // about. #731: they are written into Y4NGZCore's UiPresentationSeams rather than onto
-            // Y4NGZUI's own fields, because Contracted no longer references Y4NGZUI at all —
+            // What this assembly owns are the contract-side seams Y4NGZUI must not know
+            // about. They are written into Y4NGZCore's UiPresentationSeams rather than onto
+            // Y4NGZUI's own fields, because Contracted does not reference Y4NGZUI at all —
             // Y4NGZUI reads the seams lazily at each use site, so this works whichever of the
             // two loaded first and is simply inert when Y4NGZUI is not installed.
             //
-            // The round-end presentation gate. GameplayUiVisibility used to read
-            // ContractPerformanceReportUi directly; the dependency now points this way.
+            // The round-end presentation gate: GameplayUiVisibility reads it through this seam,
+            // not ContractPerformanceReportUi directly.
             Y4NGZCore.Modules.Hud.UiPresentationSeams.RoundEndPresentationActiveProbe =
-                () => Y4NGZCompany.Contracts._Shared.ContractPerformanceReportUi.IsRoundEndPresentationActive;
+                () => Y4NGZCompany.Contracts._Shared.ContractPerformanceReportUi.IsRoundEndPresentationActive
+                    // A player who keeps the HUD for the report keeps Y4NGZUI's layers too.
+                    && Y4NGZCompany.Contracts._Shared.ContractReportHudSetting.HidesHud;
             // The performance-report theme applicator: contract UI stays exempt from the
             // general-UI gate, so Y4NGZUI's report patch calls back into the applicator that
             // lives with the report code.
             Y4NGZCore.Modules.Hud.UiPresentationSeams.PerformanceReportApplicator =
                 Y4NGZCompany.Experience.UITheme.PerformanceReportThemeApplicator.Apply;
             // The protected-slot bridge: an already-shipped Y4NGZUpgrades writes the resolver
-            // onto this assembly's legacy UiTheme facade field by reflection; Y4NGZUI reads it
-            // through this source until Upgrades#352 writes Y4NGZUI directly.
+            // onto this assembly's UiTheme facade field by reflection; Y4NGZUI reads it
+            // through this source.
             Y4NGZCore.Modules.Hud.UiPresentationSeams.ProtectedSlotResolverSource =
                 () => Y4NGZCompany.Experience.UITheme.UiTheme.ProtectedSlotResolver;
-            // #614 task 3.1: QuotaProgressionRegistry.Initialize left with the registry. It is
-            // Monitor Takeover's ("Quota milestone registry, rewards and unlocks" in the plan's
-            // ownership table) and MonitorTakeoverPlugin.Awake now calls it, unconditionally and
-            // outside TakeoverBootstrap's config gate, exactly as this line was.
+            // Contracted presents the round-end report and XP/rank box while installed, so
+            // it registers as the known owner of both HUD surfaces and Y4NGZUI's round-end slots leave
+            // them to Contracted's binding, which a HUD theme's renderers attach through. Core types
+            // only; inert under the Vanilla theme, where every surface stays Stock.
+            Y4NGZCompany.Contracts._Shared.ContractRoundEndThemeBinding.RegisterOwnership();
+            Y4NGZCompany.Contracts._Shared.ContractPerformanceReportUi.RoundEndTheme.Subscribe();
 
             _harmonyContracted = new Harmony(ModuleHarmonyIds.Contracted);
 
-            // #471: relocation mods can return a SandSpider indoors with a null homeNode,
+            // Relocation mods can return a SandSpider indoors with a null homeNode,
             // making the owning peer throw from every subsequent vanilla AI interval.
-            _harmonyContracted.PatchAll(typeof(Y4NGZCompany.Core.Compatibility.SandSpiderSearchStateGuardPatch));
+            // Guarded so a game-version signature drift logs a warning instead of aborting Awake.
+            Y4NGZCompany.Bootstrap.ContractsBootstrap.TryPatch(
+                _harmonyContracted,
+                typeof(Y4NGZCompany.Core.Compatibility.SandSpiderSearchStateGuardPatch),
+                Logger);
 
-            // #453: local input-state watchdog. Bound and patched before any module so a module
-            // that strands an interact flag during its own init is already being observed. It is
-            // deliberately not inside InitializeModule: it must run whether or not a contract,
-            // escalation or ship system is active.
-            Y4NGZCompany.Experience.Diagnostics.LocalInputStateWatchdog.Initialize(Config, Logger, _harmonyContracted);
+            // Quota rollover publication belongs to Y4NGZMonitorTakeover. Contracted stages
+            // objective outcome data in Core, but must not patch a second publisher when both
+            // feature DLLs are installed.
 
-            // #614 task 3.1: the QuotaProgressionUnlockPatches PatchAll that stood here is gone.
-            // It was always Monitor Takeover's — it patches StartOfRound.PositionSuitsOnRack and
-            // the two Terminal purchase methods to enforce quota milestone *unlocks*, which the
-            // plan's ownership table assigns to Monitor Takeover — and it was applied here under
-            // ModuleHarmonyIds.MonitorTakeover only because the code was still in this assembly.
-            // MonitorTakeoverPlugin.Awake applies it now, still outside the TakeoverBootstrap
-            // call so a config-disabled or bundle-less takeover still gates purchases.
-
-            // #629: quota rollover publication moved with the progression registry into
-            // Y4NGZMonitorTakeover. Contracted stages objective outcome data in Core, but must
-            // not patch a second publisher when both feature DLLs are installed.
-            // #660: the sixteen theme/settings/pause patches and the four substrate Initialize
-            // calls that stood here moved to Y4NGZUI's Plugin.Awake, applied under
-            // ModuleHarmonyIds.Ui. Contracted applies no general-UI patches any more; the seams
-            // it still owns are installed above, right after config migration.
-
-            // #612 task 1.4: three entry points, one per future assembly, in the order the
-            // pre-split build initialised its six modules. Contracted's two modules are named
-            // directly because this file is Contracted's own plugin; the other two assemblies
-            // are reached only through their entry point, so nothing here names another
-            // feature's bootstrap type. At the split, the two calls below move to the two new
-            // plugins' Awake and this file keeps only the Contracted block.
+            // Contracted's two modules are named directly because this file is Contracted's own
+            // plugin; the other features initialise from their own plugins' Awake, so nothing here
+            // names another feature's bootstrap type.
             //
             // Host object, not the plugin's own: BundyBootstrap AddComponents its debug
             // hotkey behaviour here when DebugLogs is on, and that component must share the
             // hardened lifetime rather than BepInEx's shared object.
             InitializeModule("Bundy", () => Y4NGZCompany.Bootstrap.BundyPlugin.Initialize(Config, Logger, hostObject, _harmonyContracted));
             InitializeModule("Contracts", () => Y4NGZCompany.Bootstrap.ContractsBootstrap.Initialize(Config, Logger, _harmonyContracted));
-            // #613 task 2.1: the Ship Systems call that used to be here is gone. That feature is
-            // Y4NGZShipSystems.dll now and BepInEx runs its Awake; Contracted must not initialise
-            // it, must not construct its Harmony, and must not tear it down.
-            // #614 task 3.1: and so is the Monitor Takeover call, for exactly the same reasons.
-            // That feature is Y4NGZMonitorTakeover.dll now.
 
-            // #660: the GameplayUiVisibility tick that stood here is registered by Y4NGZUI's
-            // Plugin now, under ModuleHarmonyIds.Ui — same order constant, same lambda shape.
-            // Registering it here would have left it owned by Contracted, so Contracted's host
-            // dying would strip the UI plugin's visibility publish out of a pump Y4NGZUI's own
-            // live host was still driving — the per-owner defect ModuleTickRegistry latches
-            // against (see the #614 note that used to stand here for the identical case).
+            // Read-only state for the Y4NGZDebugTools pilot bus. Guarded, so
+            // an older Y4NGZCore without PilotState leaves the load untouched.
+            Y4NGZCompany.Escalations.BlacksiteRetrieval.BlacksitePilotSection.TryRegister(Logger);
+            Y4NGZCompany.Contracts._Shared.ContractsPilotSection.TryRegister(Logger);
 
             RegisterContractedTeardowns();
 
@@ -288,6 +253,7 @@ namespace Y4NGZCompany
 
             SplitAssemblyDiagnostics.Report(Logger);
             Logger.LogInfo($"{Name} v{Version} loaded.");
+            LoadReceipt.Register(this, Logger, ContractedLoadReceipt.Tag, ContractedLoadReceipt.Bundles, ContractedLoadReceipt.BridgedGuids);
         }
 
         /// <summary>
@@ -295,9 +261,8 @@ namespace Y4NGZCompany
         /// <see cref="Y4NGZCompanyHost"/>; this runs the same sequence solely for the two cases
         /// that host cannot cover — see the three reachable branches below.
         ///
-        /// <para><b>It must NOT tear down while the host is alive (#613 follow-up).</b> Same
-        /// defect, same shape, as the one diagnosed on <c>ShipSystemsPlugin.OnDestroy</c> — see
-        /// the long note there for the observed log evidence. This component rides on BepInEx's
+        /// <para><b>It must NOT tear down while the host is alive.</b> The same rule holds on
+        /// <c>ShipSystemsPlugin.OnDestroy</c>, which carries the long note. This component rides on BepInEx's
         /// shared <c>BepInEx_Manager</c> object, which with the BepInEx default
         /// <c>Chainloader/HideManagerGameObject=false</c> is reachable by
         /// <c>GameObject.Find("BepInEx_Manager")</c> and is destroyed outright by some mods'
@@ -320,10 +285,8 @@ namespace Y4NGZCompany
         /// <c>_host.Activate</c>, so a throw in between leaves a live, unactivated host;
         /// <see cref="Y4NGZCompanyHost.OnDestroy"/> returns at its <c>!_activated</c> early-out in
         /// that state, making this branch the only path that can unwind the partial
-        /// <c>Awake</c>. <c>TearDown</c> tolerates a null array and null elements, which is the
-        /// shape a pre-<c>Activate</c> failure leaves behind (#614 task 3.1 narrowed the parameter
-        /// from a <c>Harmony[]</c> to a single <c>Harmony</c>, since Contracted now owns exactly
-        /// one Harmony id; <c>TearDown</c> still tolerates a null).</description></item>
+        /// <c>Awake</c>. <c>TearDown</c> tolerates a null <c>Harmony</c>, which is the
+        /// shape a pre-<c>Activate</c> failure leaves behind.</description></item>
         /// </list>
         /// </summary>
         private void OnApplicationQuit()
@@ -372,21 +335,30 @@ namespace Y4NGZCompany
 
         /// <summary>
         /// Contracted's shutdown subscribers. Ship Systems' and Monitor Takeover's are
-        /// registered by their own entry points, which is the point: after the split each
-        /// plugin registers only what it owns and <see cref="ModuleTickRegistry"/> supplies the
-        /// ordering that used to come from one hand-written block.
+        /// registered by their own entry points: each plugin registers only what it owns and
+        /// <see cref="ModuleTickRegistry"/> supplies the ordering.
         /// </summary>
         private static void RegisterContractedTeardowns()
         {
-            // #660: the TerminalThemeBridge / VanillaUiThemePolish / GameplayHudMotion /
-            // GameplayUiVisibility teardowns that opened this sequence moved to Y4NGZUI's
-            // Plugin.Awake with the systems they shut down, registered under
-            // ModuleHarmonyIds.Ui at the same ModuleTeardownOrder constants.
+            // Stops following HUD theme changes and restores the vanilla report and XP
+            // box before Contracted's patches go, at the slot Y4NGZUI's own HUD surfaces use.
             ModuleTickRegistry.RegisterTeardown(
                 ModuleHarmonyIds.Contracted,
-                ModuleTeardownOrder.LocalInputStateWatchdog,
-                "LocalInputStateWatchdog",
-                Y4NGZCompany.Experience.Diagnostics.LocalInputStateWatchdog.Shutdown);
+                ModuleTeardownOrder.GameplayHudSurfaces,
+                "ContractRoundEndThemeBinding",
+                Y4NGZCompany.Contracts._Shared.ContractPerformanceReportUi.RoundEndTheme.Unsubscribe);
+            // Hands the stock control tips their game positions back before Contracted's
+            // patches go, at the slot the other HUD surfaces restore vanilla in.
+            ModuleTickRegistry.RegisterTeardown(
+                ModuleHarmonyIds.Contracted,
+                ModuleTeardownOrder.GameplayHudSurfaces,
+                "ContractControlTipOffset",
+                Y4NGZCompany.Contracts._Shared.ContractHUDManager.RestoreVanillaControlTips);
+            ModuleTickRegistry.RegisterTeardown(
+                ModuleHarmonyIds.Contracted,
+                ModuleTeardownOrder.GameplayHudSurfaces,
+                "ContractScrapLostStampOwnership",
+                () => Y4NGZCompany.Experience.UITheme.HudRoundEndStamps.ScrapLostOwned = false);
         }
 
         internal static void InitializeModule(string label, Action initialize)
@@ -403,15 +375,14 @@ namespace Y4NGZCompany
     }
 
     /// <summary>
-    /// Runtime host for the Contracted plugin: owns the per-frame tick and the teardown that
-    /// used to live on <see cref="Plugin"/> itself.
+    /// Runtime host for the Contracted plugin: owns the per-frame tick and the teardown.
     ///
-    /// #393: this rides on the plugin's own <c>Y4NGZCompany_Host</c> GameObject
+    /// This rides on the plugin's own <c>Y4NGZCompany_Host</c> GameObject
     /// (<see cref="HideFlags.HideAndDontSave"/> + <c>DontDestroyOnLoad</c>) rather than on
     /// BepInEx's shared manager object, which with the default
     /// <c>Chainloader/HideManagerGameObject=false</c> is discoverable by
     /// <c>GameObject.Find("BepInEx_Manager")</c> and therefore destroyable by any other mod's
-    /// cleanup. Losing this component means the ship-systems tick, the quota tick and the
+    /// cleanup. Losing this component means Contracted's runtime tick, the quota tick and the
     /// gameplay-UI visibility publish all stop, and <c>Harmony.UnpatchSelf</c> strips every
     /// patch this plugin applied — so an unexpected destroy is logged loudly.
     /// </summary>
@@ -448,29 +419,22 @@ namespace Y4NGZCompany
         }
 
         /// <summary>
-        /// #612 task 1.4: the six hand-written calls that used to live here are now six
-        /// registrations in <see cref="ModuleTickRegistry"/>, run in the order declared by
-        /// <see cref="ModuleTickOrder"/> — the same order, written down instead of implied by
-        /// the sequence of statements in this method. The reason it had to move is that after
-        /// the split there are three plugins and three hosts, and the relative order of six
-        /// callbacks spread across three <c>LateUpdate</c>s would be decided by Unity's script
-        /// execution order rather than by anything this project controls. Two of the six have
-        /// documented ordering requirements (the Bundy backstop and, especially, the input
-        /// watchdog running last), so "decided by the user's mod folder" is not an option.
-        ///
-        /// <para>The registry also isolates a throwing subscriber, which this method did not:
-        /// an exception from any of the six used to abort the whole frame's pump, taking the
-        /// watchdog's sample with it.</para>
+        /// The per-frame tick is a set of registrations in <see cref="ModuleTickRegistry"/>, run
+        /// in the order declared by <see cref="ModuleTickOrder"/>. Every plugin has its own host
+        /// and its own <c>LateUpdate</c>, so the relative order of callbacks spread across those
+        /// hosts would otherwise be decided by Unity's script execution order rather than by
+        /// anything this project controls. The registry also isolates a throwing subscriber, so
+        /// one exception does not abort the frame's pump.
         /// </summary>
         private void LateUpdate()
         {
             if (!_activated)
                 return;
 
-            // #613 task 2.1: frame-scoped. Both plugins' hosts pump the whole registry so
-            // the ModuleTickOrder sequence survives having more than one host, and the
-            // frame token is what stops the second pump of the same frame running every
-            // subscriber a second time. See ModuleTickRegistry.Tick(int).
+            // Frame-scoped: every plugin's host pumps the whole registry so the
+            // ModuleTickOrder sequence survives having more than one host, and the
+            // frame token stops the second pump of the same frame running every
+            // subscriber a second time.
             ModuleTickRegistry.Tick(Time.frameCount);
         }
 
@@ -490,7 +454,7 @@ namespace Y4NGZCompany
                     "[Y4NGZCompany] Host destroyed outside application shutdown " +
                     $"(frame={Time.frameCount}, host='{(gameObject != null ? gameObject.name : "<null>")}', " +
                     $"scene='{(gameObject != null ? gameObject.scene.name : "<null>")}'). " +
-                    "Ship systems, quota progression, the gameplay-UI publish and every Harmony " +
+                    "Contracted's runtime tick, quota progression, the gameplay-UI publish and every Harmony " +
                     "patch this plugin applied are going down with it.");
             }
 
@@ -500,16 +464,13 @@ namespace Y4NGZCompany
         /// <summary>
         /// Idempotent: the first caller (host or the plugin's safety-net OnDestroy) wins.
         ///
-        /// <para>#612 task 1.4: the seven hand-written shutdown calls became seven
-        /// registrations, run in <see cref="ModuleTeardownOrder"/>. Same order; each isolated
-        /// rather than all seven sharing one try/catch, because one plugin's faulty shutdown
+        /// <para>Shutdown subscribers run in <see cref="ModuleTeardownOrder"/>, each isolated
+        /// rather than all sharing one try/catch, because one plugin's faulty shutdown
         /// must not silently skip another plugin's. See <see cref="ModuleTeardownOrder"/> for
-        /// why that one difference is deliberate.</para>
+        /// why that is deliberate.</para>
         ///
-        /// <para><b>One Harmony owner, one <c>UnpatchSelf</c> (#614 task 3.1).</b> This used to
-        /// unpatch an array, because one host object owned two of the three future assemblies'
-        /// Harmony ids. Monitor Takeover's is its own plugin's now, and unpatching another
-        /// plugin's id from here is the exact failure the split's separate ids exist to make
+        /// <para><b>One Harmony owner, one <c>UnpatchSelf</c>.</b> Unpatching another
+        /// plugin's id from here is the exact failure the separate ids exist to make
         /// impossible.</para>
         /// </summary>
         internal static void TearDown(Harmony harmony, ManualLogSource log)
@@ -518,19 +479,17 @@ namespace Y4NGZCompany
                 return;
             _tornDown = true;
 
-            // #612 task 1.4 (F7): the owners this host is responsible for, named explicitly.
-            // Today that is all three, because one host object owns all three future assemblies.
-            // At the split this line keeps only ModuleHarmonyIds.Contracted and the other two
-            // plugins' hosts name their own — which is the entire reason the registry latches
-            // per owner instead of once per process. A process-wide latch would have the first
-            // host to die tear down two plugins that are still running, and then silence their
-            // own OnDestroy when it came.
-            // #613 task 2.1: ShipSystems is no longer in this list. Its own host names it, and a
-            // host that tore down an owner belonging to a plugin that is still running is exactly
-            // the failure the per-owner latch was built to prevent.
-            // #614 task 3.1: neither is MonitorTakeover, for the same reason. This host now names
-            // exactly one owner — the one it is the host of.
+            // The owners this host is responsible for, named explicitly: only Contracted. Each
+            // plugin's host names its own, which is why the registry latches per owner instead of
+            // once per process. A process-wide latch would have the first host to die tear down
+            // plugins that are still running, and then silence their own OnDestroy when it came.
             ModuleTickRegistry.RunTeardown(ModuleHarmonyIds.Contracted);
+
+            // Release auxiliary Harmony instances owned by Contracted subsystems (each isolated so
+            // one failure cannot skip the others or the primary Harmony unpatch below).
+            Y4NGZCompany.Contracts.Payload.PayloadPushPatches.Unpatch();
+            Y4NGZCompany.Core.Compatibility.WesleysInteriorToolsCompat.Unpatch();
+            Y4NGZCompany.Escalations._Shared.CodeRebirthCrashedShipObjectiveState.Unpatch();
 
             if (harmony == null)
                 return;

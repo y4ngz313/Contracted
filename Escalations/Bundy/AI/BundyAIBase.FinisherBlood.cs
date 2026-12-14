@@ -7,8 +7,7 @@ namespace Y4NGZCompany.Escalations.Bundy.AI;
 
 public abstract partial class BundyAIBase
 {
-    private const string BloodyChainsawMaterialAssetPath =
-        "Assets/Chainsaw/Materials/ChainsawMatAltBlood.mat";
+    private const string BloodyChainsawMaterialAddress = "ChainsawMatAltBlood";
 
     private static readonly string[] FinisherSelfBloodBones =
     {
@@ -154,9 +153,7 @@ public abstract partial class BundyAIBase
             return null;
         }
 
-        _bloodyChainsawMaterial = bundle.LoadAsset<Material>(BloodyChainsawMaterialAssetPath);
-        if (_bloodyChainsawMaterial == null)
-            _bloodyChainsawMaterial = bundle.LoadAsset<Material>("ChainsawMatAltBlood");
+        _bloodyChainsawMaterial = bundle.LoadAsset<Material>(BloodyChainsawMaterialAddress);
 
         if (_bloodyChainsawMaterial == null)
         {
@@ -164,7 +161,7 @@ public abstract partial class BundyAIBase
             for (int i = 0; i < assetNames.Length; i++)
             {
                 string assetName = assetNames[i];
-                if (assetName.IndexOf("ChainsawMatAltBlood", StringComparison.OrdinalIgnoreCase) < 0)
+                if (assetName.IndexOf(BloodyChainsawMaterialAddress, StringComparison.OrdinalIgnoreCase) < 0)
                     continue;
 
                 _bloodyChainsawMaterial = bundle.LoadAsset<Material>(assetName);
@@ -179,7 +176,7 @@ public abstract partial class BundyAIBase
             // the load attempt or the warning.
             _bloodyChainsawMaterialUnavailable = true;
             LogWarning(
-                $"Bloody chainsaw material unavailable: '{BloodyChainsawMaterialAssetPath}' was not in the bundle.");
+                $"Bloody chainsaw material unavailable: '{BloodyChainsawMaterialAddress}' was not in the bundle.");
         }
 
         return _bloodyChainsawMaterial;

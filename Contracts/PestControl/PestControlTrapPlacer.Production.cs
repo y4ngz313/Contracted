@@ -5,6 +5,8 @@ using DunGen;
 using UnityEngine;
 using UnityEngine.AI;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Escalations._Shared;
 using Y4NGZCompany.Facility.Interior;
 using Y4NGZCompany.Facility.Interior.Placement;
 using Y4NGZCompany.Facility.Interior.Placement.Authored;
@@ -14,6 +16,70 @@ namespace Y4NGZCompany.Contracts.PestControl
     internal static partial class PestControlTrapPlacer
     {
         private const float LampMinimumClearanceMeters = 2.20f;
+
+        /// <summary>Lift and length of the downward ray that names the tile under a point.</summary>
+        private const float FloorTileProbeLiftMeters = 0.5f;
+        private const float FloorTileProbeLengthMeters = 1.5f;
+
+        /// <summary>
+        /// The authored poses resolved on the dungeon generation frame, which already stalls, so the
+        /// landed build does not pay the store's pack-folder rescan. A prepared flow with no pest
+        /// records holds null poses.
+        /// </summary>
+        private static readonly PestControlPreparedPoses<Dungeon, List<AuthoredInteriorPlacementPose>> PreparedPoses =
+            new PestControlPreparedPoses<Dungeon, List<AuthoredInteriorPlacementPose>>();
+
+        internal static void ClearPreparedPoses()
+        {
+            PreparedPoses.Clear();
+        }
+
+        private static Dungeon CurrentDungeon()
+        {
+            return RoundManager.Instance?.dungeonGenerator?.Generator?.CurrentDungeon;
+        }
+
+        private static List<AuthoredInteriorPlacementPose> ResolveAuthoredPoses()
+        {
+            return AuthoredInteriorPlacementStore.TryResolvePoses(
+                AuthoredInteriorPlacementKinds.PestTrap,
+                out List<AuthoredInteriorPlacementPose> poses)
+                ? poses
+                : null;
+        }
+
+        /// <summary>
+        /// Host only, in a Pest Control round: resolves the authored poses for the generated dungeon
+        /// right after the level finishes generating. A failure leaves nothing prepared and the landed
+        /// build resolves them itself.
+        /// </summary>
+        internal static void PrepareAuthoredPoses()
+        {
+            if (MoonContractState.GetCurrentContract() != MoonContractType.PestControl || !PestControlContract.IsServerRuntime())
+                return;
+
+            try
+            {
+                long started = MoonContractStepRecorder.Timestamp();
+                Dungeon dungeon = CurrentDungeon();
+                if (dungeon == null)
+                {
+                    ContractsBootstrap.Log?.LogWarning("[MoonContracts.Timing] PestControl poses not prepared: no generated dungeon.");
+                    return;
+                }
+
+                List<AuthoredInteriorPlacementPose> poses = ResolveAuthoredPoses();
+                PreparedPoses.Prepare(dungeon, poses);
+                ContractsBootstrap.Log?.LogInfo(
+                    $"[MoonContracts.Timing] PestControl poses prepared on the generation frame in " +
+                    $"{MoonContractStepRecorder.ElapsedMilliseconds(started):0.00}ms (poses={(poses != null ? poses.Count : 0)}).");
+            }
+            catch (Exception exception)
+            {
+                PreparedPoses.Clear();
+                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Timing] PestControl poses not prepared: {exception.Message}");
+            }
+        }
 
         /// <summary>
         /// Production resolver used by the eventual contract lifecycle. It waits for Mainframe,
@@ -74,59 +140,59 @@ namespace Y4NGZCompany.Contracts.PestControl
                 $"[MoonContracts.PestControl] PEST_PLACEMENT_BEGIN readinessMode=" +
                 $"{(degradedReadiness ? "degraded-timeout" : "ready")} {readiness.ToDiagnosticString()}.");
 
-            if (TryResolveAuthoredPlacement(out PestControlTrapPlacement authored))
-            {
-                StampReadiness(authored, readiness, degradedReadiness);
-                if (!reserveOnSuccess || TryReservePlacement(authored))
+            // #1702 S16: authored poses in order, then the probe's ranked sites; the first whose
+            // cage volume is clear, whose lever side is reachable, and whose accessories and
+            // compound claim hold is the site. Only the winner used to be finalized, and nothing
+            // tested its finished volume, so a staircase through the cage was spawned rather than
+            // skipped. The decision lives in PestControlSiteResolver, which the regression drives.
+            var source = new ProductionSiteSource(readiness, degradedReadiness);
+
+            // The source's entrance and pose lookups fill this frame; the first candidate validates in the next.
+            yield return null;
+
+            PestControlTrapPlacement selected = null;
+            bool selectedAuthored = false;
+            int selectedIndex = -1;
+            IEnumerator resolve = PestControlSiteResolver.Resolve(
+                source,
+                PestControlPlacementMath.MaxSiteCandidates,
+                reserveOnSuccess,
+                (site, authored, index) =>
                 {
-                    LastResult = authored;
-                    LogProductionSelection(authored);
-                    onComplete?.Invoke(authored);
-                    yield break;
-                }
-            }
+                    selected = site;
+                    selectedAuthored = authored;
+                    selectedIndex = index;
+                });
+            while (resolve.MoveNext())
+                yield return resolve.Current;
 
-            PestControlTrapPlacement procedural = null;
-            IEnumerator probe = RunProbe(true, reserveOnSuccess: false, result => procedural = result);
-            while (probe.MoveNext())
-                yield return probe.Current;
-
-            if (procedural != null)
-                StampReadiness(procedural, readiness, degradedReadiness);
-
-            string failure = string.Empty;
-            bool accessoriesValid = procedural != null
-                                    && procedural.HasResult
-                                    && TryFinalizePlacementAccessories(procedural, out failure);
-            bool reservationValid = !reserveOnSuccess;
-            if (procedural != null
-                && procedural.HasResult
-                && procedural.MeetsMinimumFootprint
-                && accessoriesValid
-                && reserveOnSuccess)
+            if (selected == null)
             {
-                reservationValid = TryReservePlacement(procedural);
-            }
-
-            if (procedural == null
-                || !procedural.HasResult
-                || !procedural.MeetsMinimumFootprint
-                || !accessoriesValid
-                || !reservationValid)
-            {
-                var reasons = procedural != null
-                    ? procedural.GetProductionRejectionReasons(reserveOnSuccess)
-                    : new List<string> { "no-placement-result" };
-                if (!string.IsNullOrWhiteSpace(failure) && !reasons.Contains(failure))
-                    reasons.Add(failure);
+                PestControlTrapPlacement procedural = source.Procedural;
+                int rankedCount = source.RankedCount;
+                int tried = Math.Min(rankedCount, PestControlPlacementMath.MaxSiteCandidates);
+                List<string> reasons;
+                if (tried > 0)
+                    reasons = new List<string> { $"site-candidates-rejected {tried}/{rankedCount}", source.LastRejection };
+                else if (procedural != null)
+                    reasons = procedural.GetProductionRejectionReasons(reserveOnSuccess);
+                else
+                    reasons = new List<string> { "no-placement-result" };
                 string rejection = reasons.Count > 0
                     ? string.Join("; ", reasons)
                     : "production-validation-failed";
 
+                // The summary reads the last candidate's own state, so it goes before the status
+                // below folds the whole rejection into it.
+                LogResult(
+                    procedural ?? new PestControlTrapPlacement(),
+                    source.Site.Decision("none/" + (source.AuthoredCount + rankedCount)),
+                    reserveOnSuccess);
+
                 if (procedural != null)
                     procedural.ReservationStatus = "production-rejected " + rejection;
 
-                string source = procedural != null ? procedural.PlacementSource : "<none>";
+                string placementSource = procedural != null ? procedural.PlacementSource : "<none>";
                 string tile = procedural != null ? procedural.TileName : "<none>";
                 string coordinates = procedural != null && procedural.HasResult
                     ? $"({procedural.Center.x:0.00},{procedural.Center.y:0.00},{procedural.Center.z:0.00})"
@@ -135,7 +201,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                     ? procedural.FootprintMeters.ToString("0.00") + "m"
                     : "<none>";
                 ContractsBootstrap.Log?.LogWarning(
-                    $"[MoonContracts.PestControl] PEST_PLACEMENT_REJECTED source='{source}' tile='{tile}' " +
+                    $"[MoonContracts.PestControl] PEST_PLACEMENT_REJECTED source='{placementSource}' tile='{tile}' " +
                     $"center={coordinates} footprint={footprint} readiness='{(procedural != null ? procedural.ReadinessStatus : readiness.ToDiagnosticString())}' " +
                     $"reasons=[{rejection}].");
                 LastResult = procedural;
@@ -143,45 +209,23 @@ namespace Y4NGZCompany.Contracts.PestControl
                 yield break;
             }
 
-            procedural.PlacementSource = "procedural-open-area";
-            LastResult = procedural;
-            LogProductionSelection(procedural);
-            onComplete?.Invoke(procedural);
-        }
-
-        private static bool TryResolveAuthoredPlacement(out PestControlTrapPlacement placement)
-        {
-            placement = null;
-            if (!AuthoredInteriorPlacementStore.TryResolvePoses(
-                    AuthoredInteriorPlacementKinds.PestTrap,
-                    out List<AuthoredInteriorPlacementPose> poses)
-                || poses == null)
-            {
-                return false;
-            }
-
-            for (int i = 0; i < poses.Count; i++)
-            {
-                AuthoredInteriorPlacementPose pose = poses[i];
-                if (TryValidateAuthoredPose(pose, out placement, out List<string> reasons))
-                    return true;
-
-                AuthoredPlacementRoundReport.RecordValidationFailed(pose.Record, reasons);
-                ContractsBootstrap.Log?.LogWarning(
-                    $"[MoonContracts.PestControl] Authored pest-trap id='{pose.Record?.objectId ?? "<unknown>"}' " +
-                    $"rejected: {string.Join("; ", reasons)}. Falling back.");
-            }
-
-            placement = null;
-            return false;
+            string candidate = selectedAuthored
+                ? FormatCandidate("authored", selectedIndex, source.AuthoredCount)
+                : FormatCandidate("procedural", selectedIndex, source.RankedCount);
+            if (!selectedAuthored)
+                selected.PlacementSource = "procedural-open-area";
+            LastResult = selected;
+            LogResult(selected, source.Site.Decision(candidate), reserveOnSuccess);
+            LogProductionSelection(selected);
+            onComplete?.Invoke(selected);
         }
 
         private static bool TryValidateAuthoredPose(
             AuthoredInteriorPlacementPose pose,
             out PestControlTrapPlacement placement,
-            out List<string> reasons)
+            out string failure)
         {
-            reasons = new List<string>();
+            failure = string.Empty;
             placement = new PestControlTrapPlacement
             {
                 PlacementSource = string.IsNullOrWhiteSpace(pose.Source) ? "authored" : pose.Source,
@@ -191,7 +235,6 @@ namespace Y4NGZCompany.Contracts.PestControl
                 Center = pose.WorldPosition,
                 Yaw = pose.WorldRotation.eulerAngles.y,
                 FootprintMeters = MinFootprintMeters,
-                RingMeters = 0f,
                 Score = float.MaxValue,
                 MeetsMinimumFootprint = true,
                 IsBestEffort = false
@@ -199,7 +242,7 @@ namespace Y4NGZCompany.Contracts.PestControl
 
             if (pose.Tile == null)
             {
-                reasons.Add("resolved-tile-null");
+                failure = "resolved-tile-null";
                 return false;
             }
 
@@ -226,7 +269,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                     if (probe.x < bounds.min.x || probe.x > bounds.max.x || probe.z < bounds.min.z || probe.z > bounds.max.z)
                     {
                         placement.Rejections.Add(PestControlCellRejection.OutsideTile);
-                        reasons.Add("footprint-outside-tile");
+                        failure = "footprint-outside-tile";
                         return false;
                     }
 
@@ -234,7 +277,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                     if (!Physics.Raycast(probe + Vector3.up * 5f, Vector3.down, out RaycastHit floorHit, 12f, mask, QueryTriggerInteraction.Ignore))
                     {
                         placement.Rejections.Add(PestControlCellRejection.NoFloor);
-                        reasons.Add("missing-floor");
+                        failure = "missing-floor";
                         return false;
                     }
 
@@ -252,7 +295,7 @@ namespace Y4NGZCompany.Contracts.PestControl
                 if (Mathf.Abs(floor.y - floorY) > FloorPlaneToleranceMeters)
                 {
                     placement.Rejections.Add(PestControlCellRejection.FloorPlane);
-                    reasons.Add("uneven-floor-plane");
+                    failure = "uneven-floor-plane";
                     return false;
                 }
 
@@ -263,21 +306,21 @@ namespace Y4NGZCompany.Contracts.PestControl
                 if (clearance < MinCeilingMeters)
                 {
                     placement.Rejections.Add(PestControlCellRejection.Ceiling);
-                    reasons.Add($"ceiling-below-{MinCeilingMeters:0.00}m");
+                    failure = $"ceiling-below-{MinCeilingMeters:0.00}m";
                     return false;
                 }
 
                 if (HasClutter(floor, rotation, floorColliders[i], mask))
                 {
                     placement.Rejections.Add(PestControlCellRejection.Clutter);
-                    reasons.Add("footprint-cluttered");
+                    failure = "footprint-cluttered";
                     return false;
                 }
 
                 if (!NavMesh.SamplePosition(floor + Vector3.up * 0.1f, out _, NavSampleRadiusMeters, NavMesh.AllAreas))
                 {
                     placement.Rejections.Add(PestControlCellRejection.NavMesh);
-                    reasons.Add("footprint-off-navmesh");
+                    failure = "footprint-off-navmesh";
                     return false;
                 }
 
@@ -289,13 +332,6 @@ namespace Y4NGZCompany.Contracts.PestControl
             placement.CeilingClearanceMeters = ceilings[0];
             placement.MedianCeilingMeters = ceilings[ceilings.Count / 2];
             placement.HasResult = true;
-            if (!TryFinalizePlacementAccessories(placement, out string accessoryFailure))
-            {
-                reasons.Add(accessoryFailure);
-                placement.HasResult = false;
-                return false;
-            }
-
             return true;
         }
 
@@ -313,12 +349,26 @@ namespace Y4NGZCompany.Contracts.PestControl
                 return false;
             }
 
-            placement.LeverValidated = PestControlTrapAssembler.TryResolveLeverPose(
+            // The static +Z solver with the same room bounds the site check used. On the production
+            // path the site check has already turned the yaw, so this lands on the very slot it
+            // validated; the cage volume is not tested again.
+            if (!TryResolveCageRoom(placement, out Bounds roomBounds, out _))
+            {
+                placement.LeverValidated = false;
+                failure = "room-unknown";
+                placement.AccessoryValidationFailure = failure;
+                return false;
+            }
+
+            placement.LeverValidated = PestControlCageSite.TryResolveLeverPose(
                 placement.Center,
                 placement.Yaw,
-                placement.FootprintMeters,
+                CageSideMeters(placement),
+                null,
                 out placement.LeverPosition,
-                out placement.LeverRotation);
+                out placement.LeverRotation,
+                out _,
+                roomBounds);
             if (!placement.LeverValidated)
             {
                 failure = "lever-floor-unavailable";
@@ -464,6 +514,325 @@ namespace Y4NGZCompany.Contracts.PestControl
             placement.UsedDegradedReadiness = degraded;
             placement.ReadinessStatus =
                 (degraded ? "degraded-timeout " : "ready ") + readiness.ToDiagnosticString();
+        }
+
+        /// <summary>
+        /// #1702 S16, host only, once per candidate. The finished cage volume must hold no
+        /// facility geometry.
+        /// </summary>
+        private static bool TryCheckCageVolume(
+            PestControlTrapPlacement placement,
+            SiteCheckReport site,
+            out string rejection)
+        {
+            PestControlTrapAssembler.DeriveCageMetrics(
+                placement.CeilingClearanceMeters,
+                out float cageHeight,
+                out float restBottom,
+                out float postHeight);
+            float top = CageTopMeters(cageHeight, restBottom, postHeight);
+            site.TopMeters = top;
+
+            if (!PestControlCageSite.IsCageVolumeClear(placement.Center, placement.Yaw, CageSideMeters(placement), top, out Collider blocker))
+            {
+                site.VolumeToken = "fail(" + DescribeBlocker(blocker) + ")";
+                rejection = "cage-volume-blocked";
+                return false;
+            }
+
+            site.VolumeToken = "pass";
+            rejection = string.Empty;
+            return true;
+        }
+
+        /// <summary>
+        /// #1702 S16, host only, after the volume check. One side must give the lever level floor,
+        /// a clear operator stand and a complete NavMesh path from the nearest entrance, and the
+        /// lever and the stand must lie inside the tile the cage stands in with no wall between
+        /// them and the cage. On a pass the cage yaw is turned so that side is local +Z and the lever
+        /// pose is stamped before accessory finalization, the claim and the spawn read it; the trap
+        /// replicates that pose and every peer builds its lever there.
+        /// </summary>
+        private static bool TryCheckLeverSide(
+            PestControlTrapPlacement placement,
+            List<Vector3> entrances,
+            SiteCheckReport site,
+            out string rejection)
+        {
+            if (!TryResolveCageRoom(placement, out Bounds roomBounds, out Tile cageTile))
+            {
+                site.LeverToken = "fail(room-unknown)";
+                rejection = "room-unknown";
+                return false;
+            }
+
+            Vector3 entrance = InteriorAnchorService.GetNearestEntrancePoint(entrances, placement.Center);
+            if (!PestControlCageSite.TrySelectLeverYaw(
+                    placement.Center,
+                    placement.Yaw,
+                    CageSideMeters(placement),
+                    entrance,
+                    out float leverYaw,
+                    out Vector3 leverPosition,
+                    out Quaternion leverRotation,
+                    out Vector3 standPoint,
+                    out int sideRank,
+                    out string leverFailure,
+                    roomBounds))
+            {
+                site.LeverToken = "fail(" + leverFailure + ")";
+                rejection = "lever-side-unreachable";
+                return false;
+            }
+
+            site.LeverToken =
+                $"pass(side={sideRank},yaw={leverYaw:0.0}," +
+                $"pos=({leverPosition.x:0.0},{leverPosition.y:0.0},{leverPosition.z:0.0})," +
+                $"stand=({standPoint.x:0.0},{standPoint.y:0.0},{standPoint.z:0.0})," +
+                $"leverTile='{DescribeTileUnder(leverPosition)}',cageTile='{cageTile.name}')";
+            placement.Yaw = leverYaw;
+            placement.LeverPosition = leverPosition;
+            placement.LeverRotation = leverRotation;
+            placement.LeverValidated = true;
+            rejection = string.Empty;
+            return true;
+        }
+
+        /// <summary>
+        /// The room the lever must stay in: the placement's tile, else the tile owning the floor
+        /// collider under the cage centre. False when neither names a tile.
+        /// </summary>
+        private static bool TryResolveCageRoom(PestControlTrapPlacement placement, out Bounds bounds, out Tile tile)
+        {
+            tile = placement.Tile != null ? placement.Tile : FindTileUnder(placement.Center);
+            bounds = tile != null ? tile.Bounds : default;
+            return tile != null;
+        }
+
+        private static Tile FindTileUnder(Vector3 point)
+        {
+            InteriorAnchorService.RecordPhysicsQuery();
+            return Physics.Raycast(
+                    point + Vector3.up * FloorTileProbeLiftMeters,
+                    Vector3.down,
+                    out RaycastHit hit,
+                    FloorTileProbeLengthMeters,
+                    PestControlCageSite.FacilityMask,
+                    QueryTriggerInteraction.Ignore)
+                ? hit.collider.GetComponentInParent<Tile>()
+                : null;
+        }
+
+        private static string DescribeTileUnder(Vector3 point)
+        {
+            Tile tile = FindTileUnder(point);
+            return tile != null ? tile.name : "none";
+        }
+
+        /// <summary>The side PestControlTrapAssembler.Build clamps the replicated footprint to.</summary>
+        private static float CageSideMeters(PestControlTrapPlacement placement)
+        {
+            return Mathf.Clamp(placement.FootprintMeters, MinFootprintMeters * 0.5f, MaxFootprintMeters);
+        }
+
+        /// <summary>Top of the built rig above its floor: the winch heads or the raised cage top, whichever is higher.</summary>
+        private static float CageTopMeters(float cageHeight, float restBottom, float postHeight)
+        {
+            return Mathf.Max(postHeight + PestControlTrapAssembler.WinchHeadMeters, restBottom + cageHeight);
+        }
+
+        /// <summary>Names the collider in the cage volume, its layer and its root object (and its tile, when it has one).</summary>
+        private static string DescribeBlocker(Collider blocker)
+        {
+            if (blocker == null)
+                return "unknown";
+
+            int layer = blocker.gameObject.layer;
+            string layerName = LayerMask.LayerToName(layer);
+            Tile tile = blocker.GetComponentInParent<Tile>();
+            return $"'{blocker.name}' layer={(string.IsNullOrEmpty(layerName) ? layer.ToString() : $"{layerName}({layer})")} " +
+                   $"root='{blocker.transform.root.name}'" +
+                   (tile != null ? $" tile='{tile.name}'" : string.Empty);
+        }
+
+        private static string FormatCandidate(string source, int index, int count)
+        {
+            return $"{source}#{index + 1}/{count}";
+        }
+
+        private static void LogSiteReject(
+            string candidate,
+            PestControlTrapPlacement placement,
+            SiteCheckReport site,
+            string reason)
+        {
+            ContractsBootstrap.Log?.LogInfo(
+                $"[MoonContracts.PestControl] PEST_PLACEMENT_SITE_REJECT candidate={candidate} " +
+                $"source='{placement.PlacementSource}' tile='{placement.TileName}' " +
+                $"center=({placement.Center.x:0.0},{placement.Center.y:0.0},{placement.Center.z:0.0}) " +
+                $"footprint={placement.FootprintMeters:0.00}m yaw={placement.Yaw:0.0} top={site.TopText} " +
+                $"volumeCheck={site.VolumeToken} lever={site.LeverToken} reason='{reason}'.");
+        }
+
+        /// <summary>
+        /// #1702 S16. What the site check found for the candidate it ran on last; the rejection
+        /// lines and the one production summary read it. One per resolve.
+        /// </summary>
+        private sealed class SiteCheckReport
+        {
+            private const string NotRun = "fail(not-run)";
+
+            internal float TopMeters = float.NaN;
+            internal string VolumeToken = NotRun;
+            internal string LeverToken = NotRun;
+
+            internal string TopText => float.IsNaN(TopMeters) ? "none" : $"{TopMeters:0.00}m";
+
+            internal void Reset()
+            {
+                TopMeters = float.NaN;
+                VolumeToken = NotRun;
+                LeverToken = NotRun;
+            }
+
+            internal string Decision(string candidate)
+            {
+                return $"candidate={candidate} volumeCheck={VolumeToken} lever={LeverToken}";
+            }
+        }
+
+        /// <summary>
+        /// #1702 S16. The production side of <see cref="PestControlSiteResolver"/>: authored poses
+        /// from the store, the budgeted probe's ranked tiles and the physics site checks. One per
+        /// resolve; it carries the site report the rejection lines and the one summary read.
+        /// </summary>
+        private sealed class ProductionSiteSource : IPestControlSiteSource<PestControlTrapPlacement>
+        {
+            internal readonly SiteCheckReport Site = new SiteCheckReport();
+
+            // Fetched once per resolve: the entrance list is a fresh copy per call, and every
+            // candidate's lever side is pathed from whichever member is nearest to it. The poses are
+            // the ones prepared on the generation frame when they are ready.
+            private readonly List<Vector3> _entrances;
+            private readonly List<AuthoredInteriorPlacementPose> _poses;
+            private readonly List<TileScan> _ranked = new List<TileScan>();
+            private readonly HostFacilityPlacementReadiness _readiness;
+            private readonly bool _degradedReadiness;
+
+            internal ProductionSiteSource(HostFacilityPlacementReadiness readiness, bool degradedReadiness)
+            {
+                _readiness = readiness;
+                _degradedReadiness = degradedReadiness;
+                using (new MoonContractTimingScope("PestControl.Source.Entrances"))
+                    _entrances = InteriorAnchorService.GetInteriorEntrancePositions();
+                bool prepared;
+                using (new MoonContractTimingScope("PestControl.Source.Poses"))
+                    _poses = PreparedPoses.TakeOrResolve(CurrentDungeon(), ResolveAuthoredPoses, out prepared);
+                ContractsBootstrap.Log?.LogInfo(
+                    $"[MoonContracts.PestControl] PEST_POSES source={(prepared ? "prepared" : "resolved-now")} count={AuthoredCount}.");
+            }
+
+            /// <summary>The probe's result; each ranked candidate is applied to it in turn.</summary>
+            internal PestControlTrapPlacement Procedural { get; private set; }
+
+            /// <summary>Why the most recently rejected candidate failed.</summary>
+            internal string LastRejection { get; private set; } = string.Empty;
+
+            public int AuthoredCount => _poses != null ? _poses.Count : 0;
+
+            public int RankedCount => Procedural != null ? _ranked.Count : 0;
+
+            public IEnumerator ScanRanked()
+            {
+                // The procedural tokens must not describe the last authored pose.
+                Site.Reset();
+                IEnumerator probe = RunProbe(true, reserveOnSuccess: false, result => Procedural = result, _ranked);
+                while (probe.MoveNext())
+                    yield return probe.Current;
+
+                StampReadiness(Procedural, _readiness, _degradedReadiness);
+            }
+
+            public bool TryLoad(bool authored, int index, out PestControlTrapPlacement site, out string failure)
+            {
+                Site.Reset();
+                if (authored)
+                {
+                    using (new MoonContractTimingScope("PestControl.Resolve.Pose"))
+                    {
+                        if (!TryValidateAuthoredPose(_poses[index], out site, out failure))
+                            return false;
+                    }
+
+                    StampReadiness(site, _readiness, _degradedReadiness);
+                    return true;
+                }
+
+                site = Procedural;
+                Apply(site, _ranked[index], meetsMinimum: true);
+                // Nothing an earlier candidate left behind may describe this one.
+                site.LeverValidated = false;
+                site.AccessoryValidationFailure = string.Empty;
+                site.ReservationStatus = "not-reserved";
+                failure = string.Empty;
+                return true;
+            }
+
+            public bool CheckVolume(PestControlTrapPlacement site, out string failure)
+            {
+                using (new MoonContractTimingScope("PestControl.Resolve.Volume"))
+                    return TryCheckCageVolume(site, Site, out failure);
+            }
+
+            public bool CheckLever(PestControlTrapPlacement site, out string failure)
+            {
+                using (new MoonContractTimingScope("PestControl.Resolve.Lever"))
+                    return TryCheckLeverSide(site, _entrances, Site, out failure);
+            }
+
+            public bool FinalizeAccessories(PestControlTrapPlacement site, out string failure)
+            {
+                using (new MoonContractTimingScope("PestControl.Resolve.Accessories"))
+                    return TryFinalizePlacementAccessories(site, out failure);
+            }
+
+            public bool Reserve(PestControlTrapPlacement site, out string failure)
+            {
+                bool reserved;
+                using (new MoonContractTimingScope("PestControl.Resolve.Reserve"))
+                    reserved = TryReservePlacement(site);
+                if (reserved)
+                {
+                    failure = string.Empty;
+                    return true;
+                }
+
+                failure = "reservation " + site.ReservationStatus;
+                return false;
+            }
+
+            public void Rejected(
+                PestControlTrapPlacement site,
+                bool authored,
+                int index,
+                int count,
+                PestControlSiteStage stage,
+                string failure)
+            {
+                LastRejection = failure;
+                // A pose that fails a check is a failed authored placement. A lost claim is not the
+                // pose's fault, and TryReservePlacement has already warned about it.
+                if (authored && stage != PestControlSiteStage.Reservation)
+                {
+                    AuthoredInteriorPlacementPose pose = _poses[index];
+                    AuthoredPlacementRoundReport.RecordValidationFailed(pose.Record, new[] { failure });
+                    ContractsBootstrap.Log?.LogWarning(
+                        $"[MoonContracts.PestControl] Authored pest-trap id='{pose.Record?.objectId ?? "<unknown>"}' " +
+                        $"rejected: {failure}. Falling back.");
+                }
+
+                LogSiteReject(FormatCandidate(authored ? "authored" : "procedural", index, count), site, Site, failure);
+            }
         }
     }
 }

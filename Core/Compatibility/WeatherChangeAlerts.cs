@@ -8,7 +8,7 @@ using Y4NGZCompany.Contracts._Shared;
 namespace Y4NGZCompany.Core.Compatibility
 {
     /// <summary>
-    /// #727. Mid-round weather change alerts for the contract card's alert belt.
+    /// Mid-round weather change alerts for the contract card's alert belt.
     ///
     /// Detection is mod-agnostic on purpose: every weather mod that changes conditions
     /// mid-round (WeatherRegistry's own controller, WeatherTweaks on top of it) writes the
@@ -36,8 +36,6 @@ namespace Y4NGZCompany.Core.Compatibility
         private static bool _baselineValid;
         private static LevelWeatherType _baselineLevelWeather;
         private static LevelWeatherType _baselineTimeOfDayWeather;
-
-        internal static bool IsWeatherRegistryLoaded => _registryLoaded;
 
         /// <summary>
         /// Called from the contract card's live poll. Establishes a baseline on the first
@@ -97,7 +95,7 @@ namespace Y4NGZCompany.Core.Compatibility
             return $"CODE {(int)weather}";
         }
 
-        private static string TryGetRegistryName(LevelWeatherType weather)
+        internal static string TryGetRegistryName(LevelWeatherType weather)
         {
             if (!_registryLoaded)
                 return null;

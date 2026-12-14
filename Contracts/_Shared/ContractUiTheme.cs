@@ -43,40 +43,45 @@ namespace Y4NGZCompany.Contracts._Shared
             }
         }
 
+        /// <summary>
+        /// The card frame's ink. Under Vanilla it is <see cref="HudAccent"/>, so the frame, text and glints stay one
+        /// orange. Another HUD theme keeps the clock frame's tint: Core forces the effective
+        /// colour preset to Default under every such theme, so no preset repaints that frame.
+        /// </summary>
         internal static Color HudFrame
         {
             get
             {
+                if (UiThemeState.CurrentHudTheme == HudTheme.Vanilla)
+                    return HudAccent;
+
                 var frame = ClockFrame;
-                if (!BlueMode && !GreenMode && frame != null)
+                if (frame != null)
                 {
                     Color tint = frame.color;
-                    tint.a = HudAccent.a; // Arrival/fade animation must not hide the contract.
+                    tint.a = HudAccent.a;
                     return tint;
                 }
+
                 return HudAccent;
             }
         }
 
         internal static UiColorTheme CurrentTheme => UiTheme.CurrentTheme;
-        internal static bool BlueMode => UiTheme.BlueMode;
-        internal static bool GreenMode => UiTheme.GreenMode;
 
-        internal static Color Accent => UiTheme.Palette.Accent;
-
-        // Sample before camera post-processing; keep other surfaces on the house palette.
+        /// <summary>
+        /// The card's ink (<see cref="ContractHudInkPolicy"/>): under the Vanilla HUD theme the effective
+        /// colour preset's palette accent, so the Vanilla preset draws the Vanilla table's accent, the stock HUD's own
+        /// orange; Hairline keeps the clock ink. Read every frame: allocation-free, and the clock is
+        /// read only while a theme keeps its own ink.
+        /// </summary>
         internal static Color HudAccent
         {
             get
             {
-                var clock = HUDManager.Instance != null ? HUDManager.Instance.clockNumber : null;
-                if (!BlueMode && !GreenMode && clock != null)
-                {
-                    Color tint = clock.color;
-                    tint.a = Accent.a; // Clock animations must not hide the contract.
-                    return tint;
-                }
-                return Accent;
+                var hud = ContractHudInkPolicy.KeepsThemeInk ? HUDManager.Instance : null;
+                var clock = hud != null ? hud.clockNumber : null;
+                return ContractHudInkPolicy.Resolve(clock != null ? clock.color : (Color?)null);
             }
         }
 
@@ -85,8 +90,6 @@ namespace Y4NGZCompany.Contracts._Shared
         internal static Color AccentDim => UiTheme.Palette.Dim;
 
         internal static Color Border => UiTheme.Palette.Border;
-
-        internal static Color PanelBackground => UiTheme.Palette.Panel;
 
         internal static Color White => UiTheme.Palette.White;
 
@@ -101,5 +104,50 @@ namespace Y4NGZCompany.Contracts._Shared
         internal static string WhiteHex => UiTheme.Palette.WhiteHex;
         internal static string WarningHex => UiTheme.Palette.WarningHex;
         internal static string DangerHex => UiTheme.Palette.DangerHex;
+
+        /// <summary>The palette white at the dim accent's opacity (<see cref="AccentDim"/>.a): the stack's sub rows.</summary>
+        internal static string DimWhiteHex => "#" + ColorUtility.ToHtmlStringRGBA(UiPalette.WithAlpha(White, AccentDim.a));
+
+        /// <summary>
+        /// The Vanilla card styles' inks for the stack composer. Builds five hex strings, so the card caches
+        /// it and rebuilds it on a preset change, never per frame.
+        /// </summary>
+        // B7-F9: brighter danger ink for dark HUD card rows so 3rd-line fault/status alerts stay readable.
+        internal const string HudDangerHex = "#FF5A4EFF";
+
+        internal static ContractHudStackInks StackInks()
+            => new ContractHudStackInks(HudAccentHex, WhiteHex, DimHex, DimWhiteHex, HudDangerHex);
+
+        /// <summary>
+        /// The card's colour sources. Always the Vanilla look; a HUD theme takes the card
+        /// over only through its package's ContractCard renderer (ContractHudThemeBinding).
+        /// </summary>
+        internal static ContractHudCardLook CardLook => ContractHudSkinPolicy.CardLook;
+
+        /// <summary>The colour of a card role: the members above, unchanged.</summary>
+        internal static Color Role(ContractHudColorRole role)
+        {
+            switch (role)
+            {
+                case ContractHudColorRole.HudFrame: return HudFrame;
+                case ContractHudColorRole.AccentDim: return AccentDim;
+                case ContractHudColorRole.Warning: return Warning;
+                case ContractHudColorRole.Danger: return Danger;
+                default: return HudAccent;
+            }
+        }
+
+        /// <summary><see cref="Role"/> as a TextMeshPro colour literal: the existing hex members.</summary>
+        internal static string RoleHex(ContractHudColorRole role)
+        {
+            switch (role)
+            {
+                case ContractHudColorRole.AccentDim: return DimHex;
+                case ContractHudColorRole.Warning: return WarningHex;
+                case ContractHudColorRole.Danger: return DangerHex;
+                case ContractHudColorRole.HudFrame: return "#" + ColorUtility.ToHtmlStringRGBA(HudFrame);
+                default: return HudAccentHex;
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-// #1018 S4: the idle Action's RULES - the phases one idle episode passes through, the closed
+// The idle Action's RULES - the phases one idle episode passes through, the closed
 // successor vocabulary, and the pure ranking that hands a bounded hold exactly one thing to do
 // next.
 //
@@ -13,7 +13,7 @@
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     /// <summary>
-    /// #1018 S4: what an idle member is doing right now. Every value but <c>None</c> carries an
+    /// What an idle member is doing right now. Every value but <c>None</c> carries an
     /// expiry, which is the whole of the exit criterion "no idle hold without an expiry".
     /// </summary>
     internal enum BlacksiteIdlePhase : byte
@@ -25,13 +25,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         Hold = 1,
         /// <summary>Walking to exactly one ranked successor, under that successor's own expiry.</summary>
         Successor = 2,
-        /// <summary>Every successor was refused. The rally ladder's point, with the Idle lease's
-        /// own ceiling, and the planner told to replan now.</summary>
+        /// <summary>Every successor was refused. The rally ladder's point, held for the rally
+        /// dwell, and the planner told to replan now.</summary>
         Rally = 3
     }
 
     /// <summary>
-    /// #1018 S4: the purposeful things a bounded idle hold can end in. Closed and ordered; the
+    /// The purposeful things a bounded idle hold can end in. Closed and ordered; the
     /// ranking in <see cref="BlacksiteIdleActionPolicy.Rank"/> is the only producer.
     /// </summary>
     internal enum BlacksiteIdleSuccessor : byte
@@ -50,35 +50,33 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     }
 
     /// <summary>
-    /// #1018 S4: the bounds and the ranking. Pure, total and closed - for any set of proved
+    /// The bounds and the ranking. Pure, total and closed - for any set of proved
     /// candidates and any rejection mask this class returns exactly one successor and a positive
     /// number of seconds for it, which is how "every idle hold ends in a purposeful successor"
-    /// survives without touching a score curve (design note C.7).
+    /// survives without touching a score curve.
     /// </summary>
     internal static partial class BlacksiteIdleActionPolicy
     {
         /// <summary>
-        /// #1018 S4: the whole hold phase, not one look.
+        /// The whole hold phase, not one look.
         ///
-        /// The derivation and the Human call it carries are design note A.4 and G6: today the
-        /// per-target sweep hold is <c>BlacksiteMotionPolicy.SweepHoldMinSeconds</c> 3 to
+        /// The per-target sweep hold is <c>BlacksiteMotionPolicy.SweepHoldMinSeconds</c> 3 to
         /// <c>SweepHoldMaxSeconds</c> 6 over as many targets as the room has doorways and corners,
-        /// commonly five to seven, so an idle episode is 15 to 40 s of continuous purposeful
-        /// standing re-armed every 4 s. Six seconds is #1018's own number and it is a REDUCTION of
-        /// the per-episode look count, not a tightening of an existing 6 s rule. The sweep stays
-        /// armed through a <see cref="BlacksiteIdleSuccessor.GuardPost"/> successor (G6's adopted
-        /// recommendation), so an episode still produces several looks while no hold is unbounded.
+        /// commonly five to seven, so an idle episode would be 15 to 40 s of continuous purposeful
+        /// standing re-armed every 4 s. Six seconds is a REDUCTION of
+        /// the per-episode look count. The sweep stays
+        /// armed through a <see cref="BlacksiteIdleSuccessor.GuardPost"/> successor,
+        /// so an episode still produces several looks while no hold is unbounded.
         /// </summary>
         internal const float HoldSeconds = 6f;
 
         /// <summary>
         /// The default life each successor kind carries when the proved point did not name one: the
         /// idle step's own declared dwell - the walk to the point and the stand on it - after which
-        /// the action re-ranks. #1293 R2: these are the idle action's numbers, no longer quoted from
-        /// the deleted <c>BlacksiteRaidJob</c> budgets (values unchanged: a cover step 15 s, a
-        /// frontier tile and a regroup 22 s). A stalled walk is the progress ledger's miss. A post
-        /// lives 17 s: the longest patrol dwell (<see cref="BlacksitePatrolPolicy.MaxDwellSeconds"/>)
-        /// plus two seconds for the next waypoint's leg, so it never expires first (#874 Q6).
+        /// the action re-ranks. A cover step lives 15 s, a frontier tile and a regroup 22 s. A stalled
+        /// walk is the progress ledger's miss. A post lives 17 s: the longest patrol dwell
+        /// (<see cref="BlacksitePatrolPolicy.MaxDwellSeconds"/>) plus two seconds for the next
+        /// waypoint's leg, so it never expires first.
         /// </summary>
         internal const float CoverSeconds = 15f;
         internal const float FrontierSeconds = 22f;
@@ -86,8 +84,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal const float PostSeconds = BlacksitePatrolPolicy.MaxDwellSeconds + 2f;
 
         /// <summary>
-        /// The terminal's own declared dwell at the rally point, 15 s (the value the Idle lease
-        /// ceiling had before #874 S4 deleted the lease book).
+        /// The terminal's own declared dwell at the rally point, 15 s.
         /// </summary>
         internal const float RallySeconds = 15f;
 
@@ -111,7 +108,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             => (byte)(rejected | Bit(successor));
 
         /// <summary>
-        /// #1018 S4: the successor ranking (design note C.4). Ranked, first applicable wins.
+        /// The successor ranking. Ranked, first applicable wins.
         ///
         /// <list type="number">
         /// <item><see cref="BlacksiteIdleSuccessor.CoverStep"/> - the member is standing on the
@@ -122,7 +119,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// route and a frontier is proved. That precondition is exactly
         /// <see cref="BlacksiteIdlePolicy.IssuesRoutelessDestination"/>'s rule: with a route in
         /// force nothing else is walking anywhere either, so a held observation is the right
-        /// answer and #990 S16 D3's routeless case is the one that walks.</item>
+        /// answer and the routeless case is the one that walks.</item>
         /// <item><see cref="BlacksiteIdleSuccessor.Regroup"/> - the member is separated from the
         /// lead and a regroup point is proved. The lead's own storey test
         /// (<see cref="BlacksiteResponsePolicy.OffStorey"/>, 4 m) is the planner's: it only proves
@@ -136,7 +133,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         ///
         /// The terminal is deliberately NOT refusable: its own bit exists so <see cref="Bit"/> is
         /// total over the enum, but a mask that refuses it still gets it, because a hold with
-        /// nowhere to go is the failure S4 exists to delete. That is what makes this function total
+        /// nowhere to go is the failure this ranking exists to prevent. That is what makes this function total
         /// (see <see cref="AlwaysTerminates"/>) and why it can never answer
         /// <see cref="BlacksiteIdleSuccessor.None"/>.
         /// </summary>
@@ -164,7 +161,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// The expiry one successor carries, from the seconds the planner proved with the point.
         /// Never zero: a proved point that named no life falls back to its kind's own dwell above,
         /// and the terminal is always the rally dwell. A zero here would be an idle hold
-        /// with no expiry, which is the thing #1018 deletes.
+        /// with no expiry, which the idle action never has.
         /// </summary>
         internal static float SecondsFor(BlacksiteIdleSuccessor successor,
             float coverSeconds, float frontierSeconds, float regroupSeconds, float postSeconds)
@@ -184,7 +181,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <summary>
         /// The invariant, stated as a function: a bounded hold always has somewhere to go next.
         ///
-        /// #1018 S4 (fix batch 1, SF13): this is a TAUTOLOGY, deliberately and by construction, and
+        /// This is a TAUTOLOGY, deliberately and by construction, and
         /// saying so is the point. <see cref="Rank"/>'s last statement is an unconditional
         /// <c>return RallyHold</c> and the terminal is not refusable, so there is no input for
         /// which the ranking can answer <see cref="BlacksiteIdleSuccessor.None"/> - which is exactly

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 
 namespace Y4NGZCompany.Contracts._Shared
@@ -21,22 +22,20 @@ namespace Y4NGZCompany.Contracts._Shared
         /// The act line for one credit, worded for <paramref name="count"/>. Contract-level
         /// outcomes return empty: the DIRECTIVE box already states success or failure, so a note
         /// would only repeat it, and <c>RecordProgressionEvent</c> drops the credit on the empty
-        /// string. A merged credit is re-worded whenever its count rises, so this is called at
-        /// render time and not once at the first act.
+        /// string. The #1195 side-objective kinds return empty too: they are not contract acts, and
+        /// their Notes wording is <see cref="DescribeSideObjective"/> (#1684). A merged credit is
+        /// re-worded whenever its count rises, so this is called at render time and not once at the
+        /// first act.
         /// </summary>
         internal static string DescribeAct(ContractProgressionEventKind kind, bool auditLever, int count)
         {
             count = Math.Max(1, count);
             switch (kind)
             {
-                case ContractProgressionEventKind.DefuseCorrectWire:
-                    return count == 1 ? "Cut the correct wire" : $"Cut {FormatCount(count, "correct wire")}";
-                case ContractProgressionEventKind.DefuseCorrectCode:
-                    return "Entered the defuse code";
                 case ContractProgressionEventKind.WhistleblowerSighted:
-                    return "Spotted the Whistleblower";
+                    return "Spotted the witness";
                 case ContractProgressionEventKind.WhistleblowerNeutralized:
-                    return "Killed the Whistleblower";
+                    return "Completed the witness objective";
                 case ContractProgressionEventKind.SurveyDronePlaced:
                     return count == 1 ? "Planted a survey beacon" : $"Planted {FormatCount(count, "survey beacon")}";
                 case ContractProgressionEventKind.BlackoutBreakerRestored:
@@ -120,7 +119,6 @@ namespace Y4NGZCompany.Contracts._Shared
                 case ContractProgressionEventKind.BlackoutBreakerRestored:
                 case ContractProgressionEventKind.BlackoutAuditRestored:
                 case ContractProgressionEventKind.SurveyDronePlaced:
-                case ContractProgressionEventKind.DefuseCorrectWire:
                 case ContractProgressionEventKind.PestControlCompleted:
                 case ContractProgressionEventKind.PestControlCapture:
                 case ContractProgressionEventKind.LguHoardingBugExterminated:
@@ -169,6 +167,121 @@ namespace Y4NGZCompany.Contracts._Shared
         internal static string BuildPayloadLine(string bullet, string duration)
         {
             return $"{bullet} Piloted the cart {duration}";
+        }
+
+        /// <summary>
+        /// #1684: the longest a side-objective Notes line may run, bullet and space included
+        /// (<c>"&gt; " + label</c>). Every fallback below exists to stay inside it.
+        /// </summary>
+        internal const int SideObjectiveLineMaxLength = 40;
+
+        /// <summary>
+        /// #1684: the Notes label (no bullet) for a side objective a player completed or claimed.
+        /// These are not contract acts, so <see cref="DescribeAct"/> stays empty for the three
+        /// side-objective kinds; this is their wording. <paramref name="source"/> is the
+        /// <see cref="ContractProgressionEventIds"/> source token and <paramref name="title"/> the
+        /// event's short display name (<c>Grand Armory</c>, <c>Crowd</c>, <c>Crashed Ship</c>):
+        /// <list type="bullet">
+        /// <item><c>crashedship</c>: <c>Searched the crashed ship</c>.</item>
+        /// <item><c>trial</c>: <c>Completed the {title} trial</c>; blank or too long reads
+        /// <c>Completed the trial</c>.</item>
+        /// <item>an interior or any other source: <c>Completed the {title} objective</c>; too long
+        /// drops the noun (<c>Completed the {title}</c>); still too long or blank reads
+        /// <c>Completed an optional objective</c>.</item>
+        /// </list>
+        /// "Too long" means the rendered line would exceed <see cref="SideObjectiveLineMaxLength"/>.
+        /// </summary>
+        internal static string DescribeSideObjective(string source, string title)
+        {
+            if (string.Equals(source, ContractProgressionEventIds.SideObjectiveSourceCrashedShip, StringComparison.OrdinalIgnoreCase))
+                return "Searched the crashed ship";
+
+            string name = string.IsNullOrWhiteSpace(title) ? null : title.Trim();
+            if (string.Equals(source, ContractProgressionEventIds.SideObjectiveSourceTrial, StringComparison.OrdinalIgnoreCase))
+            {
+                string trial = name == null ? null : $"Completed the {name} trial";
+                return trial != null && FitsSideObjectiveLine(trial) ? trial : "Completed the trial";
+            }
+
+            if (name != null)
+            {
+                string named = $"Completed the {name} objective";
+                if (FitsSideObjectiveLine(named))
+                    return named;
+                string shorter = $"Completed the {name}";
+                if (FitsSideObjectiveLine(shorter))
+                    return shorter;
+            }
+
+            return "Completed an optional objective";
+        }
+
+        private static bool FitsSideObjectiveLine(string label)
+        {
+            // "> " in front: the bullet and its space.
+            return label.Length + 2 <= SideObjectiveLineMaxLength;
+        }
+
+        /// <summary>#1684: the three side-objective kinds, which never take an act line.</summary>
+        internal static bool IsSideObjectiveKind(ContractProgressionEventKind kind)
+        {
+            return kind == ContractProgressionEventKind.SideObjectiveStepCompleted
+                || kind == ContractProgressionEventKind.SideObjectiveCompleted
+                || kind == ContractProgressionEventKind.SideObjectiveRewardClaimed;
+        }
+
+        /// <summary>
+        /// #1684: whether a side-objective event writes a Notes line, and for which objective. Only a
+        /// completion or a reward claim credited to one player does. A step never does, and neither
+        /// does a crew award - a <c>.crew.</c> fan-out copy (<paramref name="eventId"/>'s shape) or a
+        /// <paramref name="crewWide"/> one - because nobody in particular did it. The completion and
+        /// the claim of one objective answer the same <paramref name="source"/> and
+        /// <paramref name="entry"/>, so the caller keeps one line per pair per player, never "x2".
+        /// </summary>
+        internal static bool TryReadSideObjectiveNote(
+            ContractProgressionEventKind kind, bool crewWide, string eventId, out string source, out string entry)
+        {
+            source = null;
+            entry = null;
+            if ((kind != ContractProgressionEventKind.SideObjectiveCompleted
+                    && kind != ContractProgressionEventKind.SideObjectiveRewardClaimed)
+                || crewWide
+                || !ContractProgressionEventIds.TryParseSideObjective(eventId, out string parsedSource, out string parsedEntry, out bool crewFanOut)
+                || crewFanOut)
+            {
+                return false;
+            }
+
+            source = parsedSource;
+            entry = parsedEntry;
+            return true;
+        }
+
+        /// <summary>
+        /// #1684: the XP one side-objective Notes line of <paramref name="playerIndex"/> shows.
+        /// Y4NGZUpgrades records that XP under kind-only keys,
+        /// <see cref="PerformanceReportXpAmounts.SubObjective"/> of the kind name
+        /// (<c>subobjective.sideobjectivecompleted</c>, <c>subobjective.sideobjectiverewardclaimed</c>),
+        /// so a key cannot say which objective it paid for. Each kind's amount is shown once per
+        /// player: on the first line, in Notes candidate order, that <paramref name="lineKinds"/>
+        /// names it; a later line fed by a kind already in <paramref name="spentKinds"/> adds nothing
+        /// for it, so two side objectives in one round never both read the summed amount.
+        /// <paramref name="spentKinds"/> starts empty for each player and is filled here. A crew
+        /// share (<c>crew.subobjective.*</c>) is never read, so it decorates nothing.
+        /// </summary>
+        internal static int TakeSideObjectiveXp(
+            int playerIndex,
+            HashSet<ContractProgressionEventKind> lineKinds,
+            HashSet<ContractProgressionEventKind> spentKinds)
+        {
+            int amount = 0;
+            foreach (ContractProgressionEventKind kind in lineKinds)
+            {
+                if (spentKinds.Add(kind))
+                    amount += PerformanceReportXpAmounts.AmountFor(playerIndex, PerformanceReportXpAmounts.SubObjective(kind.ToString()));
+            }
+
+            return amount;
         }
 
         internal static string FormatCount(int count, string noun)

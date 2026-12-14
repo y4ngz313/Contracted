@@ -79,8 +79,6 @@ namespace Y4NGZCompany.Escalations.Bundy
         private Transform[] _segmentEnds;
         private int _resolvedCount;
 
-        internal int ResolvedCount => _resolvedCount;
-
         internal bool TryResolve(Animator animator, Vector3 contactPoint, out Match match)
         {
             match = default;

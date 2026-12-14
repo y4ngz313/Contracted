@@ -11,13 +11,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
     {
         /// <summary>The attempt achieved its goal (acquired, staged, loaded).</summary>
         Completed,
-        /// <summary>Something outside the squad's control ended it (casualty, theft, stun, cleanup).</summary>
+        /// <summary>Something outside the squad's control ended it (casualty, theft, stun, cleanup, a handoff or a dispatch; #1305 J2 Threat/Stunned/PlayerTook/HolderLost).</summary>
         Interrupted,
-        /// <summary>A deliberate handoff to a better-placed operator, or a dispatch elsewhere.</summary>
-        Reassigned,
-        /// <summary>The attempt did not progress: the monitor's stalled answer released the holder, a carrier's drop, or (#1305 G4) a cart lease with no new best.</summary>
+        /// <summary>The attempt did not progress: the monitor's stalled answer released the holder or a carrier, or (#1305 G4) a cart lease with no new best.</summary>
         ProgressBudget,
-        /// <summary>Abandoned after a physical block: the cargo lift ran out, or the cart's stuck verdict answered a drop (#1233 S1).</summary>
+        /// <summary>Abandoned after a physical block: the cargo lift ran out, or the record's stuck memory answered a release (#1233 S1, #1305 J2).</summary>
         Abandoned,
         /// <summary>The attempt was terminated without a result (record or object no longer valid).</summary>
         Invalidated,
@@ -35,7 +33,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// complete navmesh path from where he stands to the standing point. One report decides; a
         /// probe from the tile's entrance is never a verdict, and a close by a holder in the other
         /// world (or a handoff, or a stranded body) makes none. Not one refused ring like
-        /// ApproachUnreachable. Written only by ReleaseJob (HolderReach).
+        /// ApproachUnreachable. Written only by Release (HolderReach, #1305 J2).
         /// </summary>
         Unreachable,
         /// <summary>
@@ -51,7 +49,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         RoundEnded,
         /// <summary>#1305 G4: a cart lease ended without progress and no ring candidate around the handle passed the cart's pose gates.</summary>
         NoDeliverablePose,
-        /// <summary>#1305 G4: a cart whose stuck verdict latched (no cart route) where no ship device lifts it, written off by AbandonCargo; #1305 H3: also a Carried attempt dropped because the coupled cart reports no plan, which returns the record to Available.</summary>
+        /// <summary>#1305 G4: a stuck cart (no cart route) where no ship device lifts it, written off by AbandonCargo; #1305 H3 / J2: also a Carried attempt released PlanRefused because the coupled cart reports no plan.</summary>
         NoCartRoute
     }
 }

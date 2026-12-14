@@ -7,8 +7,8 @@ namespace Y4NGZCompany.Contracts._Shared
         // always shows it in the contract tag (#874 S6); DisplayName is for every other surface.
         internal readonly string ShortName;
         internal readonly string Title;
-        internal readonly string Briefing;
-        // What the crew actually has to do, sized for two wrapped terminal box lines.
+        // Plain words for what the crew does, shown in the ShipSystems MOONS detail box.
+        // Must word-wrap to at most three 58-column lines; ContractCatalogRegression checks it.
         internal readonly string GameplayDescription;
         // One-line objective for the ship monitor.
         internal readonly string Objective;
@@ -18,7 +18,6 @@ namespace Y4NGZCompany.Contracts._Shared
             string displayName,
             string shortName,
             string title,
-            string briefing,
             string gameplayDescription,
             string objective,
             string art = "")
@@ -26,7 +25,6 @@ namespace Y4NGZCompany.Contracts._Shared
             DisplayName = displayName;
             ShortName = shortName;
             Title = title;
-            Briefing = briefing;
             GameplayDescription = gameplayDescription;
             Objective = objective;
             Art = art ?? string.Empty;

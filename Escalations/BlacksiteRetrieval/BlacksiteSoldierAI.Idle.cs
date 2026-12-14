@@ -42,7 +42,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // its own copy of the point and the facing it committed to and never re-reads a set that may
         // have been re-proved under it mid-walk (fix batch 1, SF6).
         private Vector3 _idleSuccessorGoal, _idleSuccessorFacing;
-        private long _idleFrontierDoorway;
 
         // #1018 S4 (fix batch 2, S1): the issuer tokens, interned. "idle:" + _idleSuccessor built a
         // string on every frame of every walking successor, on a method that is entered every frame
@@ -139,7 +138,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _idleExpiresAt = 0f;
             _idleRejected = BlacksiteIdleActionPolicy.NoneRejected;
             _idleSequence = 0;
-            _idleFrontierDoorway = 0L;
             _idleSweepArmed = false;
             if (_facingSweeping) EndFacingSweep();
         }
@@ -223,17 +221,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _idleSuccessorGoal = point; _idleSuccessorFacing = facing;
             _idleGoal = point; _hasIdleGoal = true; _idleAtGoal = false;
             _idleExpiresAt = now + BlacksiteIdleActionPolicy.SecondsFor(ranked, in set);
-            // #990 S16 D3 (fix batch 1, B3): the 90 s doorway stamp belongs to an ISSUE. The planner
-            // proved the doorway without spending it; taking it here is what spends it, so a
-            // doorway nobody was ever sent to stays a candidate.
-            _idleFrontierDoorway = 0L;
+            // #990 S16 D3 (fix batch 1, B3), #1305 J3 R32: taking the frontier doorway, not proving
+            // it, is what sends him into the room beyond, so the planner records it here.
             if (ranked == BlacksiteIdleSuccessor.FrontierTile && TryGetMission(out var mission)
-                && mission.Objectives != null
-                && mission.Objectives.Planner.TryGetFrontierDoorway(NetworkObjectId, out long doorway))
-            {
-                _idleFrontierDoorway = doorway;
-                mission.Objectives.Planner.NoteFrontierTaken(NetworkObjectId, doorway);
-            }
+                && mission.Objectives != null)
+                mission.Objectives.Planner.NoteFrontierTaken(NetworkObjectId);
             // #1018 S4 (fix batch 2, B1): the sweep ends on taking ANY successor, a GuardPost
             // included, because a member that has been told to walk somewhere is walking - and the
             // FacingSweep lease outranks Idle, so a sweep left armed over a walk holds the body

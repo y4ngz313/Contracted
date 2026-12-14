@@ -69,8 +69,8 @@ namespace Y4NGZCompany.Contracts._Shared
         /// row (Total of one) seen complete has its key added to <paramref name="pinnedKeys"/>; a
         /// later read of the same key as incomplete and not failed is rewritten complete in place
         /// and the key is appended to <paramref name="regressedKeys"/> so the caller can log the
-        /// provider bug once. Counted rows and status rows are left alone: their counters are
-        /// allowed to move, and pinning them would hide a genuinely reopened step.
+        /// provider bug once. Counted rows, status rows and actions marked CanReopen
+        /// can legitimately go backwards.
         /// </summary>
         internal static void PinCompletedActions(
             IList<MoonContractObjective> objectives, ISet<string> pinnedKeys, IList<string> regressedKeys)
@@ -79,7 +79,7 @@ namespace Y4NGZCompany.Contracts._Shared
             for (int i = 0; i < objectives.Count; i++)
             {
                 var objective = objectives[i];
-                if (objective.Kind != MoonContractObjectiveKind.Action || objective.Total != 1 || objective.IsFailed) continue;
+                if (objective.Kind != MoonContractObjectiveKind.Action || objective.Total != 1 || objective.IsFailed || objective.CanReopen) continue;
                 if (objective.IsComplete) { pinnedKeys.Add(objective.SignatureKey); continue; }
                 if (!pinnedKeys.Contains(objective.SignatureKey)) continue;
                 objectives[i] = new MoonContractObjective(objective.Text, objective.Total, objective.Total, false,
@@ -112,6 +112,13 @@ namespace Y4NGZCompany.Contracts._Shared
         {
             string title = Escape(name);
             return struck ? "<s>" + title + "</s>" : title;
+        }
+
+        // #1614: providers carry counts as data so every card surface appends them exactly once.
+        internal static string WithCounter(in MoonContractObjective o)
+        {
+            string text = Escape(o.Text);
+            return o.Total > 1 ? $"{text} {o.Complete}/{o.Total}" : text;
         }
 
         internal static string Escape(string text) => (text ?? string.Empty).Replace("<", "\u2039").Replace(">", "\u203a");

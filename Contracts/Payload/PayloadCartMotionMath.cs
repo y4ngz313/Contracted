@@ -11,6 +11,22 @@ namespace Y4NGZCompany.Contracts.Payload
         internal const float GroundSnap = 0.18f;
         internal const float Acceleration = 3f;
         internal const float Braking = 6f;
+        /// <summary>Rolling resistance on supported ground, in m/s²: a released cart's drag and a player-held cart's coast.</summary>
+        internal const float RollingDrag = 1.2f;
+        /// <summary>
+        /// The sideways acceleration a player-held cart's wheels hold, in m/s²: how fast its velocity
+        /// turns onto the chassis axis (<see cref="CarryAlongAxis"/>).
+        /// </summary>
+        internal const float LateralGrip = 6f;
+
+        /// <summary>The walking reference the [Payload] speed multipliers scale, in m/s.</summary>
+        internal const float WalkReferenceSpeed = 4.6f;
+        /// <summary>[Payload] Push Speed Multiplier's default: a full push is about 3.0 m/s.</summary>
+        internal const float DefaultPushSpeedMultiplier = .65f;
+        /// <summary>[Payload] Reverse Input Multiplier's default: a full reverse is about 2.4 m/s.</summary>
+        internal const float DefaultReverseInputMultiplier = .8f;
+        /// <summary>[Payload] Uphill Minimum Speed Multiplier's default: the share of the push left on the steepest climb.</summary>
+        internal const float DefaultUphillMinimumSpeedMultiplier = .75f;
 
         // FL=1, FR=2, RL=4, RR=8. The footprint centre must lie inside the support polygon.
         // Two wheels on one axle/side cannot hold the centre over an edge. A diagonal can.
@@ -22,25 +38,230 @@ namespace Y4NGZCompany.Contracts.Payload
         internal const int AllWheelsMask = 15;
 
         /// <summary>
+        /// #1422: how far a wheel that keeps its floor may find that floor lower after a step, on
+        /// top of what the ground's own slope accounts for over that step's run
+        /// (<see cref="MaxGroundGrade"/>). The wheel probe reaches 2.5 m below the wheel, so a
+        /// catwalk's lower walkway reads as floor, and the loss rule alone drove a held cart off
+        /// the drop onto it. Half a metre is above a stair riser.
+        /// </summary>
+        internal const float LedgeDropHeight = 0.5f;
+
+        /// <summary>
+        /// #1422: the steepest ground the cart is drawn on, tan 40 degrees (GroundRotation clamps
+        /// pitch there). A step's run may lower a wheel this much per metre before any of the
+        /// drop counts against <see cref="LedgeDropHeight"/>, so the NPC planner's 0.7 m sub-steps
+        /// read a steep slope as a slope and not a ledge.
+        /// </summary>
+        internal const float MaxGroundGrade = 0.84f;
+
+        /// <summary>
+        /// #1422: what one four-wheel ground sample read, in the sampler's order (FL=1, FR=2, RL=4,
+        /// RR=8): the wheels with floor under them and the floor height (world Y) under each. A
+        /// height is a reading only where its bit is in <see cref="MeasuredMask"/>; the rest are
+        /// fill and are never compared.
+        /// </summary>
+        internal readonly struct WheelContacts
+        {
+            /// <summary>The wheels with floor under them: the wheels a step may not lose.</summary>
+            internal readonly int FreshMask;
+            /// <summary>The wheels whose height is a reading: the wheels the drop rule compares.</summary>
+            internal readonly int MeasuredMask;
+            internal readonly float FrontLeftY;
+            internal readonly float FrontRightY;
+            internal readonly float RearLeftY;
+            internal readonly float RearRightY;
+
+            internal WheelContacts(int freshMask, float frontLeftY, float frontRightY, float rearLeftY, float rearRightY)
+                : this(freshMask, freshMask, frontLeftY, frontRightY, rearLeftY, rearRightY) { }
+
+            private WheelContacts(int freshMask, int measuredMask, float frontLeftY, float frontRightY,
+                float rearLeftY, float rearRightY)
+            {
+                FreshMask = freshMask;
+                MeasuredMask = measuredMask;
+                FrontLeftY = frontLeftY;
+                FrontRightY = frontRightY;
+                RearLeftY = rearLeftY;
+                RearRightY = rearRightY;
+            }
+
+            /// <summary>
+            /// A pose that could not be sampled: it demands all four wheels of the step after it,
+            /// the strict case, and has no height for the drop rule to compare.
+            /// </summary>
+            internal static readonly WheelContacts Unread = new WheelContacts(AllWheelsMask, 0, 0f, 0f, 0f, 0f);
+        }
+
+        /// <summary>
         /// A held cart may not take a step that costs it a wheel it currently has floor under
         /// (#1003). HasStableSupport is the "can it still stand here" test and only fails once the
         /// centre is already past the edge, which is one step too late to keep the cart. The rule is
         /// stated as a loss rather than "all four wheels at the next pose" because a diagonal is a
         /// legal resting state: a cart already hanging a wheel over a lip would otherwise fail every
         /// direction, including the one that takes it back to safety.
+        /// #1422: nor a step that drops a wheel it keeps by more than <see cref="LedgeDropHeight"/>
+        /// past what <see cref="MaxGroundGrade"/> allows over <paramref name="stride"/>, the flat
+        /// distance between the two poses in metres. Compared wheel by wheel, never averaged, so
+        /// the spread between a steep ramp's front and rear wheels never reads as a drop; only
+        /// wheels measured at both poses take part.
         /// </summary>
-        internal static bool IsLedgeAhead(int currentFreshMask, bool nextSampled, int nextFreshMask)
-            => !nextSampled || (currentFreshMask & ~nextFreshMask & AllWheelsMask) != 0;
+        internal static bool IsLedgeAhead(in WheelContacts current, bool nextSampled, in WheelContacts next, float stride)
+            => !nextSampled || (current.FreshMask & ~next.FreshMask & AllWheelsMask) != 0
+                || WheelDropsAway(current, next, LedgeDropHeight + (IsFinite(stride) && stride > 0f ? stride * MaxGroundGrade : 0f));
+
+        private static bool WheelDropsAway(in WheelContacts current, in WheelContacts next, float allowance)
+        {
+            int both = current.MeasuredMask & next.MeasuredMask;
+            return ((both & 1) != 0 && current.FrontLeftY - next.FrontLeftY > allowance)
+                || ((both & 2) != 0 && current.FrontRightY - next.FrontRightY > allowance)
+                || ((both & 4) != 0 && current.RearLeftY - next.RearLeftY > allowance)
+                || ((both & 8) != 0 && current.RearRightY - next.RearRightY > allowance);
+        }
+
+        /// <summary>
+        /// #1422 / #1702: the pusher's jump, carried by the cart. The server launches no arc of its
+        /// own; its motor follows the pusher's replicated height (<see cref="HopFollowRootY"/>).
+        /// The grace bounds each half of a hop in motor time: an accepted request that never lifts
+        /// off, and the airtime from lift-off to landing. A cart still in the air when it runs out
+        /// is released by the motor's ordinary rule, so it must outlast the player's own jump
+        /// (2 * 13 / 38 = 0.68 s in the air).
+        /// </summary>
+        internal const float HopGraceSeconds = 1.5f;
+
+        /// <summary>
+        /// #1702: how far the pusher must rise above his takeoff height before the cart counts as
+        /// leaving the floor, and the band over its wheels' seat within which a descending follow
+        /// counts as down (and may touch down).
+        /// </summary>
+        internal const float HopLiftOffHeight = 0.1f;
+
+        /// <summary>
+        /// #1702: the root height a hop asks for. The pusher's rise since his takeoff is carried on
+        /// the root's own takeoff height, which measures the root-to-feet offset
+        /// (<c>GroundedRootHeight</c> over his floor on a level one), and the result is never
+        /// below <paramref name="supportedRootY"/>. Pass <see cref="float.NegativeInfinity"/> for no
+        /// support clamp. The server clamps to wheel support it can reach; the owner's cosmetic lift
+        /// clamps to the replicated root, so it never draws the cart below where it already is.
+        /// </summary>
+        internal static float HopFollowRootY(float rootTakeoffY, float pusherTakeoffY, float pusherY, float supportedRootY)
+            => Math.Max(rootTakeoffY + (pusherY - pusherTakeoffY), supportedRootY);
 
         internal static float Approach(float value, float target, float delta)
         {
             return value < target ? Math.Min(value + delta, target) : Math.Max(value - delta, target);
         }
 
+        /// <summary>A Blacksite haul's speed along the cart's axis: it brakes whenever the target is slower or reversed.</summary>
         internal static float DriveSpeed(float current, float target, float dt)
         {
             bool braking = Math.Abs(target) < Math.Abs(current) || current * target < 0f;
             return Approach(current, target, (braking ? Braking : Acceleration) * dt);
+        }
+
+        // The owner spends vanilla stamina. The host independently gates terrain,
+        // authority and speed. Walking and reversing keep the configured multipliers.
+        internal static bool CanSprint(float meter, bool running, bool exhausted, float forward, float steer)
+            => IsFinite(meter) && meter > .1f && (running || meter >= .3f)
+                && !exhausted && forward > .55f && Math.Abs(steer) < .65f;
+
+        internal static float SprintTarget(float walk, float steer, float slope, bool stable)
+        {
+            if (!stable || walk <= 0f || !IsFinite(slope) || !IsFinite(steer)) return walk;
+            float turn = Math.Min(1f, Math.Max(0f, (.65f - Math.Abs(steer)) / .45f));
+            float grade = Math.Min(1f, Math.Max(0f, (18f - Math.Abs(slope)) / 12f));
+            return walk * (1f + .44f * turn * grade);
+        }
+
+        internal static bool RetryDue(float now, float retryAt) => retryAt > 0f && now >= retryAt;
+
+        internal static bool StepPair(float leftRise, float rightRise)
+            => leftRise > .035f && rightRise > .035f && leftRise <= StepHeight && rightRise <= StepHeight;
+
+        internal static bool CanBackOut(float stall, float age, float distance, float along, float yaw)
+            => stall >= .85f && age >= 0f && age <= 3f && distance >= .12f && distance <= .65f
+                && along >= distance * .7f && Math.Abs(yaw) <= 25f;
+
+        internal static bool CanFinishDelivery(bool delivered, bool failed, bool spawned, bool valued)
+            => !delivered && !failed && spawned && valued;
+
+        /// <summary>
+        /// The speed a player's drive input asks for, signed along the cart's travel axis: the walking
+        /// reference scaled by the push multiplier and the input, and by the reverse multiplier when backing.
+        /// </summary>
+        internal static float PlayerTargetSpeed(float forward, float pushMultiplier, float reverseMultiplier)
+            => WalkReferenceSpeed * pushMultiplier * forward * (forward < 0f ? reverseMultiplier : 1f);
+
+        /// <summary>
+        /// A player-held cart's speed along its axis. Input against the motion brakes at
+        /// <see cref="Braking"/> through zero; no input, or a same-direction target below the current
+        /// speed, coasts down at <see cref="RollingDrag"/>; anything else accelerates at
+        /// <see cref="Acceleration"/> toward the target.
+        /// </summary>
+        internal static float PlayerDriveSpeed(float current, float target, float dt)
+        {
+            if (current * target < 0f)
+                return Approach(current, target, Braking * dt);
+            return Approach(current, target, (Math.Abs(target) < Math.Abs(current) ? RollingDrag : Acceleration) * dt);
+        }
+
+        /// <summary>
+        /// A player-held cart's planar velocity carried onto its chassis axis, the unit vector
+        /// (<paramref name="axisX"/>, <paramref name="axisZ"/>). The velocity keeps its magnitude and
+        /// turns toward the axis, forward or backward, whichever it already points along, by at most
+        /// <see cref="LateralGrip"/> * dt / speed radians, so a slow cart aligns in one step.
+        /// <paramref name="along"/> is the result's signed speed along the axis and
+        /// <paramref name="lateral"/> its speed along the axis's right, (axisZ, -axisX).
+        /// </summary>
+        internal static void CarryAlongAxis(float velocityX, float velocityZ, float axisX, float axisZ, float dt,
+            out float along, out float lateral)
+        {
+            along = velocityX * axisX + velocityZ * axisZ;
+            lateral = velocityX * axisZ - velocityZ * axisX;
+            float speed = (float)Math.Sqrt(along * along + lateral * lateral);
+            if (!(speed > 0f) || !IsFinite(speed) || !IsFinite(dt))
+            {
+                along = 0f; lateral = 0f;
+                return;
+            }
+            float side = along < 0f ? -1f : 1f;
+            double offAxis = Math.Atan2(Math.Abs(lateral), Math.Abs(along)) - LateralGrip * Math.Max(0f, dt) / speed;
+            if (offAxis <= 0d)
+            {
+                along = side * speed; lateral = 0f;
+                return;
+            }
+            along = (float)(side * speed * Math.Cos(offAxis));
+            lateral = (float)((lateral < 0f ? -1d : 1d) * speed * Math.Sin(offAxis));
+        }
+
+        /// <summary>
+        /// The ship magnet's pull on an unheld cart along the ground toward its dock, in m/s and m/s²:
+        /// it eases in and out at <see cref="MagnetPullAcceleration"/>, cruises at <see cref="MagnetPullSpeed"/>
+        /// and arrives at the dock radius no slower than <see cref="MagnetPullArrivalSpeed"/>.
+        /// </summary>
+        internal const float MagnetPullSpeed = 3f, MagnetPullAcceleration = 1.5f, MagnetPullArrivalSpeed = .3f;
+
+        /// <summary>
+        /// The dock that seats a pulled cart's plate on the magnet, in m/s, m/s² and degrees a second:
+        /// it eases in and out at <see cref="MagnetDockAcceleration"/>, moves at most <see cref="MagnetDockSpeed"/>,
+        /// arrives no slower than <see cref="MagnetDockArrivalSpeed"/> and turns at most <see cref="MagnetDockTurnRate"/>.
+        /// </summary>
+        internal const float MagnetDockSpeed = 6f, MagnetDockAcceleration = 16f, MagnetDockArrivalSpeed = .5f, MagnetDockTurnRate = 240f;
+
+        /// <summary>
+        /// A speed along a path with <paramref name="remaining"/> metres left. It changes from
+        /// <paramref name="current"/> by at most <paramref name="acceleration"/> * dt toward the fastest
+        /// speed that still stops at the path's end at that rate, capped at <paramref name="maxSpeed"/>
+        /// and never below <paramref name="arrivalSpeed"/>, so the path is always finished. The stop is
+        /// counted in steps of dt that each move at the new speed, as the motor and the dock move, so
+        /// a cart on that speed slows by exactly acceleration * dt a step and never overruns it.
+        /// </summary>
+        internal static float EasedSpeed(float current, float remaining, float maxSpeed, float acceleration, float arrivalSpeed, float dt)
+        {
+            float step = acceleration * Math.Max(0f, dt), half = step * .5f;
+            float stopping = (float)Math.Sqrt(half * half + 2f * acceleration * Math.Max(0f, remaining)) - half;
+            float target = Math.Min(maxSpeed, Math.Max(arrivalSpeed, stopping));
+            return Approach(IsFinite(current) ? current : 0f, target, step);
         }
 
         /// <summary>
@@ -318,5 +539,22 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         internal static bool IsFinite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        /// <summary>
+        /// Maximum planar distance between the server's replicated pusher position and the cart
+        /// handle before the lost-handle pause timer starts. Scales with cart speed and network
+        /// latency for remote clients so pushing at ~3 m/s does not falsely trip the 0.65 m rest
+        /// threshold while keeping a stuck pusher from dragging the cart through walls.
+        /// </summary>
+        internal static float PlayerHandleSeparationThreshold(float horizontalSpeed, bool isRemoteClient)
+        {
+            const float baseThreshold = 0.65f;
+            if (!IsFinite(horizontalSpeed) || horizontalSpeed <= 0f)
+                return isRemoteClient ? 0.85f : baseThreshold;
+
+            float latencyWindow = isRemoteClient ? 0.25f : 0.08f;
+            float bonus = Math.Min(isRemoteClient ? 0.85f : 0.25f, horizontalSpeed * latencyWindow);
+            return (isRemoteClient ? 0.85f : baseThreshold) + bonus;
+        }
     }
 }

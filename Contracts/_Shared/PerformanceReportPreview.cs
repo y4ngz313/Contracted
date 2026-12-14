@@ -11,18 +11,20 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
-    /// #1203: a debug-only preview of the performance report with sample data, so a layout
+    /// A debug-only preview of the performance report with sample data, so a layout
     /// change can be checked in seconds instead of a full round. Off unless
     /// <c>Diagnostics / Performance Report Preview</c> is on; with it off every entry point
     /// does nothing and no input is bound.
     ///
-    /// Triggers: Ctrl+Alt+F11 steps six cells, five cells, closed; Y4NGZDebugTools binds
+    /// Triggers: Ctrl+Alt+F11 steps the hazard-pay-round sample, the sample without hazard pay
+    /// (both draw the same five cells), the eight-row sample when the HUD has more than four
+    /// player slots, closed; Y4NGZDebugTools binds
     /// <see cref="PerformanceReportDebugApi"/> by reflection.
     ///
     /// The preview renders through <see cref="ContractPerformanceReportUi.TryApply"/> but
     /// owns no round-end state, and gives back everything it borrows:
-    /// - it never calls FillEndGameStats, SetPlayerLevel or Upgrades' ShowRoundXp, never arms
-    ///   the XP/token delay gate (<c>IsPreview</c> keeps <c>AnimateQuotaNumbers</c> off it),
+    /// - it never calls FillEndGameStats, SetPlayerLevel or Upgrades' ShowRoundXp, never opens
+    ///   the report-to-XP hand-off (<c>IsPreview</c> keeps <c>AnimateQuotaNumbers</c> off it),
     ///   never touches <see cref="MoonContractRoundEndState"/>'s pending outcome, and writes
     ///   no <see cref="PerformanceReportXpAmounts"/>;
     /// - the XP ledger and every vanilla label it writes are saved on show and restored on
@@ -35,6 +37,7 @@ namespace Y4NGZCompany.Contracts._Shared
     internal static class PerformanceReportPreview
     {
         private const int MaxApplyAttempts = 90;
+        private const float MaxSettleSeconds = 3f;
         private const string DisabledMessage =
             "Performance report preview is off (Diagnostics / Performance Report Preview).";
 
@@ -45,8 +48,9 @@ namespace Y4NGZCompany.Contracts._Shared
         private static Coroutine _applyCoroutine;
         private static PerformanceReportXpLedger.SavedState _savedLedger;
         private static VanillaStatsLabels _savedLabels;
-        private static float _savedAnimatorSpeed = 1f;
         private static bool _hidHud;
+        // Whether this preview has started the vanilla panel; it does so after its first apply.
+        private static bool _panelTriggered;
 
         internal static bool Enabled => _enabled != null && _enabled.Value;
 
@@ -85,11 +89,10 @@ namespace Y4NGZCompany.Contracts._Shared
             {
                 _savedLedger = PerformanceReportXpLedger.Save();
                 _savedLabels = VanillaStatsLabels.Capture(hud.statsUIElements);
-                _savedAnimatorSpeed = hud.endgameStatsAnimator != null ? hud.endgameStatsAnimator.speed : 1f;
-                _hidHud = !hud.hudHidden;
+                // The preview keeps the HUD when the player keeps it for the real report.
+                _hidHud = !hud.hudHidden && ContractReportHudSetting.HidesHud;
                 if (_hidHud)
                     hud.HideHUD(true);
-                ContractPerformanceReportUi.OpenPreviewPanel(hud);
             }
 
             _active = true;
@@ -105,12 +108,15 @@ namespace Y4NGZCompany.Contracts._Shared
             // read from the slot before the report writes over it.
             ContractPerformanceReportUi.CaptureForeignPlayerNotes(hud);
             ContractPerformanceReportData report = MoonContractRoundEndState.BuildPreviewReportData(sample, slotCount);
+            // The preview bypasses FillEndGameStats, but uses its same source read and tenant arming.
+            ContractPerformanceReportUi.RoundEndTheme.OnFillEndGameStats(
+                hud.endgameStatsAnimator != null ? hud.endgameStatsAnimator.transform : null,
+                hud.playerLevelBoxAnimator != null ? hud.playerLevelBoxAnimator.transform : null, ranOriginal: true);
             _applyCoroutine = hud.StartCoroutine(ApplyWhenReady(hud, report));
 
             // SCRAP and GRADE are always built; the round-end builders decide the rest.
             int cells = 2
                 + (report.Directive != null ? 1 : 0)
-                + (report.HazardPay != null ? 1 : 0)
                 + (report.CrewLosses != null ? 1 : 0)
                 + (report.RevisedQuota != null ? 1 : 0);
             return Report(
@@ -131,13 +137,21 @@ namespace Y4NGZCompany.Contracts._Shared
             return Report($"close: variant={variant}, restored ledger, labels and HUD.");
         }
 
-        /// <summary>The hotkey's single step: six cells, then five, then closed.</summary>
+        /// <summary>
+        /// The hotkey's single step: the hazard-pay-round sample, then the one without, then the eight-row sample when
+        /// the HUD has more than four player slots (MoreCompany), then closed.
+        /// </summary>
         internal static string Cycle()
         {
             if (!_active)
                 return Show(PerformanceReportPreviewVariant.SixCells);
-            return _variant == PerformanceReportPreviewVariant.SixCells
-                ? Show(PerformanceReportPreviewVariant.FiveCells)
+            if (_variant == PerformanceReportPreviewVariant.SixCells)
+                return Show(PerformanceReportPreviewVariant.FiveCells);
+            HUDManager hud = HUDManager.Instance;
+            return _variant == PerformanceReportPreviewVariant.FiveCells
+                   && hud != null && hud.statsUIElements != null
+                   && GetSlotCount(hud.statsUIElements) > PerformanceReportPreviewSample.MaxRows
+                ? Show(PerformanceReportPreviewVariant.EightRows)
                 : Close();
         }
 
@@ -171,17 +185,54 @@ namespace Y4NGZCompany.Contracts._Shared
             return null;
         }
 
+        // The report is measured at the panel's resting pose, where the round end measures
+        // it - FillEndGameStats, the report, and a second later vanilla's displayStats. The
+        // EndgameStats clip opens from about three times its resting scale, so a report measured
+        // right after the trigger would be laid out at a third of its real size. A first show starts
+        // the panel after its apply; a replaced one finds it open and waits out the intro, or
+        // starts it again when it has closed or begun its body fade.
         private static IEnumerator ApplyWhenReady(HUDManager hud, ContractPerformanceReportData report)
         {
-            // The panel was triggered this frame; like the real apply, start measuring after it.
             yield return new WaitForEndOfFrame();
+            float settleStart = Time.realtimeSinceStartup;
+            int settleFrames = 0;
+            while (hud != null
+                   && !ContractPerformanceReportUi.IsEndgameStatsPanelSettled(hud)
+                   && Time.realtimeSinceStartup - settleStart < MaxSettleSeconds)
+            {
+                settleFrames++;
+                yield return null;
+            }
+
+            if (hud == null)
+                yield break;
+            // The panel does not hold its clip, so a replaced sample whose panel has
+            // closed or begun its body fade would be drawn into a faded panel, every cell late; it
+            // plays on a fresh clip instead, like a first show. Its epoch begins before the apply:
+            // the sequence TryApply starts reads the clock at once, and must not take the clip it
+            // replaces (or an earlier round's finished one) for its own.
+            bool openPanel = !_panelTriggered || !ContractPerformanceReportUi.IsEndgameStatsBodyShowing(hud);
+            ContractsBootstrap.Log?.LogDebug(
+                "[MoonContracts.ReportDiag] Performance report preview measuring at the panel's resting pose: " +
+                $"waitedFrames={settleFrames}, waitedSeconds={Time.realtimeSinceStartup - settleStart:0.00}, " +
+                $"settled={ContractPerformanceReportUi.IsEndgameStatsPanelSettled(hud)}, opensPanelAfterApply={openPanel}, " +
+                $"{ContractPerformanceReportUi.DescribeEndgameStatsPose(hud)}.");
+            if (openPanel)
+                ContractPerformanceReportUi.BeginEndgameStatsEpoch();
+
             for (int attempt = 0; attempt < MaxApplyAttempts; attempt++)
             {
                 if (hud == null)
                     yield break;
-                if (ContractPerformanceReportUi.TryApply(hud, report, logMissing: false))
+                if (ContractPerformanceReportUi.TryApply(hud, report))
                 {
                     _applyCoroutine = null;
+                    if (openPanel)
+                    {
+                        ContractPerformanceReportUi.OpenPreviewPanel(hud);
+                        _panelTriggered = true;
+                    }
+
                     yield break;
                 }
 
@@ -205,7 +256,7 @@ namespace Y4NGZCompany.Contracts._Shared
                 // bottom row and the title; the texts the preview wrote go back after it.
                 ContractPerformanceReportUi.Restore(hud);
                 _savedLabels?.Restore();
-                ContractPerformanceReportUi.ClosePreviewPanel(hud, _savedAnimatorSpeed);
+                ContractPerformanceReportUi.ClosePreviewPanel(hud);
                 if (_hidHud)
                     hud.HideHUD(false);
             }
@@ -216,8 +267,8 @@ namespace Y4NGZCompany.Contracts._Shared
             _hud = null;
             _savedLedger = null;
             _savedLabels = null;
-            _savedAnimatorSpeed = 1f;
             _hidHud = false;
+            _panelTriggered = false;
         }
 
         private static void StopApply()
@@ -337,7 +388,7 @@ namespace Y4NGZCompany.Contracts._Shared
             {
                 host.gameObject.AddComponent<PerformanceReportPreviewHotkey>();
                 ContractsBootstrap.Log?.LogInfo(
-                    "[MoonContracts] Performance report preview on: Ctrl+Alt+F11 steps six cells, five cells, closed.");
+                    "[MoonContracts] Performance report preview on: Ctrl+Alt+F11 steps the hazard-pay sample, the plain sample, the eight-row sample (more than four player slots), closed.");
             }
             else if (!Enabled && hotkey != null)
             {
@@ -430,7 +481,7 @@ namespace Y4NGZCompany.Contracts._Shared
     }
 
     /// <summary>
-    /// #1203: Ctrl+Alt+F11, present only while the preview flag is on. Plain F-keys belong to
+    /// Ctrl+Alt+F11, present only while the preview flag is on. Plain F-keys belong to
     /// other tools (CCTV, Y4NGZDebugTools' F9/F10, Better Armory's F9) and Ctrl+Alt+F7 is the
     /// Bundy spawn, so this is the first free modifier combination.
     /// </summary>

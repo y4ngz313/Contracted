@@ -156,7 +156,7 @@ namespace Y4NGZCompany.Core.Compatibility
         /// #804. Reads the defusal device's replicated progress off LGU's manager.
         /// <paramref name="wiresRemaining"/> is -1 when it is unreadable and
         /// <paramref name="serial"/> is null until LGU has synced one. False when nothing at
-        /// all could be read, which is what the objective renders as "PENDING".
+        /// all could be read, which is what the objective renders as "UNKNOWN".
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static bool TryGetBombProgress(out int wiresRemaining, out string serial)

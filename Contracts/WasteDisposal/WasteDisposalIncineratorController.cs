@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
+using Y4NGZCore.Diagnostics;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Contracts.ShadowRaid;
@@ -14,15 +15,6 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
     /// <summary>Server-authoritative incinerator gameplay; presentation is delegated to the rig.</summary>
     internal sealed class WasteDisposalIncineratorController : NetworkBehaviour
     {
-        internal enum IncineratorState : byte
-        {
-            Loading = 0,
-            Burning = 1,
-            Paused = 2,
-            Malfunctioned = 3,
-            Complete = 4,
-        }
-
         private const float ScanIntervalSeconds = 0.25f;
         private const float EnemyStrikeScanIntervalSeconds = 0.25f;
         private const float BurnNoiseRange = 24f;
@@ -45,6 +37,11 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         private readonly NetworkVariable<double> _burnEndServerTime = new NetworkVariable<double>(0d);
         private readonly NetworkVariable<float> _repairHoldSeconds = new NetworkVariable<float>(4f);
 
+        // Clients display the host's estimate. Latch it with the load until output.
+        private readonly NetworkVariable<int> _slagValue = new NetworkVariable<int>(0);
+        private readonly NetworkVariable<bool> _outputFailed = new NetworkVariable<bool>(false);
+        private bool _periodicFaultUsed;
+
         private readonly List<CommittedItem> _committed = new List<CommittedItem>();
         private readonly List<GrabbableObject> _eligible = new List<GrabbableObject>();
         private readonly HashSet<int> _seenItems = new HashSet<int>();
@@ -64,7 +61,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         private int _placementSequence;
 
         /// <summary>
-        /// #406. Server-only: the client whose START press committed the burn now running; the
+        /// Server-only: the client whose START press committed the burn now running; the
         /// completion is credited to them. The rule is the start press rather than a "dominant
         /// loader" because two people loading equal value has no deterministic winner, while the
         /// press is a single unambiguous server-observed act. <c>ulong.MaxValue</c> (a debug start,
@@ -89,8 +86,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         internal int StagedValue => _stagedValue.Value;
         internal int StagedCount => _stagedCount.Value;
         internal int BurnedValue => _burnedValue.Value;
-        internal int BurnedCount => _burnedCount.Value;
-        internal float CycleDurationSeconds => _cycleDuration.Value > 0f ? _cycleDuration.Value : CalculateBurnDuration(_stagedValue.Value);
+        internal float CycleDurationSeconds => _cycleDuration.Value;
         internal float RepairHoldSeconds => Mathf.Max(0.5f, _repairHoldSeconds.Value);
         internal float RemainingSeconds
         {
@@ -102,7 +98,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                     return Mathf.Max(0f, _pausedRemaining.Value);
                 if (State == IncineratorState.Complete)
                     return 0f;
-                return CalculateBurnDuration(_stagedValue.Value);
+                return _cycleDuration.Value;
             }
         }
         internal bool IsComplete => State == IncineratorState.Complete;
@@ -156,6 +152,8 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
 
         public override void OnNetworkDespawn()
         {
+            if (IsServer && State != IncineratorState.Complete)
+                RestoreCommittedItems();
             _state.OnValueChanged -= OnByteChanged;
             _doorOpen.OnValueChanged -= OnBoolChanged;
             _targetPercent.OnValueChanged -= OnFloatChanged;
@@ -187,7 +185,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         private void Update()
         {
             EnsureRig();
-            _rig?.Tick(State, DoorOpen, StagedValue, RequiredValue, TargetPercent, CycleDurationSeconds, RemainingSeconds, RepairHoldSeconds);
+            _rig?.Tick(State, DoorOpen, StagedValue, RequiredValue, _slagValue.Value, _outputFailed.Value, CycleDurationSeconds, RemainingSeconds, RepairHoldSeconds);
             if (!IsServer)
                 return;
 
@@ -210,7 +208,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 }
                 if (now >= _nextMalfunctionAt)
                 {
-                    ServerMalfunction("periodic fault");
+                    TriggerPeriodicFault();
                     return;
                 }
 
@@ -270,7 +268,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 return;
             bool wasPaused = State == IncineratorState.Paused;
             bool accepted = wasPaused ? ServerResumeBurn() : ServerTryStartBurn(senderClientId);
-            // #406: a resume is a continuation of the same burn, so it does not steal the credit
+            // A resume is a continuation of the same burn, so it does not steal the credit
             // from whoever committed it.
             if (accepted) PulseButtonClientRpc(startButton: true);
         }
@@ -286,7 +284,6 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         [ServerRpc(RequireOwnership = false)]
         internal void RequestRepairServerRpc(ServerRpcParams rpcParams = default)
         {
-            // #406: the repairer used to be discarded with the rest of the rpcParams.
             ulong senderClientId = rpcParams.Receive.SenderClientId;
             if (!IsSenderCloseEnough(senderClientId) || !ServerRepair(senderClientId))
                 return;
@@ -356,16 +353,12 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             if (masked == null || masked.isEnemyDead)
                 return;
 
-            try
-            {
-                masked.transform.LookAt(new Vector3(strikePoint.x, masked.transform.position.y, strikePoint.z));
-                masked.transform.eulerAngles = new Vector3(0f, masked.transform.eulerAngles.y, 0f);
-                Animator animator = masked.creatureAnimator != null
-                    ? masked.creatureAnimator
-                    : masked.GetComponentInChildren<Animator>();
-                animator?.SetTrigger("HitEnemy");
-            }
-            catch { }
+            masked.transform.LookAt(new Vector3(strikePoint.x, masked.transform.position.y, strikePoint.z));
+            masked.transform.eulerAngles = new Vector3(0f, masked.transform.eulerAngles.y, 0f);
+            Animator animator = masked.creatureAnimator != null
+                ? masked.creatureAnimator
+                : masked.GetComponentInChildren<Animator>();
+            animator?.SetTrigger("HitEnemy");
         }
 
         /// <summary>
@@ -377,11 +370,20 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         {
             if (!IsServer || State != IncineratorState.Loading || DoorOpen)
                 return false;
+            if (!ContractScrapValueSync.Ready)
+                return RefuseBurn("scrapSync", "the scrap value sync object is not spawned", starterClientId, StagedCount, StagedValue);
+            if (RoundManager.Instance == null)
+                return RefuseBurn("noRoundManager", "RoundManager.Instance is null", starterClientId, StagedCount, StagedValue);
+            if (!ContractSlagIngotItemRegistry.EnsureRegistered())
+                return RefuseBurn("slagRegistry", "the Fused Slag Ingot item failed to register (ingot visual or icon missing)", starterClientId, StagedCount, StagedValue);
             int stagedValue = ServerCollectEligibleItems(_eligible);
             int stagedCount = _eligible.Count;
             SetStagedTotals(stagedValue, stagedCount);
             if (stagedValue < RequiredValue)
                 return false;
+
+            if (!ContractSlagIngotItemRegistry.TryFindOutput(transform, out _))
+                return RefuseBurn("outputBlocked", "Clear the floor in front of the incinerator.", starterClientId, stagedCount, stagedValue);
 
             _committed.Clear();
             for (int i = 0; i < _eligible.Count; i++)
@@ -393,8 +395,10 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 _committed.Add(committed);
             }
             if (_committed.Count == 0)
-                return false;
+                return RefuseBurn("noCommittedItems", "no staged item could be captured for the burn", starterClientId, stagedCount, stagedValue);
 
+            _periodicFaultUsed = false;
+            _outputFailed.Value = false;
             _burnStarterClientId = starterClientId;
             float duration = CalculateBurnDuration(stagedValue);
             _cycleDuration.Value = duration;
@@ -407,6 +411,31 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             ScheduleNextPeriodicMalfunction();
             ContractsBootstrap.Log?.LogInfo($"[MoonContracts.WasteDisposal] Burn committed: items={stagedCount}, value={stagedValue}, required={RequiredValue}, duration={duration:0.0}s.");
             return true;
+        }
+
+        private bool RefuseBurn(string reasonKey, string reason, ulong starterClientId, int stagedCount, int stagedValue)
+        {
+            if (LogGate.Once("Contracted.WasteDisposal.burn." + reasonKey))
+            {
+                string presser = ContractProgressionEventIds.IsAttributable(starterClientId) ? "client " + starterClientId : "an unidentified player";
+                ContractsBootstrap.Log?.LogWarning(
+                    $"[MoonContracts.WasteDisposal] Burn start refused for {presser}: {reason}; staged {stagedCount} item(s) worth {stagedValue} of the required {RequiredValue}; " +
+                    "the burn did not start; check the host log for errors from the round start or the ingot registration.");
+            }
+
+            // A3-F8: give immediate audible/HUD feedback when START is pressed while not ready.
+            if (NetworkObject != null && NetworkObject.IsSpawned)
+                NotifyBurnRefusedClientRpc(starterClientId, reason ?? "Incinerator not ready");
+            return false;
+        }
+
+        [ClientRpc]
+        private void NotifyBurnRefusedClientRpc(ulong starterClientId, string reason)
+        {
+            _rig?.PlayRefusedStartCue();
+            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
+            if (local != null && local.actualClientId == starterClientId)
+                HUDManager.Instance?.DisplayTip("Cannot start incinerator", reason, isWarning: true);
         }
 
         private bool ServerPauseBurn()
@@ -446,6 +475,22 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
 
             int committedValue = StagedValue;
             int committedCount = StagedCount;
+            // Recheck the floor after the burn. Only consume the inputs once the
+            // replacement has a valid pickup position and its value is published.
+            if (!ContractSlagIngotItemRegistry.TryFindOutput(transform, out Vector3 outputPosition)
+                || !ContractSlagIngotItemRegistry.TrySpawnServer(outputPosition, _slagValue.Value))
+            {
+                _outputFailed.Value = true;
+                _burnStarterClientId = ContractProgressionEventIds.UnknownPlayerClientId;
+                ContractsBootstrap.Log?.LogWarning("[MoonContracts.WasteDisposal] Slag output unavailable. Returning the load.");
+                RestoreCommittedItems();
+                _pausedRemaining.Value = 0f;
+                _burnEndServerTime.Value = 0d;
+                _nextMalfunctionAt = double.PositiveInfinity;
+                _state.Value = (byte)IncineratorState.Loading;
+                _doorOpen.Value = true;
+                return;
+            }
             for (int i = 0; i < _committed.Count; i++)
                 _committed[i]?.DestroyServerObject(this);
             _committed.Clear();
@@ -534,9 +579,9 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 int id = item.GetInstanceID();
                 if (!_seenItems.Add(id)) continue;
                 destination.Add(item);
-                total += Mathf.Max(0, item.scrapValue);
+                total = (int)System.Math.Min(int.MaxValue, (long)total + item.scrapValue);
             }
-            if (count >= OverlapCapacity)
+            if (count >= OverlapCapacity && LogGate.Once("Contracted.WasteDisposal.captureFull", LogScope.Round))
                 ContractsBootstrap.Log?.LogWarning("[MoonContracts.WasteDisposal] Capture overlap buffer filled; excess colliders were ignored.");
             return total;
         }
@@ -557,11 +602,13 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         {
             if (item == null || item.itemProperties == null || !item.itemProperties.isScrap || item.scrapValue <= 0)
                 return false;
-            if (item.GetComponentInChildren<WasteDisposalItemProtection>(true) != null)
+            // NEW-27c: all four protection/contract components live on the GrabbableObject root;
+            // use O(1) TryGetComponent instead of four per-frame GetComponentInChildren(true) walks.
+            if (item.TryGetComponent<WasteDisposalItemProtection>(out _))
                 return false;
-            if (item.GetComponentInChildren<BreachHardDriveItem>(true) != null
-                || item.GetComponentInChildren<BreachDrillItem>(true) != null
-                || item.GetComponentInChildren<SurveyDroneItem>(true) != null)
+            if (item.TryGetComponent<BreachHardDriveItem>(out _)
+                || item.TryGetComponent<BreachDrillItem>(out _)
+                || item.TryGetComponent<SurveyDroneItem>(out _))
                 return false;
             return true;
         }
@@ -582,7 +629,9 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
 
         private static float CalculateBurnDuration(int value)
         {
-            return WasteDisposalIncineratorRules.CalculateBurnDurationSeconds(value);
+            return WasteDisposalIncineratorRules.CalculateBurnDurationSeconds(value,
+                ContractsBootstrap.WasteDisposalBalance?.BurnSecondsPerScrapValue.Value
+                ?? WasteDisposalIncineratorRules.DefaultBurnSecondsPerScrapValue);
         }
 
         internal static int CalculateRequiredValue(int moonScrapValue, float targetPercent)
@@ -596,6 +645,10 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             count = Mathf.Max(0, count);
             if (_stagedValue.Value != value) _stagedValue.Value = value;
             if (_stagedCount.Value != count) _stagedCount.Value = count;
+            _cycleDuration.Value = CalculateBurnDuration(value);
+            float ratio = ContractsBootstrap.WasteDisposalBalance?.SlagIngotReturnRatio?.Value
+                ?? WasteDisposalIncineratorRules.DefaultSlagIngotReturnRatio;
+            _slagValue.Value = WasteDisposalIncineratorRules.CalculateSlagIngotValue(value, ratio);
         }
 
         private void RestoreCommittedItems()
@@ -641,12 +694,23 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             ? NetworkManager.Singleton.ServerTime.Time
             : Time.timeAsDouble;
 
+        private void TriggerPeriodicFault()
+        {
+            _nextMalfunctionAt = double.PositiveInfinity;
+            if (!_periodicFaultUsed && RemainingSeconds > 5f && ServerMalfunction("periodic fault"))
+                _periodicFaultUsed = true;
+        }
+
         private void ScheduleNextPeriodicMalfunction()
         {
+            _nextMalfunctionAt = double.PositiveInfinity;
+            if (_periodicFaultUsed || RemainingSeconds <= _malfunctionIntervalMinSeconds + 5f)
+                return;
             float delay = UnityEngine.Random.Range(
                 _malfunctionIntervalMinSeconds,
                 _malfunctionIntervalMaxSeconds);
-            _nextMalfunctionAt = ServerNow + Mathf.Max(1f, delay);
+            if (delay < RemainingSeconds - 5f)
+                _nextMalfunctionAt = ServerNow + Mathf.Max(1f, delay);
         }
 
         private bool TryTriggerNearbyEnemyStrike()
@@ -762,6 +826,9 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             internal void Lock()
             {
                 if (_item == null) return;
+                // Vanilla checks this reservation on the server when a peer's
+                // grab arrives. Disabling host colliders alone cannot reject it.
+                _item.heldByPlayerOnServer = true;
                 _item.grabbable = false;
                 _item.grabbableToEnemies = false;
                 _item.EnablePhysics(false);
@@ -779,6 +846,8 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             internal void Restore()
             {
                 if (_item == null) return;
+                // Capture accepts only unreserved items.
+                _item.heldByPlayerOnServer = false;
                 _item.grabbable = _grabbable;
                 _item.grabbableToEnemies = _grabbableToEnemies;
                 _item.EnablePhysics(true);

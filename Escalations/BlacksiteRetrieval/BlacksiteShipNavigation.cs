@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCompany.Escalations._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     // Runtime instances are renamed and may be parented by network scene management.
@@ -329,6 +330,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // The caller yields while this proof is pending; no 40ms synchronous nav bake at spawn.
         internal static bool AdvanceCandidateDeck(Quaternion rotation, in BlacksiteLandingAccess access, out bool complete, out string reason, out float lipNavGap)
         {
+            using var timing = new MoonContractTimingScope("Blacksite.Deck.Proof");
             complete = true; reason = "ship geometry not configured"; lipNavGap = float.NaN;
             var source = BlacksiteLandingGeometry.ShipGeometry;
             if (source == null) return false;
@@ -337,6 +339,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             {
                 if (_searchDeck == null || _searchSource != source)
                 {
+                    using var prepareTiming = new MoonContractTimingScope("Blacksite.Deck.PrepareShell");
                     if (_searchDeck != null) { _searchDeck.gameObject.SetActive(false); Object.Destroy(_searchDeck.gameObject); }
                     _searchSource = source; DeckProofs.Clear();
                     SearchCopies.Clear();
@@ -348,6 +351,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
                 if (SearchCopies.Count > 0)
                 {
+                    using var copyTiming = new MoonContractTimingScope("Blacksite.Deck.CopyGeometry");
                     // The source has hundreds of transforms. Copy a bounded batch without
                     // enabling its colliders until the entire isolated shell is ready.
                     for (int copied = 0; copied < 12 && SearchCopies.Count > 0; copied++)
@@ -359,10 +363,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 complete = false; reason = null;
                 if (_deckBuild == null)
                 {
+                    using var bakeTiming = new MoonContractTimingScope("Blacksite.Deck.BeginBuild");
                     _proofKey = key; _proofStage = 0; _proofLipNavGap = float.NaN;
                     _searchDeck.gameObject.SetActive(true);
                     _searchDeck.SetPositionAndRotation(new Vector3(10000, 10000, 10000), rotation);
-                    Physics.SyncTransforms();
+                    using (new MoonContractTimingScope("Blacksite.Deck.SyncTransforms"))
+                        Physics.SyncTransforms();
                     _deckBuild = BeginBuild(_searchDeck, null, out _proofData); // #874 N1: the touchdown's own bake, on the probe shell
                     return false;
                 }
@@ -370,9 +376,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 Vector3 approach = _searchDeck.Find("DoorApproach").position;
                 if (_proofStage == 0)
                 {
-                    _proofInstance = NavMesh.AddNavMeshData(_proofData);
+                    using (new MoonContractTimingScope("Blacksite.Deck.Attach"))
+                        _proofInstance = NavMesh.AddNavMeshData(_proofData);
                     // #1305: the ladder leg's gate (LadderLeg), then the aisle-to-door leg, then the
                     // ladder leg's route on later calls so the Deck step stays bounded.
+                    using var routeTiming = new MoonContractTimingScope("Blacksite.Deck.InitialRoutes");
                     _proofRoute = LadderLeg(_searchDeck, access, ~0, out var topWhy);
                     if (_proofRoute == null) { reason = "search " + topWhy; complete = true; }
                     else if (!TryAisleToDoor(_searchDeck, ~0, out var aisleWhy))
@@ -381,11 +389,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
                 if (!complete)
                 {
-                    _proofRoute.Advance(12);
+                    using (new MoonContractTimingScope("Blacksite.Deck.AdvanceRoute"))
+                        _proofRoute.Advance(12);
                     if (!_proofRoute.Complete) return false;
                     if (!_proofRoute.Success) { reason = "search deck passage: " + _proofRoute.Reason; complete = true; }
                     else if (_proofStage == 1)
                     {
+                        using var tailTiming = new MoonContractTimingScope("Blacksite.Deck.LipTail");
                         // #874 N1: door to lip exactly as the hull passage walks it: to the drop link's
                         // deck navigation, then the physical tail onto LipStep.
                         if (!TryLipTail(_searchDeck, BlacksitePhysicalStep.ProbeTransform, ~0, true, out var lipNav, out var lip, out var tailWhy))
@@ -399,6 +409,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     }
                     else complete = true;
                 }
+                using var cleanupTiming = new MoonContractTimingScope("Blacksite.Deck.Cleanup");
                 if (DeckProofs.Count < 128) DeckProofs[_proofKey] = (reason, _proofLipNavGap);
                 lipNavGap = _proofLipNavGap;
                 _proofInstance.Remove(); Object.Destroy(_proofData); _proofData = null; _deckBuild = null; _proofRoute = null;
@@ -406,6 +417,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 return reason == null;
             }
             finally { LastDeckProofMilliseconds = System.Math.Max(LastDeckProofMilliseconds, timer.Elapsed.TotalMilliseconds); }
+        }
+        /// <summary>#1513: releases a deck proof its search left pending (a bound or reset ended the
+        /// search mid-proof), as <c>BlacksiteShipController.ReleaseNavigation</c> releases the hull's:
+        /// cancel an unfinished bake, detach and destroy its data, hide the probe shell. Without it the
+        /// next search's first Deck step would skip BeginBuild and judge its pose on this proof's bake.
+        /// The proof is not cached, so a later pose with the same key is proven again.</summary>
+        internal static void AbandonPendingProof()
+        {
+            if (_deckBuild == null) return;
+            if (!_deckBuild.isDone && _proofData != null) NavMeshBuilder.Cancel(_proofData);
+            if (_proofInstance.valid) _proofInstance.Remove();
+            if (_proofData != null) Object.Destroy(_proofData);
+            _proofData = null; _deckBuild = null; _proofRoute = null; _proofStage = 0; _proofKey = null; _proofLipNavGap = float.NaN;
+            if (_searchDeck != null) { _searchDeck.gameObject.SetActive(false); Physics.SyncTransforms(); }
         }
         private static Transform CopyGeometryNode(Transform source, Transform parent)
         {
@@ -451,7 +476,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             var sources = new List<NavMeshBuildSource>(); var markups = new List<NavMeshBuildMarkup>();
             if (openDoor != null) markups.Add(new NavMeshBuildMarkup { root = openDoor, ignoreFromBuild = true });
-            NavMeshBuilder.CollectSources(root, ~0, NavMeshCollectGeometry.PhysicsColliders, DeckArea, markups, sources);
+            using (new MoonContractTimingScope("Blacksite.Deck.CollectSources"))
+                NavMeshBuilder.CollectSources(root, ~0, NavMeshCollectGeometry.PhysicsColliders, DeckArea, markups, sources);
             for (int i = sources.Count - 1; i >= 0; i--)
             {
                 var source = sources[i];
@@ -471,7 +497,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             var settings = DeckSettings();
             data = new NavMeshData(settings.agentTypeID) { position = ship.position, rotation = DeckFrame(ship.rotation) };
-            return NavMeshBuilder.UpdateNavMeshDataAsync(data, settings, DeckSources(ship, openDoor), DeckBounds);
+            var sources = DeckSources(ship, openDoor);
+            using var timing = new MoonContractTimingScope("Blacksite.Deck.Bake");
+            return NavMeshBuilder.UpdateNavMeshDataAsync(data, settings, sources, DeckBounds);
         }
     }
 }

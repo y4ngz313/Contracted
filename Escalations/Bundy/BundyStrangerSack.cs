@@ -1,21 +1,30 @@
 using System;
-using System.IO;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Escalations.Bundy.AI;
 
 namespace Y4NGZCompany.Escalations.Bundy
 {
+    /// <summary>What <see cref="BundyStrangerSack.ApplyToInstance"/> left visible on an instance.</summary>
+    internal enum BundyStrangerPresentation
+    {
+        // Vanilla-Friendly Stranger is off (or the sack could not attach): the original body, untouched.
+        OriginalBody,
+        // The employee body is on; the original body, head and hair renderers are hidden.
+        EmployeeBody,
+        // The employee rig remap failed on this instance: the sack sits on the visible original body.
+        SackOverOriginalBody,
+    }
+
     /// <summary>
     /// #761. The vanilla-friendly Stranger: one client-local config switch that mutes every
     /// vocal cue (gated in <c>BundyAIBase.PlayBundyAudioLocal</c> through
-    /// <see cref="VoicelinesMuted"/>) and parents a burlap sack to his head bone.
+    /// <see cref="VoicelinesMuted"/>) and dresses him in the employee body, or, when that rig remap
+    /// fails on an instance, parents a burlap sack to his head bone over the original body.
     ///
-    /// The sack mesh is authored in Blender and ships as an OPTIONAL sidecar AssetBundle,
-    /// <c>y4ngz-bundy-sack.bundle</c>, next to the plugin. Absent-safe in every direction: no
-    /// bundle, no prefab or a rig without a head bone never blocks the spawn — the runtime
-    /// falls back to a procedural placeholder so the toggle stays testable before the real
-    /// asset exists, and a missing head bone simply logs and leaves him bare-headed.
+    /// Both prefabs are validated at plugin start by <see cref="BundyAssetSet"/> (#1746 SP8); Bundy
+    /// is not registered without them, so no spawn opens a bundle. A rig without a head bone logs
+    /// and leaves him bare-headed.
     ///
     /// Attachment contract (see docs/assets/13-vanilla-friendly-stranger-sack.md): the
     /// prefab is authored in the BODY MESH'S OWN SPACE — the sack sits on the head in the rig's
@@ -28,50 +37,66 @@ namespace Y4NGZCompany.Escalations.Bundy
     /// </summary>
     internal static class BundyStrangerSack
     {
-        internal const string SidecarBundleFileName = "y4ngz-bundy-sack.bundle";
-        internal const string PrefabName = "Y4NGZ_StrangerSack";
         internal const string AttachmentRootName = "Y4NGZ_StrangerSackRoot";
         private const string ArmatureName = "Armature";
         private const string HeadBoneName = "head";
 
-        // Placeholder proportions in metres at model scale 1. A capsule primitive is 2 units tall
-        // and 1 wide at scale 1, so the scale below yields a 0.34 m wide, 0.46 m tall sack. The CC
-        // rig's head bone sits at the top of the neck, at the BACK of the skull (measured R35b:
-        // bone origin z 1.655, head mesh 1.612..1.938 tall and centred ~5 cm forward of it), so
-        // the capsule is lifted and pushed forward to wrap the whole head. A capsule centred on
-        // the bone origin only pokes out of the back of the skull (Lawson, 2026-09-03).
-        private static readonly Vector3 PlaceholderScale = new Vector3(0.34f, 0.23f, 0.34f);
-        private const float PlaceholderCentreLift = 0.13f;
-        private const float PlaceholderCentreForward = 0.05f;
-        private static readonly Color PlaceholderBurlap = new Color(0.52f, 0.40f, 0.25f, 1f);
+        /// <summary>
+        /// The config switch as it applies on this machine. Default on: the vanilla-friendly Stranger
+        /// is the shipped look. #2194: also on whenever the realistic body is not installed.
+        /// </summary>
+        internal static bool Enabled => BundyStrangerRules.VanillaFriendlyEffective(Configured, RealisticBodyAvailable);
 
-        private static bool s_prefabResolved;
-        private static GameObject s_prefab;
-        private static AssetBundle s_sidecarBundle;
+        private static bool Configured => BundyPlugin.ModConfig?.VanillaFriendlyStranger?.Value ?? true;
 
-        /// <summary>The config switch. Default on: the vanilla-friendly Stranger is the shipped look.</summary>
-        internal static bool Enabled => BundyPlugin.ModConfig?.VanillaFriendlyStranger?.Value ?? true;
+        /// <summary>
+        /// #2194: whether the validated Stranger rig carries the realistic body. Set once by
+        /// <see cref="BundyAssetSet"/>; true until then, and when the rig could not be read.
+        /// </summary>
+        internal static bool RealisticBodyAvailable { get; private set; } = true;
+
+        internal static void SetRealisticBodyAvailable(bool available)
+        {
+            RealisticBodyAvailable = available;
+            if (BundyStrangerRules.SavedChoiceOverridden(Configured, available))
+                BundyPlugin.Log?.LogInfo(
+                    "[Bundy] 'Vanilla-Friendly Stranger' is off in the config, but the original body is not installed: " +
+                    "he uses the vanilla-friendly look and stays mute. The saved setting is kept.");
+        }
 
         /// <summary>Read by the audio path on every vocal cue. Same switch, named for what it does there.</summary>
         internal static bool VoicelinesMuted => Enabled;
 
         /// <summary>
-        /// Called from <c>BundyAIBase.Start</c> on every client after the cosmetic tints. Idempotent:
-        /// a second call on an instance that already wears the sack returns immediately.
+        /// Called from <c>BundyAIBase.Start</c> on every client, before the original-body material pass
+        /// (which it skips when this returns <see cref="BundyStrangerPresentation.EmployeeBody"/>).
+        /// Idempotent: a second call on a dressed instance returns its presentation without changing it.
         /// </summary>
-        internal static void ApplyToInstance(BundyAIBase instance)
+        internal static BundyStrangerPresentation ApplyToInstance(BundyAIBase instance)
         {
-            if (instance == null || !Enabled)
-                return;
+            if (instance == null)
+                return BundyStrangerPresentation.OriginalBody;
+            if (!Enabled)
+            {
+                // #2194: the original look. A rig without its own body takes it from the skin bundle.
+                BundyRealisticSkin.TryAttach(instance);
+                return BundyStrangerPresentation.OriginalBody;
+            }
 
-            // Prefer the approved employee body. Older/missing assets keep this sack fallback.
             if (BundyStrangerEmployee.TryApplyToInstance(instance))
-                return;
+                return BundyStrangerPresentation.EmployeeBody;
 
+            GameObject root = null;
             try
             {
                 if (instance.GetComponentInChildren<BundyStrangerSackMarker>(true) != null)
-                    return;
+                    return BundyStrangerPresentation.SackOverOriginalBody;
+
+                // The sack goes over the original body, so that body has to be there first.
+                if (!BundyRealisticSkin.TryAttach(instance) || !RealisticBodyAvailable)
+                    BundyPlugin.Log?.LogError(
+                        "[Bundy] The employee body could not be fitted and no original body is installed: " +
+                        "this Stranger shows only the sack and his saw.");
 
                 Transform head = ResolveHeadBone(instance);
                 if (head == null)
@@ -79,10 +104,10 @@ namespace Y4NGZCompany.Escalations.Bundy
                     BundyPlugin.Log?.LogWarning(
                         "[Bundy] Vanilla-friendly sack skipped: no 'head' bone was found on this instance, " +
                         "so he stays bare-headed. Voicelines are still muted.");
-                    return;
+                    return BundyStrangerPresentation.OriginalBody;
                 }
 
-                var root = new GameObject(AttachmentRootName);
+                root = new GameObject(AttachmentRootName);
                 BundyStrangerSackMarker marker = root.AddComponent<BundyStrangerSackMarker>();
                 root.transform.SetParent(head, false);
                 root.transform.localPosition = Vector3.zero;
@@ -92,35 +117,27 @@ namespace Y4NGZCompany.Escalations.Bundy
                 int layer = ResolveBodyLayer(instance);
                 root.layer = layer;
 
-                GameObject prefab = ResolvePrefab();
-                string placement;
-                if (prefab != null)
-                {
-                    placement = ApplyBindPoseToRoot(instance, head, root.transform)
-                        ? "bind pose (mesh space)"
-                        : "identity (bone space; no skinned mesh carried the head bone)";
-                    GameObject sack = UnityEngine.Object.Instantiate(prefab, root.transform, false);
-                    sack.name = PrefabName;
-                    marker.Placeholder = false;
-                }
-                else
-                {
-                    BuildPlaceholder(instance, head, root.transform);
-                    placement = "placeholder (world-fit capsule)";
-                    marker.Placeholder = true;
-                }
+                string placement = ApplyBindPoseToRoot(instance, head, root.transform)
+                    ? "bind pose (mesh space)"
+                    : "identity (bone space; no skinned mesh carried the head bone)";
+                GameObject sack = UnityEngine.Object.Instantiate(BundyAssetSet.SackPrefab, root.transform, false);
+                sack.name = BundyAssetValidation.SackPrefabName;
 
                 PrepareRenderers(root, layer);
                 marker.HiddenHair = HideHair(instance);
 
                 BundyPlugin.Log?.LogInfo(
-                    $"[Bundy] Vanilla-friendly sack attached to '{head.name}': " +
-                    $"{(marker.Placeholder ? "procedural placeholder" : "prefab '" + prefab.name + "'")}, " +
+                    $"[Bundy] Vanilla-friendly sack attached to '{head.name}': prefab '{sack.name}', " +
                     $"placement={placement}, hairRenderersHidden={marker.HiddenHair?.Length ?? 0}, layer={layer}.");
+                return BundyStrangerPresentation.SackOverOriginalBody;
             }
             catch (Exception e)
             {
+                // No half-built root may stay behind: its marker would claim a sack on the next call.
+                if (root != null)
+                    UnityEngine.Object.Destroy(root);
                 BundyPlugin.Log?.LogWarning($"[Bundy] Vanilla-friendly sack failed to attach; he stays bare-headed. {e.GetType().Name}: {e.Message}");
+                return BundyStrangerPresentation.OriginalBody;
             }
         }
 
@@ -136,66 +153,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             if (head == null && animator != null && animator.avatar != null && animator.avatar.isHuman)
                 head = animator.GetBoneTransform(HumanBodyBones.Head);
             return head;
-        }
-
-        private static GameObject ResolvePrefab()
-        {
-            if (s_prefabResolved)
-                return s_prefab;
-            s_prefabResolved = true;
-
-            try
-            {
-                // A future bundy.bundle rebuild may carry the sack itself; prefer that so the sidecar
-                // becomes redundant rather than a second copy.
-                if (BundyPlugin.ModAssets != null)
-                {
-                    s_prefab = BundyPlugin.ModAssets.LoadAsset<GameObject>(PrefabName);
-                    if (s_prefab != null)
-                    {
-                        BundyPlugin.Log?.LogInfo($"[Bundy] Vanilla-friendly sack prefab '{PrefabName}' loaded from {BundyPlugin.BundleFilename}.");
-                        return s_prefab;
-                    }
-                }
-
-                string assemblyDir = Path.GetDirectoryName(typeof(BundyStrangerSack).Assembly.Location);
-                string sidecarPath = string.IsNullOrEmpty(assemblyDir) ? null : Path.Combine(assemblyDir, SidecarBundleFileName);
-                if (sidecarPath == null || !File.Exists(sidecarPath))
-                {
-                    BundyPlugin.Log?.LogInfo($"[Bundy] No '{SidecarBundleFileName}' next to the plugin; the vanilla-friendly sack uses the procedural placeholder.");
-                    return null;
-                }
-
-                s_sidecarBundle = AssetBundle.LoadFromFile(sidecarPath);
-                if (s_sidecarBundle == null)
-                {
-                    BundyPlugin.Log?.LogWarning($"[Bundy] AssetBundle.LoadFromFile returned null for '{sidecarPath}'; using the placeholder sack.");
-                    return null;
-                }
-
-                s_prefab = s_sidecarBundle.LoadAsset<GameObject>(PrefabName);
-                if (s_prefab == null)
-                {
-                    GameObject[] all = s_sidecarBundle.LoadAllAssets<GameObject>();
-                    if (all != null && all.Length > 0)
-                    {
-                        s_prefab = all[0];
-                        BundyPlugin.Log?.LogWarning($"[Bundy] '{SidecarBundleFileName}' has no prefab named '{PrefabName}'; using its first prefab '{s_prefab.name}'.");
-                    }
-                }
-
-                if (s_prefab == null)
-                    BundyPlugin.Log?.LogWarning($"[Bundy] '{SidecarBundleFileName}' contains no GameObject prefab; using the placeholder sack.");
-                else
-                    BundyPlugin.Log?.LogInfo($"[Bundy] Vanilla-friendly sack prefab '{s_prefab.name}' loaded from '{sidecarPath}'.");
-            }
-            catch (Exception e)
-            {
-                BundyPlugin.Log?.LogWarning($"[Bundy] Vanilla-friendly sack prefab load failed; using the placeholder. {e.GetType().Name}: {e.Message}");
-                s_prefab = null;
-            }
-
-            return s_prefab;
         }
 
         /// <summary>
@@ -236,43 +193,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             root.localRotation = bind.rotation;
             root.localScale = bind.lossyScale;
             return true;
-        }
-
-        private static void BuildPlaceholder(BundyAIBase instance, Transform head, Transform root)
-        {
-            // World-fit rather than bone-fit: the CC rig's bone axes are not something a placeholder
-            // should depend on. Size and lift from the instance's own up vector and scale, then
-            // parent with world position kept so the capsule rides the bone from there.
-            GameObject capsule = GameObject.CreatePrimitive(PrimitiveType.Capsule);
-            capsule.name = PrefabName + "_Placeholder";
-            Collider collider = capsule.GetComponent<Collider>();
-            if (collider != null)
-                UnityEngine.Object.Destroy(collider);
-
-            float modelScale = Mathf.Max(0.01f, instance.transform.lossyScale.y);
-            Vector3 up = instance.transform.up;
-            Vector3 forward = instance.transform.forward;
-            capsule.transform.position = head.position
-                + up * (PlaceholderCentreLift * modelScale)
-                + forward * (PlaceholderCentreForward * modelScale);
-            capsule.transform.rotation = Quaternion.LookRotation(forward, up);
-            capsule.transform.localScale = PlaceholderScale * modelScale;
-            capsule.transform.SetParent(root, true);
-
-            Renderer renderer = capsule.GetComponent<Renderer>();
-            if (renderer != null)
-            {
-                Shader shader = Shader.Find("HDRP/Lit") ?? Shader.Find("HDRP/Unlit");
-                if (shader != null)
-                {
-                    var material = new Material(shader) { name = "Y4NGZ_StrangerSack_Placeholder" };
-                    if (material.HasProperty("_BaseColor"))
-                        material.SetColor("_BaseColor", PlaceholderBurlap);
-                    if (material.HasProperty("_Smoothness"))
-                        material.SetFloat("_Smoothness", 0.12f);
-                    renderer.sharedMaterial = material;
-                }
-            }
         }
 
         private static void PrepareRenderers(GameObject root, int layer)
@@ -353,7 +273,6 @@ namespace Y4NGZCompany.Escalations.Bundy
     /// </summary>
     internal sealed class BundyStrangerSackMarker : MonoBehaviour
     {
-        internal bool Placeholder;
         internal Renderer[] HiddenHair;
     }
 }

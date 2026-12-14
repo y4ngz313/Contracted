@@ -8,20 +8,22 @@ namespace Y4NGZCompany.Escalations.Bundy.AI;
 // action's own clock, rather than one baked track per variant.
 //
 // Why assembled and not baked. The three chainsaw finishers do not share a length (5.00s / 3.33s /
-// 4.67s from the paired-action catalog) and the blade is only inside the body for the first 78% of
-// each (damageNormalizedTime), so the "inside" window is 3.90s / 2.60s / 3.64s — three different
-// durations that a single baked track cannot serve without either trailing into silence or being
-// cut off mid-squelch. Assembling from an impact + a fitted bed + a peak-led removal makes the
+// 4.67s from the paired-action catalog) and the blade is only inside the body until each variant's
+// kill (#1746 D3 / #1863 D1, BundyFinisherKillTime: NeckSlash 2.17s, SawMiddle 1.77s, StabLift 3.27s), so the
+// "inside" window is three different durations that a single baked track cannot serve without either
+// trailing into silence or being cut off mid-squelch. Assembling from an impact + a fitted bed + a
+// peak-led removal makes the
 // same seven source takes cover all three, and covers a fourth case a baked track cannot: an
 // INTERRUPTED finisher, where the cut simply stops early and every phase has to fade out now.
 //
-// Why it is client-local. The paired-finisher begin/release ClientRpcs already run on every client
-// at exactly the frames the choreography starts and ends (that is how #297's saw bog and #321's
-// collision suppression are replicated), and every client already has the paired-action catalog
-// loaded — so each listener can compute the whole schedule itself from the action id the begin RPC
-// carries. That is replication for free, in perfect sync with the local visual state, and zero
-// extra network traffic. There is no server-authoritative decision to make here: nothing about a
-// sound affects simulation.
+// Why it is client-local. Every client presents the finisher off the same replicated server-clock
+// start (#1702 S11: the finisher snapshot and its timeline, which is also how #297's saw bog and
+// #321's collision suppression are armed), and every client already has the paired-action catalog
+// loaded — so each listener computes the whole schedule itself as points on that timeline. That is
+// replication for free, in step with the local visual state, and zero extra network traffic. A
+// client that begins late (a late begin, a mid-cut join) enters what remains instead of restarting
+// it. There is no server-authoritative decision to make here: nothing about a sound affects
+// simulation.
 //
 // Where it plays. On its OWN emitter, parented to the victim's chest — never on the engine loop
 // sources (those are being low-passed at the same time, see the muffle below) and, since the first
@@ -48,30 +50,22 @@ public abstract partial class BundyAIBase
     // ---- schedule ------------------------------------------------------------------------------
 
     private bool _finisherGoreAudioActive;
-    private float _finisherGoreCutEndAt;
+    private BundyFinisherGoreSchedule _finisherGoreSchedule; // #1702 S11: server-clock times
+    private bool _finisherGoreImpactFired;
     private bool _finisherGoreBedStarted;
     private bool _finisherGoreRemoveFired;
-    private float _finisherGoreBedStartAt;
-    private float _finisherGoreRemoveAt;
     private AudioSource _finisherGoreBedSource;
     private GameObject _finisherGoreEmitter;     // parented to the victim's chest for the cut
     private AudioSource _finisherGoreEmitterSource;
+    private float _finisherGoreEmitterFreeAt;    // Time.time the last one-shot on the emitter ends
     private bool _finisherGoreLocalVictim;       // this client's own player is the one being cut
     private float _finisherGoreBedGain;          // the bed's own fade envelope, 0..1
-    private float _finisherGoreBedFadeOutFrom = float.PositiveInfinity; // time the release fade begins
+    private double _finisherGoreBedFadeOutFrom = double.PositiveInfinity; // server time the fade begins
     private float _finisherGoreBedFadeSeconds = FinisherGoreBedFadeOutSeconds;
     private int _finisherGoreRemoveIndex = -1;
+    // #1702 S11: the finisher kill cue this client has played or passed, one per generation.
+    private readonly BundyFinisherKillCueGate _finisherKillCue = new BundyFinisherKillCueGate();
 
-    // The 0.78 damageNormalizedTime the catalog ships for all three variants is the kill frame, and
-    // the kill frame IS the pull-out — that is where OnFinisherImpact lands the blood and the death.
-    // Used only when the action id cannot be resolved.
-    private const float FinisherGoreFallbackCutSeconds = 3.2f;
-    private const float FinisherGoreFallbackNormalizedCut = 0.78f;
-
-    // The bed enters under the impact's transient rather than after it: the takes both decay past
-    // 0.5s and a bed that waited for silence would leave an audible hole where the blade is already
-    // buried.
-    private const float FinisherGoreBedLeadSeconds = 0.18f;
     private const float FinisherGoreBedFadeInSeconds = 0.1f;
     private const float FinisherGoreBedFadeOutSeconds = 0.25f;
     private const float FinisherGoreBedInterruptFadeSeconds = 0.12f; // a cut that stops stops NOW
@@ -101,13 +95,6 @@ public abstract partial class BundyAIBase
     // it. Below 1.0 on purpose: an exact-fit-or-longer rule collapses the shortest take out of the
     // pool entirely and makes the two long variants always draw the same file.
     private const float FinisherGoreBedFitTolerance = 0.6f;
-
-    // Floor on how early the removal may fire, so a short or clamped window cannot stack the pull-out
-    // on top of the entry stab.
-    private const float FinisherGoreRemoveEarliestSeconds = 0.35f;
-
-    private const float FinisherGoreMinCutSeconds = 0.6f;
-    private const float FinisherGoreMaxCutSeconds = 8f;
 
     private static bool FinisherGoreAudioEnabled =>
         FinisherCuttingAudioEnabled && BundyAudioCatalog.HasFinisherGoreSet;
@@ -159,56 +146,52 @@ public abstract partial class BundyAIBase
 
     // ---- lifecycle -----------------------------------------------------------------------------
 
-    // Called from BeginSawCuttingLocal, i.e. from the paired-finisher begin ClientRpc (and the
-    // host's own local begin) — the exact frame the choreography starts on this client.
-    private void BeginFinisherGoreAudioLocal(int bodyIndex, string pairedActionId, PlayerControllerB victim = null)
+    // Called from BeginSawCuttingLocal, i.e. from this client's finisher presentation begin — for a
+    // late begin or a mid-cut join too (#1702 S11). Every phase is a point on the finisher's
+    // server-clock timeline, so a client that begins late enters what remains of the cut.
+    private void BeginFinisherGoreAudioLocal(
+        in BundyFinisherTimeline timeline,
+        int bodyIndex,
+        string pairedActionId,
+        PlayerControllerB victim)
     {
         if (!FinisherGoreAudioEnabled)
             return;
+
+        _finisherKillCue.NoteGoreScheduled(_finisherLocalSnapshot.Generation);
 
         EndFinisherGoreAudioLocal("re-entry", hardStop: true);
         DestroyFinisherGoreEmitter();
         EnsureFinisherGoreEmitter(victim);
 
-        float cutSeconds = ResolveFinisherGoreCutSeconds(bodyIndex, pairedActionId);
-        float now = Time.time;
-        _finisherGoreAudioActive = true;
-        _finisherGoreCutEndAt = now + cutSeconds;
-        _finisherGoreBedStarted = false;
-        _finisherGoreRemoveFired = false;
-        _finisherGoreBedGain = 0f;
-        _finisherGoreBedFadeOutFrom = float.PositiveInfinity;
-
-        // Phase 1 — IMPACT, now. The blade is entering the body this frame.
-        int impactIndex = BundyAudioCatalog.PickIndex(BundyAudioCue.FinisherGoreImpact);
-        AudioClip impactClip = impactIndex >= 0
-            ? BundyAudioCatalog.GetClip(BundyAudioCue.FinisherGoreImpact, impactIndex)
-            : null;
-        PlayFinisherGoreOneShot(impactClip, FinisherGoreVolume, UnityEngine.Random.Range(0.97f, 1.03f));
-
-        // Phase 2 — DURATION bed, scheduled under the transient.
-        _finisherGoreBedStartAt = now + FinisherGoreBedLeadSeconds;
-
-        // Phase 3 — REMOVE, led by the chosen take's own measured peak so the yank lands ON the
-        // pull-out instead of near it. The take is chosen NOW (not at fire time) because the lead
-        // it needs is a property of the take, and the two differ by 1.4s.
+        // Phase 3's take is chosen NOW (not at fire time) because the lead it needs is a property of
+        // the take, and the two differ by 1.4s.
         _finisherGoreRemoveIndex = BundyAudioCatalog.PickIndex(BundyAudioCue.FinisherGoreRemove);
         float removeLead = _finisherGoreRemoveIndex >= 0
             ? BundyAudioCatalog.GetFinisherGoreRemovePeakSeconds(_finisherGoreRemoveIndex)
             : 0f;
-        _finisherGoreRemoveAt = Mathf.Max(
-            now + FinisherGoreRemoveEarliestSeconds,
-            _finisherGoreCutEndAt - removeLead);
+        _finisherGoreSchedule = BundyFinisherGoreSchedule.From(timeline, removeLead);
+        _finisherGoreAudioActive = true;
+        _finisherGoreImpactFired = false;
+        _finisherGoreBedStarted = false;
+        _finisherGoreRemoveFired = false;
+        _finisherGoreBedGain = 0f;
+        _finisherGoreBedFadeOutFrom = double.PositiveInfinity;
 
+        double now = FinisherClockNow();
+        double impactAt = _finisherGoreSchedule.ImpactAt;
         LogInfo(
             BundyLogCategory.Audio,
             1,
             $"FinisherGoreAudio begin: bodyIndex={Mathf.Clamp(bodyIndex, 0, 2)}, action='{pairedActionId ?? "<none>"}', " +
-            $"cut={cutSeconds:F2}s, impactClip={(impactClip != null ? impactClip.name : "<none>")}, " +
-            $"bedAt=+{FinisherGoreBedLeadSeconds:F2}s, removeAt=+{_finisherGoreRemoveAt - now:F2}s " +
+            $"elapsed={now - impactAt:F2}s, cut={_finisherGoreSchedule.CutEnd - impactAt:F2}s, " +
+            $"bedAt=+{_finisherGoreSchedule.BedStart - impactAt:F2}s, removeAt=+{_finisherGoreSchedule.RemoveAt - impactAt:F2}s " +
             $"(lead={removeLead:F2}s), removeIndex={_finisherGoreRemoveIndex}, " +
             $"gain={FinisherGoreVolume:F2}, emitter={(_finisherGoreEmitter != null ? _finisherGoreEmitter.transform.parent?.name ?? "<root>" : "<blade-fallback>")}, " +
             $"localVictim={_finisherGoreLocalVictim}.");
+
+        // The impact is due on the begin's own frame; the per-frame driver takes the rest.
+        TickFinisherGoreSchedule(now);
     }
 
     // Called from EndSawCuttingLocal — the release/interrupt/death half of every cleanup site that
@@ -234,9 +217,9 @@ public abstract partial class BundyAIBase
             // here TWICE on the host — the release sets the 0.25s ring-out, then CompleteAction
             // follows with interrupted:true while the bed is still audible — and re-stamping would
             // clip the host's ring-out to 0.12s while every remote client heard the full 0.25s.
-            if (float.IsPositiveInfinity(_finisherGoreBedFadeOutFrom))
+            if (double.IsPositiveInfinity(_finisherGoreBedFadeOutFrom))
             {
-                _finisherGoreBedFadeOutFrom = Time.time;
+                _finisherGoreBedFadeOutFrom = FinisherClockNow();
                 _finisherGoreBedFadeSeconds = hardStop
                     ? FinisherGoreBedInterruptFadeSeconds
                     : FinisherGoreBedFadeOutSeconds;
@@ -267,6 +250,7 @@ public abstract partial class BundyAIBase
     // finisher whose engine happens to be silent must still make the body sound.
     private void UpdateFinisherGoreAudio()
     {
+        // Time.deltaTime only smooths the envelopes; every phase is due on the server clock.
         float dt = Time.deltaTime;
         if (dt <= 0f)
             return;
@@ -276,50 +260,110 @@ public abstract partial class BundyAIBase
         if (!_finisherGoreAudioActive && !IsFinisherGoreBedAudible)
             return;
 
-        float now = Time.time;
-
+        double now = FinisherClockNow();
         if (_finisherGoreAudioActive)
-        {
-            // Backstop: the release RPC is the normal end, but a dropped one must not leave the bed
-            // and the muffle running forever. #297's own SawCuttingMaxSeconds covers the bog; this
-            // covers the phases.
-            if (now >= _finisherGoreCutEndAt + FinisherGoreBedFadeOutSeconds)
-            {
-                EndFinisherGoreAudioLocal("cut window elapsed", hardStop: false);
-            }
-            else
-            {
-                if (!_finisherGoreBedStarted && now >= _finisherGoreBedStartAt)
-                {
-                    _finisherGoreBedStarted = true;
-                    StartFinisherGoreBed(Mathf.Max(0.1f, _finisherGoreCutEndAt - now));
-                }
-
-                if (!_finisherGoreRemoveFired && now >= _finisherGoreRemoveAt)
-                {
-                    _finisherGoreRemoveFired = true;
-                    AudioClip removeClip = _finisherGoreRemoveIndex >= 0
-                        ? BundyAudioCatalog.GetClip(BundyAudioCue.FinisherGoreRemove, _finisherGoreRemoveIndex)
-                        : null;
-                    PlayFinisherGoreOneShot(removeClip, FinisherGoreVolume, UnityEngine.Random.Range(0.98f, 1.02f));
-                }
-
-                // The bed holds until the blade is out, then releases under the removal's tail.
-                if (float.IsPositiveInfinity(_finisherGoreBedFadeOutFrom) &&
-                    now >= _finisherGoreCutEndAt - FinisherGoreBedFadeOutSeconds)
-                {
-                    _finisherGoreBedFadeOutFrom = now;
-                    _finisherGoreBedFadeSeconds = FinisherGoreBedFadeOutSeconds;
-                }
-            }
-        }
+            TickFinisherGoreSchedule(now);
 
         UpdateFinisherGoreBedGain(dt, now);
     }
 
+    // #1702 S11 D1: the phases against the server clock. The impact and the removal are one-shots
+    // (BundyFinisherClock.OneShot: in step within the grace, skipped beyond it), the bed a timed bed
+    // (TimedBed: entered at its remaining interval), and the fade starts at its scheduled time — never
+    // relative to the frame this client happened to begin on.
+    private void TickFinisherGoreSchedule(double now)
+    {
+        // Backstop: the release is the normal end, but a dropped one must not leave the bed and the
+        // muffle running forever. #297's own SawCuttingMaxSeconds covers the bog; this covers the
+        // phases.
+        if (now >= _finisherGoreSchedule.CutEnd + FinisherGoreBedFadeOutSeconds)
+        {
+            EndFinisherGoreAudioLocal("cut window elapsed", hardStop: false);
+            return;
+        }
+
+        double grace = BundyFinisherClock.OneShotGraceSeconds;
+
+        // Phase 1 — IMPACT: the blade entering the body, at the timeline's start.
+        if (!_finisherGoreImpactFired)
+        {
+            BundyFinisherCue impact = BundyFinisherClock.OneShot(now, _finisherGoreSchedule.ImpactAt, grace, out double impactOffset);
+            if (impact != BundyFinisherCue.NotYet)
+            {
+                _finisherGoreImpactFired = true;
+                AudioClip impactClip = null;
+                bool impactPlayed = false;
+                if (impact == BundyFinisherCue.Play)
+                {
+                    int impactIndex = BundyAudioCatalog.PickIndex(BundyAudioCue.FinisherGoreImpact);
+                    impactClip = impactIndex >= 0
+                        ? BundyAudioCatalog.GetClip(BundyAudioCue.FinisherGoreImpact, impactIndex)
+                        : null;
+                    impactPlayed = PlayFinisherGoreOneShot(
+                        impactClip, FinisherGoreVolume, UnityEngine.Random.Range(0.97f, 1.03f), impact, impactOffset);
+                }
+
+                LogInfo(
+                    BundyLogCategory.Audio,
+                    2,
+                    $"FinisherGoreAudio impact {impact}: clip={(impactClip != null ? impactClip.name : "<none>")}, " +
+                    $"late={now - _finisherGoreSchedule.ImpactAt:F2}s, played={impactPlayed}.");
+            }
+        }
+
+        // Phase 2 — DURATION bed, entering under the transient and held to the cut end.
+        if (!_finisherGoreBedStarted)
+        {
+            BundyFinisherCue bed = BundyFinisherClock.TimedBed(
+                now, _finisherGoreSchedule.BedStart, _finisherGoreSchedule.CutEnd, out double bedOffset);
+            if (bed != BundyFinisherCue.NotYet)
+            {
+                _finisherGoreBedStarted = true;
+                if (bed == BundyFinisherCue.Play)
+                    StartFinisherGoreBed(Mathf.Max(0.1f, (float)_finisherGoreSchedule.BedWindowSeconds), bedOffset);
+            }
+        }
+
+        // Phase 3 — REMOVE, led by the chosen take's own measured peak so the yank lands ON the
+        // pull-out instead of near it.
+        if (!_finisherGoreRemoveFired)
+        {
+            BundyFinisherCue remove = BundyFinisherClock.OneShot(now, _finisherGoreSchedule.RemoveAt, grace, out double removeOffset);
+            if (remove != BundyFinisherCue.NotYet)
+            {
+                _finisherGoreRemoveFired = true;
+                bool removePlayed = false;
+                if (remove == BundyFinisherCue.Play)
+                {
+                    AudioClip removeClip = _finisherGoreRemoveIndex >= 0
+                        ? BundyAudioCatalog.GetClip(BundyAudioCue.FinisherGoreRemove, _finisherGoreRemoveIndex)
+                        : null;
+                    removePlayed = PlayFinisherGoreOneShot(
+                        removeClip, FinisherGoreVolume, UnityEngine.Random.Range(0.98f, 1.02f), remove, removeOffset);
+                }
+
+                if (!removePlayed)
+                {
+                    LogInfo(
+                        BundyLogCategory.Audio,
+                        2,
+                        $"FinisherGoreAudio removal skipped: verdict={remove}, late={now - _finisherGoreSchedule.RemoveAt:F2}s.");
+                }
+            }
+        }
+
+        // The bed holds until the blade is out, then releases under the removal's tail.
+        double fadeAt = _finisherGoreSchedule.CutEnd - FinisherGoreBedFadeOutSeconds;
+        if (double.IsPositiveInfinity(_finisherGoreBedFadeOutFrom) && now >= fadeAt)
+        {
+            _finisherGoreBedFadeOutFrom = fadeAt;
+            _finisherGoreBedFadeSeconds = FinisherGoreBedFadeOutSeconds;
+        }
+    }
+
     private bool IsFinisherGoreBedAudible => _finisherGoreBedSource != null && _finisherGoreBedSource.isPlaying;
 
-    private void UpdateFinisherGoreBedGain(float dt, float now)
+    private void UpdateFinisherGoreBedGain(float dt, double now)
     {
         if (!IsFinisherGoreBedAudible)
             return;
@@ -328,7 +372,7 @@ public abstract partial class BundyAIBase
         if (now >= _finisherGoreBedFadeOutFrom)
         {
             float span = Mathf.Max(0.01f, _finisherGoreBedFadeSeconds);
-            target = 1f - Mathf.Clamp01((now - _finisherGoreBedFadeOutFrom) / span);
+            target = 1f - Mathf.Clamp01((float)(now - _finisherGoreBedFadeOutFrom) / span);
         }
         else
         {
@@ -349,7 +393,9 @@ public abstract partial class BundyAIBase
 
     // ---- phase 2 helpers -----------------------------------------------------------------------
 
-    private void StartFinisherGoreBed(float windowSeconds)
+    // #1702 S11: offset is how far into its interval the bed is entered (TimedBed). The take is
+    // fitted to the whole window either way, so a late entry starts where the server's bed is.
+    private void StartFinisherGoreBed(float windowSeconds, double offset)
     {
         int index = PickFinisherGoreBedIndex(windowSeconds, out float audibleTail);
         AudioClip clip = index >= 0 ? BundyAudioCatalog.GetClip(BundyAudioCue.FinisherGoreDuration, index) : null;
@@ -374,17 +420,37 @@ public abstract partial class BundyAIBase
         // Loop only when the take genuinely runs out of audible content before the blade comes out —
         // otherwise the seam is a defect for no gain.
         bool needsLoop = audibleTail > 0f && audibleTail < windowSeconds;
+        float pitch = UnityEngine.Random.Range(0.97f, 1.03f);
+        double entry = offset > 0 ? offset * pitch : 0; // seconds of take content already behind the server
+        if (needsLoop && clip.length > 0f)
+        {
+            entry %= clip.length;
+        }
+        else if (entry >= clip.length)
+        {
+            LogInfo(
+                BundyLogCategory.Audio,
+                2,
+                $"FinisherGoreAudio bed skipped: clip={clip.name}, entry={entry:F2}s is past its {clip.length:F2}s.");
+            return;
+        }
+
         _finisherGoreBedGain = 0f;
-        _finisherGoreBedFadeOutFrom = float.PositiveInfinity;
+        _finisherGoreBedFadeOutFrom = double.PositiveInfinity;
         _finisherGoreBedFadeSeconds = FinisherGoreBedFadeOutSeconds;
         StartLoopLayer(_finisherGoreBedSource, clip, needsLoop, restart: true);
         if (_finisherGoreBedSource != null)
-            _finisherGoreBedSource.pitch = UnityEngine.Random.Range(0.97f, 1.03f);
+        {
+            _finisherGoreBedSource.pitch = pitch;
+            if (entry > 0)
+                _finisherGoreBedSource.time = (float)entry;
+        }
 
         LogInfo(
             BundyLogCategory.Audio,
             2,
-            $"FinisherGoreAudio bed: clip={clip.name}, window={windowSeconds:F2}s, audibleTail={audibleTail:F2}s, loop={needsLoop}.");
+            $"FinisherGoreAudio bed: clip={clip.name}, window={windowSeconds:F2}s, audibleTail={audibleTail:F2}s, " +
+            $"loop={needsLoop}, entry={entry:F2}s.");
     }
 
     // Fit, then shuffle among what fits. A pure "shortest take that covers the window" rule is
@@ -448,7 +514,7 @@ public abstract partial class BundyAIBase
     {
         StopLoopLayer(_finisherGoreBedSource);
         _finisherGoreBedGain = 0f;
-        _finisherGoreBedFadeOutFrom = float.PositiveInfinity;
+        _finisherGoreBedFadeOutFrom = double.PositiveInfinity;
         // The bed stopping is the last thing this cut will play, so it is also the emitter's end of
         // life — it is parented to a player object that outlives the finisher and would otherwise
         // accumulate one dead emitter per execution.
@@ -458,23 +524,185 @@ public abstract partial class BundyAIBase
     // ---- shared helpers ------------------------------------------------------------------------
 
     // The victim's own emitter, falling back to the blade and then to Bundy's body sources only if
-    // the victim could not be resolved on this client.
-    private void PlayFinisherGoreOneShot(AudioClip clip, float volume, float pitch)
+    // the victim could not be resolved on this client. cue/offset: the phase's OneShot verdict.
+    private bool PlayFinisherGoreOneShot(AudioClip clip, float volume, float pitch, BundyFinisherCue cue, double offset)
     {
         if (clip == null)
-            return;
+            return false;
 
-        AudioSource source = _finisherGoreEmitterSource ??
+        AudioSource host = _finisherGoreEmitterSource ??
             ResolveChainsawContactAudioSource() ??
-            creatureSFX ??
-            creatureVoice;
-        if (source == null)
+            creatureSFX;
+        if (host == null)
+            return false;
+
+        float clampedPitch = Mathf.Clamp(pitch, 0.5f, 1.5f);
+        float gain = Mathf.Clamp(volume, 0f, FinisherGoreMaxGain);
+        switch (BundyFinisherOneShotPlayback.Start(cue, offset, clampedPitch, clip.length, out double entry))
+        {
+            case BundyFinisherOneShotStart.Head:
+                host.pitch = clampedPitch;
+                // Not Clamp01: PlayOneShot's volumeScale multiplies into the mix and is the one place the
+                // gore gain can genuinely exceed unity, which is what the -27 LUFS takes need.
+                host.PlayOneShot(clip, gain);
+                if (host == _finisherGoreEmitterSource)
+                    _finisherGoreEmitterFreeAt = Mathf.Max(_finisherGoreEmitterFreeAt, Time.time + clip.length / clampedPitch);
+                return true;
+            case BundyFinisherOneShotStart.Seek:
+                if (host == _finisherGoreEmitterSource)
+                {
+                    float seekEnd = (float)(BundyFinisherOneShotPlayback.SeekLeadSeconds + (clip.length - entry) / clampedPitch);
+                    _finisherGoreEmitterFreeAt = Mathf.Max(_finisherGoreEmitterFreeAt, Time.time + seekEnd);
+                }
+
+                return PlayFinisherOneShotSeek(host, clip, host.volume * gain, clampedPitch, entry);
+            default:
+                return false;
+        }
+    }
+
+    // The most voices a late one-shot stacks: FinisherGoreMaxGain's ceiling.
+    private const int FinisherOneShotMaxVoices = 4;
+
+    /// <summary>
+    /// #1702 S11 D1: a late finisher one-shot entered <paramref name="entry"/> seconds into its take
+    /// (<see cref="BundyFinisherOneShotStart.Seek"/>), on short-lived voices on child objects of the host
+    /// (<see cref="CreateLayerVoice"/>): they share the host's position, copy its low-pass and reverb and
+    /// its spatial shape.
+    /// A seek cannot go through PlayOneShot and AudioSource.volume stops at 1, so a gain above unity
+    /// (the -27 LUFS gore takes) is carried by that many coherent voices: one take, sought to one
+    /// sample and started on one DSP instant, sums exactly (as CongregationEscalationState's coherent
+    /// singers do) to what PlayOneShot's volumeScale gives the same cue on time.
+    /// </summary>
+    private bool PlayFinisherOneShotSeek(AudioSource host, AudioClip clip, float gain, float pitch, double entry)
+    {
+        if (host == null || clip == null || clip.samples <= 0 || clip.frequency <= 0 || gain <= 0f)
+            return false;
+
+        int voices = Mathf.Clamp(Mathf.CeilToInt(gain - 0.001f), 1, FinisherOneShotMaxVoices);
+        float voiceVolume = Mathf.Clamp01(gain / voices);
+        int startSample = Mathf.Clamp(Mathf.RoundToInt((float)(entry * clip.frequency)), 0, clip.samples - 1);
+        double dspStart = AudioSettings.dspTime + BundyFinisherOneShotPlayback.SeekLeadSeconds;
+        float lifetime = (float)(BundyFinisherOneShotPlayback.SeekLeadSeconds + (clip.length - entry) / pitch) + 0.1f;
+        AnimationCurve rolloff = host.rolloffMode == AudioRolloffMode.Custom
+            ? host.GetCustomCurve(AudioSourceCurveType.CustomRolloff)
+            : null;
+        for (int i = 0; i < voices; i++)
+        {
+            AudioSource voice = CreateLayerVoice(host, "BundyFinisherSeekVoice");
+            voice.playOnAwake = false;
+            voice.loop = false;
+            voice.outputAudioMixerGroup = host.outputAudioMixerGroup;
+            voice.spatialBlend = host.spatialBlend;
+            voice.spread = host.spread;
+            voice.priority = host.priority;
+            voice.dopplerLevel = host.dopplerLevel;
+            voice.rolloffMode = host.rolloffMode;
+            voice.minDistance = host.minDistance;
+            voice.maxDistance = host.maxDistance;
+            if (rolloff != null)
+                voice.SetCustomCurve(AudioSourceCurveType.CustomRolloff, rolloff);
+            voice.clip = clip;
+            voice.pitch = pitch;
+            voice.volume = voiceVolume;
+            voice.timeSamples = startSample;
+            voice.PlayScheduled(dspStart);
+            Destroy(voice.gameObject, lifetime);
+        }
+
+        return true;
+    }
+
+    // ---- #1702 S11 kill cue ----------------------------------------------------------------------
+    //
+    // A presented, generation-gated finisher's damage cue is local on every peer, decided once per
+    // generation by one BundyFinisherKillCueGate verdict at the kill's server time: every other
+    // client from its own timeline, the AI owner once OnFinisherImpact has issued its kill — never
+    // off an RPC's arrival. A late peer, the owner included, enters the take at its offset, or skips
+    // it beyond the grace. The gate skips the cue of a generation whose gore soundtrack was scheduled.
+
+    /// <summary>
+    /// Every client, per frame from the local finisher timeline; on the AI owner only once its kill
+    /// has been issued (<see cref="TryPlayOwnerFinisherKillCueLocal"/>).
+    /// </summary>
+    private void UpdateFinisherKillCueLocal(double now)
+    {
+        if (!FinisherDamageAudioCue.HasValue)
             return;
 
-        source.pitch = Mathf.Clamp(pitch, 0.5f, 1.5f);
-        // Not Clamp01: PlayOneShot's volumeScale multiplies into the mix and is the one place the
-        // gore gain can genuinely exceed unity, which is what the -27 LUFS takes need.
-        source.PlayOneShot(clip, Mathf.Clamp(volume, 0f, FinisherGoreMaxGain));
+        double killAt = _finisherLocalTimeline.At(BundyFinisherMilestone.Kill);
+        BundyFinisherCue cue = _finisherKillCue.Tick(_finisherLocalSnapshot.Generation, IsOwner, now, killAt, out double offset);
+        PresentFinisherKillCueLocal(cue, offset, now, killAt);
+    }
+
+    /// <summary>
+    /// The AI owner's half, from OnFinisherImpact: the kill is issued now and its cue decided as on
+    /// every other peer; a kill issued inside the AnimationEvent lead waits on the per-frame driver
+    /// for the kill's server time. False when this client presents no gated finisher, which leaves
+    /// the caller's broadcast in place.
+    /// </summary>
+    private bool TryPlayOwnerFinisherKillCueLocal()
+    {
+        uint generation = _finisherLocalPresentationActive ? _finisherLocalSnapshot.Generation : 0u;
+        if (generation == 0)
+            return false;
+
+        double now = FinisherClockNow();
+        double killAt = _finisherLocalTimeline.At(BundyFinisherMilestone.Kill);
+        BundyFinisherCue cue = _finisherKillCue.OwnerKill(generation, now, killAt, out double offset);
+        PresentFinisherKillCueLocal(cue, offset, now, killAt);
+        return true;
+    }
+
+    private void PresentFinisherKillCueLocal(BundyFinisherCue cue, double offset, double now, double killAt)
+    {
+        if (cue == BundyFinisherCue.NotYet)
+            return;
+
+        bool played = cue == BundyFinisherCue.Play && PlayFinisherKillCueLocal(cue, offset);
+        LogInfo(
+            BundyLogCategory.Audio,
+            2,
+            $"Finisher kill cue {cue}: generation={_finisherLocalSnapshot.Generation}, owner={IsOwner}, " +
+            $"late={now - killAt:F2}s, played={played}, goreAudioActive={_finisherGoreAudioActive}.");
+    }
+
+    private bool PlayFinisherKillCueLocal(BundyFinisherCue verdict, double offset)
+    {
+        BundyAudioCue cue = FinisherDamageAudioCue.Value;
+        int index = BundyAudioCatalog.PickIndex(cue);
+        AudioClip clip = index >= 0 ? BundyAudioCatalog.GetClip(cue, index) : null;
+        if (clip == null)
+            return false;
+
+        float pitch = UnityEngine.Random.Range(0.98f, 1.02f);
+        BundyFinisherOneShotStart start = BundyFinisherOneShotPlayback.Start(verdict, offset, pitch, clip.length, out double entry);
+        if (start == BundyFinisherOneShotStart.Head)
+        {
+            // The cue's own path, which also carries its contact swell, its noise and #297's bog pulse.
+            PlayBundyAudioLocal(cue, index, ChainsawAudioVolume, pitch);
+            return true;
+        }
+
+        if (start != BundyFinisherOneShotStart.Seek)
+            return false;
+
+        ResolveRuntimeReferences();
+        AudioSource host = ResolveAudioSourceForCue(cue);
+        if (host == null || !TryReserveAudioCue(cue) ||
+            !PlayFinisherOneShotSeek(host, clip, host.volume * Mathf.Clamp01(ChainsawAudioVolume), pitch, entry))
+        {
+            return false;
+        }
+
+        // The head path's side effects, from the kill's own time: C2.2's contact swell, #297's bog
+        // pulse and the audible noise PlayBundyAudioLocal raises for a finisher damage cue.
+        _loopSwellUntil = Mathf.Max(_loopSwellUntil, Time.time + ContactSwellSeconds - (float)offset);
+        if (IsSawCuttingActive)
+            _sawBogPulseUntil = _finisherLocalTimeline.At(BundyFinisherMilestone.Kill) + SawBogPulseSeconds;
+        if (RoundManager.Instance != null)
+            RoundManager.Instance.PlayAudibleNoise(host.transform.position, 18f, 0.65f);
+        return true;
     }
 
     // ---- the victim-anchored emitter -----------------------------------------------------------
@@ -564,6 +792,9 @@ public abstract partial class BundyAIBase
             new Keyframe(1f, 0f, -0.3f, 0f));
     }
 
+    // The emitter is released at once (a new cut builds its own), but the object lives until the last
+    // one-shot on it has ended, so the removal is never cut at its peak. The bed is stopped first: it
+    // is a child of the emitter and would otherwise play on to the end of that delay.
     private void DestroyFinisherGoreEmitter()
     {
         _finisherGoreLocalVictim = false;
@@ -573,37 +804,22 @@ public abstract partial class BundyAIBase
             return;
         }
 
-        // Only drop the bed reference when the bed actually lived on the emitter — on the blade
-        // fallback it is a component of Bundy's own contact emitter and must be reused, not orphaned
+        // Only drop the bed reference when the bed actually lived under the emitter — on the blade
+        // fallback it hangs off Bundy's own contact emitter and must be reused, not orphaned
         // (a new one would be added on every finisher for the rest of the round).
         if (_finisherGoreBedSource != null &&
-            _finisherGoreBedSource.gameObject == _finisherGoreEmitter)
+            _finisherGoreBedSource.transform.IsChildOf(_finisherGoreEmitter.transform))
         {
+            StopLoopLayer(_finisherGoreBedSource);
             _finisherGoreBedSource = null;
         }
 
+        GameObject emitterObject = _finisherGoreEmitter;
+        float freeIn = Mathf.Max(0f, _finisherGoreEmitterFreeAt - Time.time);
         _finisherGoreEmitterSource = null;
-        Destroy(_finisherGoreEmitter);
         _finisherGoreEmitter = null;
-    }
-
-    // The window the blade is INSIDE the body, from this client's own copy of the paired-action
-    // catalog. Shipped clips carry zero AnimationEvents (#125), so the visuals themselves run off
-    // this same duration/damageNormalizedTime pair through ConfigurePairedFinisherTiming — reading
-    // it here is what keeps the audio on the picture rather than on a parallel guess.
-    private float ResolveFinisherGoreCutSeconds(int bodyIndex, string pairedActionId)
-    {
-        if (TryResolveFinisherGoreAction(pairedActionId, out BundyPairedActionDefinition action) ||
-            TryResolveFinisherGoreAction($"chainsaw.finisher.body{Mathf.Clamp(bodyIndex, 0, 2)}", out action))
-        {
-            float duration = action.duration > 0.1f ? action.duration : FinisherGoreFallbackCutSeconds;
-            float normalized = action.damageNormalizedTime > 0f
-                ? Mathf.Clamp01(action.damageNormalizedTime)
-                : FinisherGoreFallbackNormalizedCut;
-            return Mathf.Clamp(duration * normalized, FinisherGoreMinCutSeconds, FinisherGoreMaxCutSeconds);
-        }
-
-        return FinisherGoreFallbackCutSeconds;
+        _finisherGoreEmitterFreeAt = 0f;
+        Destroy(emitterObject, freeIn);
     }
 
     private static bool TryResolveFinisherGoreAction(string actionId, out BundyPairedActionDefinition action)

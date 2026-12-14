@@ -35,13 +35,8 @@ namespace Y4NGZCompany.Contracts.Payload
         /// <summary>Where the last refusal was measured; diagnostics only.</summary>
         internal Vector3 RefusedAt;
 
-        /// <summary>
-        /// #1283: for a <c>link</c> refusal, the far corner of the unjoined pair (<see cref="RefusedAt"/>
-        /// is the near one) and where the forward surface ray from the near corner stopped, so a log
-        /// line can name what stands at the gap. Diagnostics only; read only for a <c>link</c> refusal.
-        /// </summary>
+        /// <summary>#1283: a <c>link</c> refusal's far corner (<see cref="RefusedAt"/> is the near one); diagnostics only.</summary>
         internal Vector3 RefusedTo;
-        internal Vector3 RefusedHit;
 
         /// <summary>The collider behind the last geometry refusal, or null. Named only when a line is built.</summary>
         internal Collider Blocker;
@@ -70,18 +65,17 @@ namespace Y4NGZCompany.Contracts.Payload
     /// 1. The route the one route service returns for the cart
     ///    (<see cref="BlacksiteReachability.Route"/> on <see cref="BlacksiteTraveller.Cart"/>,
     ///    #1262 P1) on the caller's areas without Unity's Jump area (<see cref="JumpArea"/>),
-    ///    Reachable, every corner pair joined by contiguous surface. Most interior tile links are
+    ///    Reachable, with no leg that leaves the walkable NavMesh. Most interior tile links are
     ///    authored on Jump, so without it the solver takes a link-free detour where one exists; the
     ///    rest sit on the ordinary walkable area, which no mask can drop without real floor.
-    ///    Contiguity is a property of the route the oracle returned, not a second judge: a link is
-    ///    two consecutive corners with no surface between them, found by <c>NavMesh.Raycast</c>,
-    ///    which walks only connected polygons; a pit, a ladder or a drop is exactly where that walk
-    ///    stops. A link laid over continuous floor is not refused, because the cart can roll across
-    ///    it. The mineshaft car is the one link the cart may take: it rides the car
-    ///    (<see cref="PayloadCartController.CarryNpcWithElevator"/>). A riding route's footprint is
-    ///    proved to the car landing on the cart's storey (<see cref="PayloadCartRouteScratch.WalkGoal"/>)
+    ///    A corner leg is a link only where it leaves the mesh, across an off-mesh connection
+    ///    (<see cref="LeavesMesh"/>, #1305 R26): a pit, a ladder or a drop; a seam or a link over continuous
+    ///    floor is not, and half 2 proves that floor. The mineshaft car is the one link the cart may take:
+    ///    it rides the car (<see cref="PayloadCartController.CarryNpcWithElevator"/>). A riding route's
+    ///    footprint is proved to the car landing on the cart's storey (<see cref="PayloadCartRouteScratch.WalkGoal"/>)
     ///    and its onward leg must be link-free too; the haul re-plans on the far storey.
-    /// 2. The cart's own motion rules along that path, stride by stride: the four-wheel ground
+    /// 2. The chassis sweep, which is the proof: the cart's own motion rules along that path,
+    ///    stride by stride from corner to corner: the four-wheel ground
     ///    probe the motor uses, the #1003 ledge rule (never lose a wheel the cart has), steps of at
     ///    most <see cref="PayloadCartMotionMath.StepHeight"/> up or down, the structural width of
     ///    the opening against the chassis, the motor's motion box overlap and swept cast, and a
@@ -127,6 +121,8 @@ namespace Y4NGZCompany.Contracts.Payload
 
         private const float StartSampleMetres = 1f;
         private const float GoalSampleMetres = 2f;
+        private const float LinkGapMetres = 0.25f;
+        private const float LinkProbeReachMetres = 1f;
         // The motor pivots in 2 degree steps; the route asks every 5, which still catches a post
         // the chassis corner would clip.
         private const float TurnStepDegrees = 5f;
@@ -135,8 +131,7 @@ namespace Y4NGZCompany.Contracts.Payload
         private static readonly float[] LateralOffsets = { 0.15f, -0.15f, 0.3f, -0.3f, 0.45f, -0.45f };
         private static readonly float[] PivotOffsets = { 0.2f, 0.4f, 0.6f };
 
-        private static int Mask => StartOfRound.Instance != null
-            ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : Physics.DefaultRaycastLayers;
+        private static int Mask => PayloadCartGroundSampler.SurfaceMask;
 
         /// <summary>
         /// Prove the cart at <paramref name="cartPosition"/> (the cart ORIGIN, not the handle) can be
@@ -147,11 +142,11 @@ namespace Y4NGZCompany.Contracts.Payload
         /// <paramref name="ignore"/> is the live cart's root, whose own colliders never block (or null).
         /// </summary>
         internal static bool Prove(Vector3 cartPosition, Quaternion cartRotation, Vector3 goal, int areaMask,
-            PayloadCartRouteScratch scratch, Transform ignore, out string refusal)
+            PayloadCartRouteScratch scratch, Transform ignore, out string refusal, bool mayRide = true)
         {
             scratch.DetourSides = 0;
             int cartMask = areaMask & ~(1 << JumpArea);
-            if (!ReadLinkFreeCorners(cartPosition, goal, cartMask, true, scratch, scratch.Corners,
+            if (!ReadLinkFreeCorners(cartPosition, goal, cartMask, mayRide, scratch, scratch.Corners,
                     out scratch.CornerCount, out scratch.WalkGoal, out refusal)) return false;
             float yaw = cartRotation.eulerAngles.y;
             if (ProveFootprint(cartPosition, yaw, scratch.WalkGoal, scratch, ignore, out refusal)) return true;
@@ -168,8 +163,8 @@ namespace Y4NGZCompany.Contracts.Payload
         }
 
         /// <summary>
-        /// The first half alone: a complete, same-storey path with no off-mesh link (a route that
-        /// rides the car refuses <c>path</c>). A cheap connectivity filter for NPC corridor
+        /// The first half alone: a complete, same-storey path with no leg that leaves the mesh (a
+        /// route that rides the car refuses <c>path</c>). A cheap connectivity filter for NPC corridor
         /// candidates, never cart-route authority or a fallback for a full <see cref="Prove"/> refusal.
         /// </summary>
         internal static bool ProveLinkFree(Vector3 from, Vector3 to, int areaMask,
@@ -197,8 +192,8 @@ namespace Y4NGZCompany.Contracts.Payload
             if (count < 1) return Refuse(scratch, RefusePath, to, out refusal);
             for (int i = 1; i < count; i++)
             {
-                if (!IsSurfaceContiguous(corners[i - 1], corners[i], cartMask))
-                    return RefuseLinkBetween(scratch, corners[i - 1], corners[i], cartMask, out refusal);
+                if (LeavesMesh(corners[i - 1], corners[i], cartMask))
+                    return RefuseLinkLeg(scratch, corners[i - 1], corners[i], out refusal);
             }
             walkGoal = route.Rides ? corners[count - 1] : to;
             if (route.Rides)
@@ -220,8 +215,8 @@ namespace Y4NGZCompany.Contracts.Payload
             if (count >= s.DetourLegCorners.Length) return Refuse(s, RefuseCorners, leave, out refusal);
             for (int i = 1; i < count; i++)
             {
-                if (!IsSurfaceContiguous(s.DetourLegCorners[i - 1], s.DetourLegCorners[i], cartMask))
-                    return RefuseLinkBetween(s, s.DetourLegCorners[i - 1], s.DetourLegCorners[i], cartMask, out refusal);
+                if (LeavesMesh(s.DetourLegCorners[i - 1], s.DetourLegCorners[i], cartMask))
+                    return RefuseLinkLeg(s, s.DetourLegCorners[i - 1], s.DetourLegCorners[i], out refusal);
             }
             refusal = null;
             return true;
@@ -268,42 +263,49 @@ namespace Y4NGZCompany.Contracts.Payload
             return false;
         }
 
-        // A leg that does not join the previous one is a link by definition; one that overflows
-        // the corner buffer refuses as the whole route would.
+        // The footprint proof proves the joins; a leg that overflows the buffer refuses as the whole route would.
         private static bool AppendLinkFreeLeg(Vector3 from, Vector3 to, int cartMask,
             PayloadCartRouteScratch s, out string refusal)
         {
             if (!ReadLinkFreeCorners(from, to, cartMask, false, s, s.DetourLegCorners, out int count, out _, out refusal))
                 return false;
             int skip = 0;
-            if (s.CornerCount > 0)
-            {
-                Vector3 previous = s.Corners[s.CornerCount - 1];
-                if (!IsSurfaceContiguous(previous, s.DetourLegCorners[0], cartMask)) { refusal = RefuseLink; return false; }
-                if (previous == s.DetourLegCorners[0]) skip = 1;
-            }
+            if (s.CornerCount > 0 && s.Corners[s.CornerCount - 1] == s.DetourLegCorners[0]) skip = 1;
             if (s.CornerCount + count - skip > s.Corners.Length) { refusal = RefuseCorners; return false; }
             for (int i = skip; i < count; i++) s.Corners[s.CornerCount++] = s.DetourLegCorners[i];
             return true;
         }
 
         /// <summary>
-        /// Whether two consecutive path corners are joined by walkable surface rather than by
-        /// an off-mesh link. A native surface ray must reach the actual endpoint in either
-        /// direction. At a polygon-border corner Unity can refuse one direction immediately even
-        /// though the reverse ray reaches the same surface. No border hit or short gap is waived.
+        /// #1305 R26: whether the leg between two consecutive path corners leaves the walkable NavMesh, which a
+        /// Unity path does only across an off-mesh connection (OffMeshLink, NavMeshLink, <c>NavMesh.AddLink</c>).
+        /// Probes stand at most <see cref="StrideMetres"/> apart, so an off-mesh span of at least
+        /// 2 x <see cref="LinkGapMetres"/> + <see cref="StrideMetres"/> (0.75 m) holds a probe more than
+        /// <see cref="LinkGapMetres"/> from both edges. Each starts at the height of the mesh the previous one
+        /// found, so it walks the floor and <see cref="LinkProbeReachMetres"/> covers a stride on any walkable
+        /// slope; it is off the mesh when no mesh lies in reach or the nearest is more than <see cref="LinkGapMetres"/>
+        /// away horizontally. A physical void leaves a gap of at least two eroded edges (twice the agent radius), so a
+        /// gap under twice <see cref="LinkGapMetres"/> is a seam or bake artifact, whose floor the chassis sweep proves.
+        /// A leg with no horizontal run is a link only when it rises more than a step (a drop or a ladder).
         /// </summary>
-        internal static bool IsSurfaceContiguous(Vector3 a, Vector3 b, int areaMask)
+        private static bool LeavesMesh(Vector3 a, Vector3 b, int cartMask)
         {
-            if (a.x == b.x && a.z == b.z)
+            float runX = b.x - a.x;
+            float runZ = b.z - a.z;
+            float run = Mathf.Sqrt(runX * runX + runZ * runZ);
+            if (run < 0.01f) return Mathf.Abs(b.y - a.y) > PayloadCartMotionMath.StepHeight;
+            int intervals = Mathf.Max(2, Mathf.CeilToInt(run / StrideMetres));
+            float y = a.y;
+            for (int k = 1; k < intervals; k++)
             {
-                if (a.y != b.y) return false;
-                return NavMesh.SamplePosition(a, out _, 0.001f, areaMask);
+                Vector3 probe = new Vector3(a.x + runX * k / intervals, y, a.z + runZ * k / intervals);
+                if (!NavMesh.SamplePosition(probe, out NavMeshHit hit, LinkProbeReachMetres, cartMask)) return true;
+                float gapX = hit.position.x - probe.x;
+                float gapZ = hit.position.z - probe.z;
+                if (gapX * gapX + gapZ * gapZ > LinkGapMetres * LinkGapMetres) return true;
+                y = hit.position.y;
             }
-            return (!NavMesh.Raycast(a, b, out var forward, areaMask)
-                    && forward.mask != 0 && forward.position == b)
-                || (!NavMesh.Raycast(b, a, out var reverse, areaMask)
-                    && reverse.mask != 0 && reverse.position == a);
+            return false;
         }
 
         private static bool ProveFootprint(Vector3 cartPosition, float cartYaw, Vector3 goal,
@@ -313,13 +315,13 @@ namespace Y4NGZCompany.Contracts.Payload
             float yaw = cartYaw;
             // The wheels the cart has where it stands. An unreadable pose demands all four, which
             // is the motor's strict case too.
-            int mask = PayloadCartGroundSampler.TrySampleFootprintGround(ignore, pose, Quaternion.Euler(0f, yaw, 0f), out var here)
-                ? here.FreshMask : PayloadCartMotionMath.AllWheelsMask;
-            string startRefusal = TryStep(pose, yaw, mask, pose, s, ignore, out Vector3 grounded, out int groundedMask);
+            PayloadCartMotionMath.WheelContacts wheels = PayloadCartGroundSampler.TrySampleFootprintGround(ignore, pose,
+                Quaternion.Euler(0f, yaw, 0f), out var here) ? here.Wheels : PayloadCartMotionMath.WheelContacts.Unread;
+            string startRefusal = TryStep(pose, yaw, wheels, pose, s, ignore, out Vector3 grounded, out var groundedWheels);
             if (startRefusal != null)
                 return Refuse(s, startRefusal, pose, out refusal);
             pose = grounded;
-            mask = groundedMask;
+            wheels = groundedWheels;
             Vector3 inDirection = Vector3.zero;
             int strides = 0;
             int cornerCount = Mathf.Max(2, s.CornerCount);
@@ -336,7 +338,7 @@ namespace Y4NGZCompany.Contracts.Payload
                 }
                 Vector3 direction = flat / flat.magnitude;
                 float legYaw = PayloadCartMotionMath.RouteChassisYaw(yaw, direction.x, direction.z);
-                if (!Turn(ref pose, ref yaw, ref mask, legYaw, inDirection, direction, s, ignore, out refusal))
+                if (!Turn(ref pose, ref yaw, ref wheels, legYaw, inDirection, direction, s, ignore, out refusal))
                     return false;
                 // The pivot may have moved the cart off the corner; the leg runs from where it is.
                 flat = new Vector3(target.x - pose.x, 0f, target.z - pose.z);
@@ -350,7 +352,7 @@ namespace Y4NGZCompany.Contracts.Payload
                     {
                         if (++strides > MaxStrides) return Refuse(s, RefusePath, pose, out refusal);
                         Vector3 onLine = origin + direction * (length * k / steps);
-                        if (!Advance(ref pose, yaw, ref mask, onLine, direction, s, ignore, out refusal))
+                        if (!Advance(ref pose, yaw, ref wheels, onLine, direction, s, ignore, out refusal))
                             return false;
                     }
                 }
@@ -359,27 +361,27 @@ namespace Y4NGZCompany.Contracts.Payload
             // Goal is a cart-route endpoint, not an operator arrival radius. Neither the
             // portal's endpoint overlap checks nor its handle threshold prove this approach.
             // Lateral stride detours must also rejoin the actual endpoint before success.
-            string goalRefusal = TryStep(pose, yaw, mask, goal, s, ignore, out _, out _);
+            string goalRefusal = TryStep(pose, yaw, wheels, goal, s, ignore, out _, out _);
             if (goalRefusal != null) return Refuse(s, goalRefusal, goal, out refusal);
             refusal = null;
             return true;
         }
 
         /// <summary>One stride: the opening first, then the line, then small lateral offsets.</summary>
-        private static bool Advance(ref Vector3 pose, float yaw, ref int mask, Vector3 onLine, Vector3 direction,
+        private static bool Advance(ref Vector3 pose, float yaw, ref PayloadCartMotionMath.WheelContacts wheels, Vector3 onLine, Vector3 direction,
             PayloadCartRouteScratch s, Transform ignore, out string refusal)
         {
             if (!OpeningFits(onLine, pose.y, direction, s, ignore))
                 return Refuse(s, RefuseDoor, onLine, out refusal);
-            string first = TryStep(pose, yaw, mask, onLine, s, ignore, out Vector3 next, out int nextMask);
-            if (first == null) { pose = next; mask = nextMask; refusal = null; return true; }
+            string first = TryStep(pose, yaw, wheels, onLine, s, ignore, out Vector3 next, out var nextWheels);
+            if (first == null) { pose = next; wheels = nextWheels; refusal = null; return true; }
             Collider blocker = s.Blocker;
             Vector3 right = new Vector3(direction.z, 0f, -direction.x);
             for (int o = 0; o < LateralOffsets.Length; o++)
             {
-                if (TryStep(pose, yaw, mask, onLine + right * LateralOffsets[o], s, ignore, out next, out nextMask) != null)
+                if (TryStep(pose, yaw, wheels, onLine + right * LateralOffsets[o], s, ignore, out next, out nextWheels) != null)
                     continue;
-                pose = next; mask = nextMask; refusal = null;
+                pose = next; wheels = nextWheels; refusal = null;
                 return true;
             }
             // Report what refused the line itself, not the last offset tried.
@@ -392,13 +394,14 @@ namespace Y4NGZCompany.Contracts.Payload
         /// ledge rule, step rule, then grounded height and tilt, the lift, the overlap and the
         /// swept box. Returns null when clear, else the refusal token.
         /// </summary>
-        private static string TryStep(Vector3 pose, float yaw, int mask, Vector3 candidate,
-            PayloadCartRouteScratch s, Transform ignore, out Vector3 next, out int nextMask)
+        private static string TryStep(Vector3 pose, float yaw, PayloadCartMotionMath.WheelContacts wheels, Vector3 candidate,
+            PayloadCartRouteScratch s, Transform ignore, out Vector3 next, out PayloadCartMotionMath.WheelContacts nextWheels)
         {
-            next = pose; nextMask = mask;
+            next = pose; nextWheels = wheels;
             Quaternion flatYaw = Quaternion.Euler(0f, yaw, 0f);
             Vector3 at = new Vector3(candidate.x, pose.y, candidate.z);
-            if (!Ground(at, flatYaw, mask, ignore, out float rootY, out Quaternion rotation, out int freshMask, out string groundRefusal))
+            float stride = Mathf.Sqrt((at.x - pose.x) * (at.x - pose.x) + (at.z - pose.z) * (at.z - pose.z));
+            if (!Ground(at, flatYaw, wheels, stride, ignore, out float rootY, out Quaternion rotation, out var contacts, out string groundRefusal))
             { s.Blocker = null; return groundRefusal; }
             float rise = rootY - pose.y;
             if (rise > PayloadCartMotionMath.StepHeight) { s.Blocker = null; return RefuseStep; }
@@ -412,21 +415,24 @@ namespace Y4NGZCompany.Contracts.Payload
             }
             if (!OverlapClear(at, rotation, s, ignore)) return RefuseSweep;
             if (!SweepClear(start, at - start, rotation, s, ignore)) return RefuseSweep;
-            next = at; nextMask = freshMask;
+            next = at; nextWheels = contacts;
             return null;
         }
 
-        /// <summary>Wheel probe, ledge rule and the grounded root height and tilt at one pose.</summary>
-        private static bool Ground(Vector3 at, Quaternion flatYaw, int mask, Transform ignore,
-            out float rootY, out Quaternion rotation, out int freshMask, out string refusal)
+        /// <summary>
+        /// Wheel probe, ledge rule and the grounded root height and tilt at one pose,
+        /// <paramref name="stride"/> metres of flat run from the pose <paramref name="wheels"/> was read at.
+        /// </summary>
+        private static bool Ground(Vector3 at, Quaternion flatYaw, PayloadCartMotionMath.WheelContacts wheels, float stride,
+            Transform ignore, out float rootY, out Quaternion rotation, out PayloadCartMotionMath.WheelContacts contacts, out string refusal)
         {
-            rootY = at.y; rotation = flatYaw; freshMask = 0;
+            rootY = at.y; rotation = flatYaw; contacts = default;
             bool sampled = PayloadCartGroundSampler.TrySampleFootprintGround(ignore, at, flatYaw, out var ground);
-            if (!sampled || PayloadCartMotionMath.IsLedgeAhead(mask, true, ground.FreshMask) || !ground.HasStableSupport)
+            if (!sampled || PayloadCartMotionMath.IsLedgeAhead(wheels, true, ground.Wheels, stride) || !ground.HasStableSupport)
             { refusal = RefuseLedge; return false; }
             rootY = ground.SupportY + PayloadCartController.GroundedRootHeight;
             rotation = PayloadCartController.GroundRotation(flatYaw, ground);
-            freshMask = ground.FreshMask;
+            contacts = ground.Wheels;
             refusal = null;
             return true;
         }
@@ -435,13 +441,13 @@ namespace Y4NGZCompany.Contracts.Payload
         /// A centre pivot onto <paramref name="targetYaw"/>, the motor's rotation rule, tried where
         /// the cart stands and then from pivot points moved off the inside of the turn.
         /// </summary>
-        private static bool Turn(ref Vector3 pose, ref float yaw, ref int mask, float targetYaw,
+        private static bool Turn(ref Vector3 pose, ref float yaw, ref PayloadCartMotionMath.WheelContacts wheels, float targetYaw,
             Vector3 inDirection, Vector3 outDirection, PayloadCartRouteScratch s, Transform ignore, out string refusal)
         {
             float sweep = PayloadCartMotionMath.DeltaDegrees(yaw, targetYaw);
             if (Mathf.Abs(sweep) < 0.5f) { yaw = targetYaw; refusal = null; return true; }
-            if (TryPivot(pose, yaw, mask, sweep, s, ignore, out Vector3 pivoted, out int pivotMask))
-            { pose = pivoted; yaw = targetYaw; mask = pivotMask; refusal = null; return true; }
+            if (TryPivot(pose, yaw, wheels, sweep, s, ignore, out Vector3 pivoted, out var pivotWheels))
+            { pose = pivoted; yaw = targetYaw; wheels = pivotWheels; refusal = null; return true; }
             Collider blocker = s.Blocker;
             // Away from the inside of the turn first (the corner the navmesh hugs), then square
             // to the new leg on either side for the cart's first turn, which has no inside.
@@ -455,10 +461,10 @@ namespace Y4NGZCompany.Contracts.Payload
                 direction.Normalize();
                 for (int o = 0; o < PivotOffsets.Length; o++)
                 {
-                    if (TryStep(pose, yaw, mask, pose + direction * PivotOffsets[o], s, ignore, out Vector3 moved, out int movedMask) != null)
+                    if (TryStep(pose, yaw, wheels, pose + direction * PivotOffsets[o], s, ignore, out Vector3 moved, out var movedWheels) != null)
                         break;
-                    if (!TryPivot(moved, yaw, movedMask, sweep, s, ignore, out pivoted, out pivotMask)) continue;
-                    pose = pivoted; yaw = targetYaw; mask = pivotMask; refusal = null;
+                    if (!TryPivot(moved, yaw, movedWheels, sweep, s, ignore, out pivoted, out pivotWheels)) continue;
+                    pose = pivoted; yaw = targetYaw; wheels = pivotWheels; refusal = null;
                     return true;
                 }
             }
@@ -466,20 +472,21 @@ namespace Y4NGZCompany.Contracts.Payload
             return Refuse(s, RefuseTurn, pose, out refusal);
         }
 
-        private static bool TryPivot(Vector3 pose, float yaw, int mask, float sweep,
-            PayloadCartRouteScratch s, Transform ignore, out Vector3 pivoted, out int pivotMask)
+        private static bool TryPivot(Vector3 pose, float yaw, PayloadCartMotionMath.WheelContacts wheels, float sweep,
+            PayloadCartRouteScratch s, Transform ignore, out Vector3 pivoted, out PayloadCartMotionMath.WheelContacts pivotWheels)
         {
-            pivoted = pose; pivotMask = mask;
+            pivoted = pose; pivotWheels = wheels;
             int steps = Mathf.Max(1, Mathf.CeilToInt(Mathf.Abs(sweep) / TurnStepDegrees));
             for (int i = 1; i <= steps; i++)
             {
                 Quaternion flatYaw = Quaternion.Euler(0f, yaw + sweep * i / steps, 0f);
-                if (!Ground(pivoted, flatYaw, pivotMask, ignore, out float rootY, out Quaternion rotation, out int freshMask, out _))
+                // A pivot in place: the root has no flat run.
+                if (!Ground(pivoted, flatYaw, pivotWheels, 0f, ignore, out float rootY, out Quaternion rotation, out var contacts, out _))
                 { s.Blocker = null; return false; }
                 if (Mathf.Abs(rootY - pivoted.y) > PayloadCartMotionMath.StepHeight) { s.Blocker = null; return false; }
                 Vector3 at = new Vector3(pivoted.x, rootY, pivoted.z);
                 if (!OverlapClear(at, rotation, s, ignore)) return false;
-                pivoted = at; pivotMask = freshMask;
+                pivoted = at; pivotWheels = contacts;
             }
             return true;
         }
@@ -567,28 +574,42 @@ namespace Y4NGZCompany.Contracts.Payload
             return false;
         }
 
-        // #1283: a link refusal also keeps the far corner and where the forward surface ray from the
-        // near corner stopped. The ray is cast again here, on the refusal path only; the verdict is
-        // IsSurfaceContiguous's.
-        private static bool RefuseLinkBetween(PayloadCartRouteScratch s, Vector3 near, Vector3 far, int cartMask,
-            out string refusal)
+        private static bool RefuseLinkLeg(PayloadCartRouteScratch s, Vector3 near, Vector3 far, out string refusal)
         {
-            NavMesh.Raycast(near, far, out NavMeshHit forward, cartMask);
             s.RefusedTo = far;
-            s.RefusedHit = forward.position;
             return Refuse(s, RefuseLink, near, out refusal);
         }
 
         /// <summary>
-        /// One diagnostic line's worth of a refusal: where (for a <c>link</c>, the near corner, the far
-        /// one and the forward ray's stop, #1283), the blocker's name, scene path, layer and world
-        /// bounds, and why each detour side around it failed. Allocates; call only when logging.
+        /// #1305 K2 (R31): the blocker a refusal names. A footprint refusal (sweep, turn, step, ledge, door) is the
+        /// motor's: a door leaf (<see cref="BlacksiteDoorInteraction.IsDoorLeaf"/>) is Door, a body that can move (an
+        /// attached rigidbody) is None, and ground geometry (no collider) or a static collider is Physical. A route
+        /// refusal (start, goal, path, link, corners) is None and names no collider. Allocates the name; once per release.
+        /// </summary>
+        internal static PayloadCartBlocker BlockerOf(string refusal, PayloadCartRouteScratch s)
+        {
+            if (refusal == null) return default;
+            bool footprint = refusal == RefuseSweep || refusal == RefuseTurn || refusal == RefuseStep
+                || refusal == RefuseLedge || refusal == RefuseDoor;
+            Collider blocker = footprint ? s.Blocker : null;
+            var kind = !footprint ? PayloadCartBlockerKind.None
+                : blocker == null ? PayloadCartBlockerKind.Physical
+                : BlacksiteDoorInteraction.IsDoorLeaf(blocker) ? PayloadCartBlockerKind.Door
+                : blocker.attachedRigidbody != null ? PayloadCartBlockerKind.None
+                : PayloadCartBlockerKind.Physical;
+            return new PayloadCartBlocker(kind, blocker != null ? blocker.name : null, s.RefusedAt);
+        }
+
+        /// <summary>
+        /// One diagnostic line's worth of a refusal: where (for a <c>link</c>, the near corner and the
+        /// far one, #1283), the blocker's name, scene path, layer and world bounds, and why each
+        /// detour side around it failed. Allocates; call only when logging.
         /// </summary>
         internal static string Describe(string refusal, PayloadCartRouteScratch s)
         {
             string text = $"{refusal} at {Point(s.RefusedAt)}";
             if (refusal == RefuseLink)
-                text += $" to {Point(s.RefusedTo)} hit={Point(s.RefusedHit)}";
+                text += $" to {Point(s.RefusedTo)}";
             Collider blocker = s.Blocker;
             if (blocker != null)
             {

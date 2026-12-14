@@ -39,6 +39,19 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         // NavMesh path per squad tick on a door that has not finished opening.
         internal const float HopRetrySeconds = 10f;
 
+        // #1788 W4-S2: a hop proven only through a locked door (a gate) is not a refusal: it holds while
+        // the door still reads locked, and once it does not - the hand unlocked it, or it is gone - the
+        // hop is re-asked so it can prove direct. The first read that finds the door unlocked starts this
+        // clock and the hop is re-asked when it runs out, then at most once per this, because the hand
+        // unlocks and opens in one frame and the navmesh lifts the carve after it: a re-ask in that frame
+        // would read the open door as no route at all and hold the doorway for HopRetrySeconds.
+        internal const float GateRecheckSeconds = 1f;
+
+        // #1788 W4-S2: two tiles' doorway records of one opening share a position (DunGen connects
+        // doorways at one point; TileAcrossDoorway's identity test is 0.05 m). Anything inside a metre
+        // is still the same opening; the nearest pair under it is the doorway a hop crosses.
+        private const float HopDoorwayMetres = 1f;
+
         // The tile's own bounds centre is sampled at 2 m, the same radius InteriorAnchorService
         // uses to put an anchor on the floor of a tile, because a tile centre can sit above a
         // stair or a pit and still belong to a walkable room.
@@ -46,14 +59,18 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 
         // A bounds corner is inside the wall by construction. Insetting by one agent diameter
         // (BlacksiteArrivalPolicy.AgentRadius 0.45 doubled) makes a corner target a place a soldier
-        // can actually stand, and the same 2 m sample then puts it on the floor.
-        private const float CornerInsetMetres = BlacksiteArrivalPolicy.AgentRadius * 2f;
+        // can actually stand, and the same 2 m sample then puts it on the floor. #1305 J3 R32: the idle
+        // sweep pulls its look points toward the room centre by the same inset.
+        internal const float CornerInsetMetres = BlacksiteArrivalPolicy.AgentRadius * 2f;
 
         private const string EventBuilt = "built";
         private const string EventPlanned = "planned";
         private const string EventAdvanced = "advanced";
         private const string EventDeadEnd = "deadEnd";
         private const string EventReplanned = "replanned";
+        // #1788 W4-S2: a hop proven only through a locked door, and a gate hop that has since proven direct.
+        private const string EventGate = "gate";
+        private const string EventGateOpened = "gateOpened";
         // #989 C3: the routeless report. It is not a route state change, so it is not a LogRoute
         // event; it is the standing answer to "why is there no plan", rate-limited so five minutes
         // of routelessness cannot be invisible the way the 2026-09-12 run's was.
@@ -98,7 +115,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private static readonly Vector3[] NoPoints = new Vector3[0];
 
         private readonly BlacksiteRetrievalMissionController _mission;
+        // A hop proven direct, and #1788 W4-S2 a hop proven direct or through a gate. Cached so a
+        // plan allocates nothing.
         private readonly Func<int, int, bool> _hopProven;
+        private readonly Func<int, int, bool> _hopAdmitted;
         // #950 A4 (O2): the frontier rank, and the objective it is measured to. Cached delegate and
         // field rather than a closure so a plan allocates nothing.
         private readonly Func<int, float> _frontierWorldDistance;
@@ -149,6 +169,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             _mission = mission;
             _hopProven = HopProven;
+            _hopAdmitted = HopAdmitted;
             _frontierWorldDistance = FrontierWorldDistance;
         }
 
@@ -210,7 +231,10 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// <summary>
         /// Where the lead walks: the representative point of <see cref="NextRoom"/>, the objective
         /// itself once the lead is in the objective's tile, and the lead's own position when there
-        /// is no route. Never a stale waypoint.
+        /// is no route. Never a stale waypoint. #1788 W4-S2: while the next hop is proven only
+        /// through a door that still reads locked, the point just past that door instead - his walk
+        /// ends at the carve in front of the leaf, where the door hand opens it, wherever in the next
+        /// room its representative point stands.
         /// </summary>
         internal Vector3 LeadWaypoint
         {
@@ -226,6 +250,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 int next = NextRoom;
                 if (next < 0)
                     return objectiveRoute ? _objective.Value : _leadPosition;
+                if (TryGetLockedGateExit(_currentTile, next, out Vector3 gateExit))
+                    return gateExit;
                 return _walkable != null && next < _walkable.Length && _walkable[next]
                     ? _representative[next]
                     : _leadPosition;
@@ -263,7 +289,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // #989 C3: a frontierToward route ends at an unexplored tile, so it is spent the
                 // moment the lead explores that tile, exactly as an ordinary frontier route is.
                 && ((known && !_frontierToward) || !_graph.IsExplored(_route[_route.Count - 1]))
-                && (_route.Count == 1 || HopProven(_route[0], _route[1])))
+                && (_route.Count == 1 || HopAdmitted(_route[0], _route[1])))
             {
                 reason = _frontierToward ? ReasonFrontierToward : known ? ReasonObjectiveKnown : ReasonFrontier;
                 return true;
@@ -282,6 +308,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             bool routed = known
                 ? _graph.PlanRoute(_currentTile, objectiveTile, _hopProven, out planned)
                 : _graph.PlanFrontier(_currentTile, _hopProven, out planned, out _);
+            // #1788 W4-S2: a route through a locked door (a gate hop) is planned only when no route
+            // walks through none, so a lock off the squad's way is left alone and one on its only
+            // way is opened.
+            if (!routed || planned == null || planned.Count == 0)
+                routed = known
+                    ? _graph.PlanRoute(_currentTile, objectiveTile, _hopAdmitted, out planned)
+                    : _graph.PlanFrontier(_currentTile, _hopAdmitted, out planned, out _);
             _frontierToward = false;
 
             // #989 C3: the frontier fall-through. `known` is always true for a Whistleblower raid -
@@ -296,9 +329,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // #950 A4 (O2): rank the candidate rooms by how far they are from HIM in the world,
                 // with the doorway hop count only breaking ties. See PlanFrontierToward.
                 _frontierObjective = objective.Value;
-                if (_graph.PlanFrontierToward(_currentTile, objectiveTile, _hopProven, out planned, out _,
-                        _frontierWorldDistance)
-                    && planned != null && planned.Count > 0)
+                if ((_graph.PlanFrontierToward(_currentTile, objectiveTile, _hopProven, out planned, out _,
+                        _frontierWorldDistance) && planned != null && planned.Count > 0)
+                    // #1788 W4-S2: a room toward him through a gate only when none opens without one.
+                    || (_graph.PlanFrontierToward(_currentTile, objectiveTile, _hopAdmitted, out planned, out _,
+                        _frontierWorldDistance) && planned != null && planned.Count > 0))
                 {
                     routed = true;
                     _frontierToward = true;
@@ -402,7 +437,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             TickSweep(leadPosition, memberPositions);
 
             string cause = NoteExitedDeadEnds(lead, memberPositions);
-            if (cause == null && NextRoom >= 0 && !HopProven(_currentTile, NextRoom))
+            if (cause == null && NextRoom >= 0 && !HopAdmitted(_currentTile, NextRoom))
                 cause = ReasonHopUnproven;
             // No route at all, or a frontier route whose frontier the lead has just explored. A
             // committed route to a KNOWN objective that is down to its last tile is an arrival, not
@@ -544,15 +579,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         /// left. Read-only; nothing here marks anything.
         /// </summary>
         internal bool IsTileExplored(int tile) => EnsureBuilt() && _graph != null && _graph.IsExplored(tile);
-
-        /// <summary>
-        /// #1016 S2: how many tiles the squad has opened. <c>BlacksiteRoomGraph.ExploredCount:42</c>
-        /// has always known it and the planner already prints it on its own lines (<c>:470</c>,
-        /// <c>:515</c>, <c>:941</c>); this is the same number published so the blackboard's read
-        /// facade can answer without reaching into <c>_graph</c>. Read-only; nothing here builds or
-        /// marks anything, so an unbuilt planner answers 0 rather than forcing a graph walk.
-        /// </summary>
-        internal int ExploredCount => _graph != null ? _graph.ExploredCount : 0;
 
         /// <summary>
         /// #990 S16 D3: the tile on the far side of one of <paramref name="tile"/>'s doorways, or
@@ -804,34 +830,159 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// A hop is proven when a complete NavMesh path joins the two tiles' representative points,
-        /// or, #874 N6, when the two points are joined by walking to one landing of the mineshaft
+        /// A hop is proven direct when a complete NavMesh path joins the two tiles' representative
+        /// points, or, #874 N6, when the two points are joined by walking to one landing of the mineshaft
         /// car and on from the other. The car is not a NavMesh link, so the start tile's hop
         /// down to the caves never proved. On Vow (log 11103, refusedHop=0->1 from -182 to -219) the
         /// planner stayed routeless (explored=1/98) for as long as the lead was on the top floor.
         /// The verdict is cached for the mission; a refusal is re-asked after
         /// <see cref="HopRetrySeconds"/> so a closed door does not retire a doorway for good.
+        /// #1788 W4-S2: a hop whose route crosses an operable door first is not direct; it is only
+        /// admitted (<see cref="HopAdmitted"/>).
         /// </summary>
-        private bool HopProven(int a, int b)
+        private bool HopProven(int a, int b) => TryGetHop(a, b, out HopVerdict verdict) && verdict.Proven;
+
+        /// <summary>
+        /// #1788 W4-S2: a hop the squad may plan through - proven direct, or proven only through a
+        /// gate: a vanilla door the hand can operate, which the route crosses first. A locked door
+        /// carves the navmesh, so a hop whose one opening it shuts never proves direct, and when that
+        /// was the only way out of the room the squad stood there until a player opened it.
+        /// </summary>
+        private bool HopAdmitted(int a, int b)
+            => TryGetHop(a, b, out HopVerdict verdict) && (verdict.Proven || verdict.Through);
+
+        /// <summary>
+        /// The hop's verdict, cached or asked now; false only for a hop that cannot be asked (a tile
+        /// out of range or without a walkable representative point). A direct verdict holds for the
+        /// mission and a refusal for <see cref="HopRetrySeconds"/>. #1788 W4-S2: when the plain route
+        /// does not reach, the doorway the two tiles share is the gate hint
+        /// (<see cref="BlacksiteReachability.RouteThroughGate"/>). A gate verdict is never a refusal:
+        /// it holds while its door reads locked, and once it does not the hop is re-asked
+        /// <see cref="GateRecheckSeconds"/> after that first read, then at most once per it.
+        /// </summary>
+        private bool TryGetHop(int a, int b, out HopVerdict verdict)
         {
+            verdict = default;
             if (!InRange(a) || !InRange(b) || !_walkable[a] || !_walkable[b])
                 return false;
             if (a == b)
+            {
+                verdict = new HopVerdict(true, 0f);
                 return true;
+            }
 
             long key = HopKey(a, b);
-            if (_hops.TryGetValue(key, out HopVerdict verdict))
+            bool wasGate = false;
+            if (_hops.TryGetValue(key, out verdict))
             {
                 if (verdict.Proven)
                     return true;
-                if (Time.time < verdict.RetryAt)
-                    return false;
+                if (!verdict.Through)
+                {
+                    if (Time.time < verdict.RetryAt)
+                        return true;
+                }
+                else
+                {
+                    if (verdict.Gate != null && verdict.Gate.isLocked)
+                        return true;
+                    if (float.IsPositiveInfinity(verdict.RetryAt))
+                    {
+                        verdict = verdict.RecheckAt(Time.time + GateRecheckSeconds);
+                        _hops[key] = verdict;
+                        return true;
+                    }
+                    if (Time.time < verdict.RetryAt)
+                        return true;
+                    wasGate = true;
+                }
             }
 
             InteriorAnchorService.RecordNavMeshPathCalculation();
-            bool proven = BlacksiteReachability.Route(BlacksiteTraveller.Soldier(false), _representative[a], _representative[b]).Reachable;
-            _hops[key] = new HopVerdict(proven, proven ? 0f : Time.time + HopRetrySeconds);
-            return proven;
+            BlacksiteTraveller soldier = BlacksiteTraveller.Soldier(false);
+            Vector3 from = _representative[a], to = _representative[b];
+            // RouteThroughGate is the plain Route first; it walks to the doorway only when that does not reach.
+            BlacksiteRouteVerdict route = TryGetHopDoorway(a, b, out Vector3 doorway)
+                ? BlacksiteReachability.RouteThroughGate(soldier, from, to, doorway)
+                : BlacksiteReachability.Route(soldier, from, to);
+            if (!route.Reachable)
+            {
+                verdict = new HopVerdict(false, Time.time + HopRetrySeconds);
+            }
+            // #1788 W4-S2: an unlocked door is no lock: base admitted that route as proven and it never carves.
+            else if (route.Next.Kind != BlacksiteRouteLegKind.OperableDoor
+                || !(route.Next.Handle is DoorLock lockedGate && lockedGate.isLocked))
+            {
+                verdict = new HopVerdict(true, 0f);
+                if (wasGate && BlacksiteDiagnostics.Enabled)
+                    BlacksiteDiagnostics.Log("Route", $"event={EventGateOpened}, hop={a}->{b}");
+            }
+            else
+            {
+                DoorLock gate = (DoorLock)route.Next.Handle;
+                verdict = HopVerdict.ThroughGate(gate,
+                    new Vector3(route.Next.EntryX, route.Next.EntryY, route.Next.EntryZ),
+                    new Vector3(route.Next.ExitX, route.Next.ExitY, route.Next.ExitZ), b,
+                    float.PositiveInfinity);
+                LogGate(a, b, verdict);
+            }
+            _hops[key] = verdict;
+            return true;
+        }
+
+        /// <summary>
+        /// #1788 W4-S2: the opening hop (a, b) crosses - the nearest pair of the two tiles' doorway
+        /// records, at their midpoint, when they are under <see cref="HopDoorwayMetres"/> apart.
+        /// </summary>
+        private bool TryGetHopDoorway(int a, int b, out Vector3 doorway)
+        {
+            doorway = default;
+            List<Vector3> from = _doorways != null && a < _doorways.Length ? _doorways[a] : null;
+            List<Vector3> to = _doorways != null && b < _doorways.Length ? _doorways[b] : null;
+            if (from == null || to == null)
+                return false;
+            float nearest = HopDoorwayMetres * HopDoorwayMetres;
+            bool found = false;
+            for (int i = 0; i < from.Count; i++)
+                for (int j = 0; j < to.Count; j++)
+                {
+                    float sqr = (from[i] - to[j]).sqrMagnitude;
+                    if (sqr >= nearest)
+                        continue;
+                    nearest = sqr;
+                    doorway = (from[i] + to[j]) * .5f;
+                    found = true;
+                }
+            return found;
+        }
+
+        /// <summary>
+        /// #1788 W4-S2: the standable point just past the cached gate of hop (from, to), on
+        /// <paramref name="to"/>'s side, while that door is alive and still reads locked. Reads the
+        /// cache only; it never asks the NavMesh.
+        /// </summary>
+        private bool TryGetLockedGateExit(int from, int to, out Vector3 exit)
+        {
+            exit = default;
+            if (from == to || !InRange(from) || !InRange(to)
+                || !_hops.TryGetValue(HopKey(from, to), out HopVerdict verdict)
+                || !verdict.Through || verdict.Gate == null || !verdict.Gate.isLocked)
+                return false;
+            exit = verdict.ExitInto(to);
+            return true;
+        }
+
+        // #1788 W4-S2: one line per gate verdict the NavMesh is asked for.
+        private static void LogGate(int a, int b, in HopVerdict verdict)
+        {
+            if (!BlacksiteDiagnostics.Enabled)
+                return;
+            DoorLock gate = verdict.Gate;
+            bool alive = gate != null;
+            BlacksiteDiagnostics.Log("Route",
+                $"event={EventGate}, hop={a}->{b}, door={(alive ? gate.name : BlacksiteDiagnosticFormat.None)}"
+                + $", at={(alive ? BlacksiteDiagnosticFormat.V(gate.transform.position) : BlacksiteDiagnosticFormat.None)}"
+                + $", exit={BlacksiteDiagnosticFormat.V(verdict.GateExit)}, locked={alive && gate.isLocked}");
         }
 
         /// <summary>
@@ -912,7 +1063,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 for (int i = 0; i < neighbours.Count; i++)
                 {
                     int next = neighbours[i];
-                    if (HopProven(_currentTile, next))
+                    if (HopAdmitted(_currentTile, next))
                         continue;
                     hop = $"{_currentTile}->{next} from={BlacksiteDiagnosticFormat.V(_representative[_currentTile])}"
                         + $" to={(InRange(next) ? BlacksiteDiagnosticFormat.V(_representative[next]) : BlacksiteDiagnosticFormat.None)}"
@@ -923,13 +1074,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     hop = neighbours.Count == 0 ? "none: the lead's tile has no edges" : "none: every hop out of the lead's tile proves";
             }
 
-            BlacksiteDiagnostics.LogRateLimited("route.noRoute", NoRouteReportSeconds, "Route",
-                $"event={EventNoRoute}, tile={(objectiveTile >= 0 ? objectiveTile.ToString() : BlacksiteDiagnosticFormat.None)}"
-                + $", point={(InRange(objectiveTile) ? BlacksiteDiagnosticFormat.V(_representative[objectiveTile]) : BlacksiteDiagnosticFormat.None)}"
-                + $", walkable={(InRange(objectiveTile) && _walkable[objectiveTile])}"
-                + $", from={(_currentTile >= 0 ? _currentTile.ToString() : BlacksiteDiagnosticFormat.None)}"
-                + $", refusedHop={hop}"
-                + $", explored={_graph.ExploredCount}/{_graph.Count}");
+            if (BlacksiteDiagnostics.AllowRateLimited("route.noRoute", NoRouteReportSeconds) && BlacksiteDiagnostics.AllowLine())
+                BlacksiteDiagnostics.Log("Route",
+                    $"event={EventNoRoute}, tile={(objectiveTile >= 0 ? objectiveTile.ToString() : BlacksiteDiagnosticFormat.None)}"
+                    + $", point={(InRange(objectiveTile) ? BlacksiteDiagnosticFormat.V(_representative[objectiveTile]) : BlacksiteDiagnosticFormat.None)}"
+                    + $", walkable={(InRange(objectiveTile) && _walkable[objectiveTile])}"
+                    + $", from={(_currentTile >= 0 ? _currentTile.ToString() : BlacksiteDiagnosticFormat.None)}"
+                    + $", refusedHop={hop}"
+                    + $", explored={_graph.ExploredCount}/{_graph.Count}");
         }
 
         private void LogRoute(string logEvent, string reason, int from, int to, int next, bool leadKnown,
@@ -967,14 +1119,54 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly struct HopVerdict
         {
             internal HopVerdict(bool proven, float retryAt)
+                : this(proven, retryAt, false, null, default, default, -1)
+            {
+            }
+
+            private HopVerdict(bool proven, float retryAt, bool through, DoorLock gate, Vector3 gateEntry,
+                Vector3 gateExit, int exitTile)
             {
                 Proven = proven;
                 RetryAt = retryAt;
+                Through = through;
+                Gate = gate;
+                GateEntry = gateEntry;
+                GateExit = gateExit;
+                ExitTile = exitTile;
             }
 
+            /// <summary>#1788 W4-S2: proven only through <paramref name="gate"/>, crossed from <paramref name="entry"/> to <paramref name="exit"/> in <paramref name="exitTile"/>.</summary>
+            internal static HopVerdict ThroughGate(DoorLock gate, Vector3 entry, Vector3 exit, int exitTile, float retryAt)
+                => new HopVerdict(false, retryAt, true, gate, entry, exit, exitTile);
+
+            /// <summary>Proven direct: a walk, the car, or the lead's own legs.</summary>
             internal bool Proven { get; }
 
+            /// <summary>
+            /// A refusal: when it is asked again. #1788 W4-S2, a gate: when it is asked again once its door
+            /// no longer reads locked - positive infinity until the first read that finds it so.
+            /// </summary>
             internal float RetryAt { get; }
+
+            /// <summary>#1788 W4-S2: proven only through <see cref="Gate"/>, which the route crosses first.</summary>
+            internal bool Through { get; }
+
+            /// <summary>#1788 W4-S2: the round's door; never outlives the graph (Build clears the cache).</summary>
+            internal DoorLock Gate { get; }
+
+            /// <summary>#1788 W4-S2: the standable point before the gate, on the side the hop was asked from.</summary>
+            internal Vector3 GateEntry { get; }
+
+            /// <summary>#1788 W4-S2: the standable point past the gate, in <see cref="ExitTile"/>.</summary>
+            internal Vector3 GateExit { get; }
+
+            internal int ExitTile { get; }
+
+            /// <summary>The point past the gate walking into <paramref name="tile"/>: the cache is keyed both ways round.</summary>
+            internal Vector3 ExitInto(int tile) => tile == ExitTile ? GateExit : GateEntry;
+
+            internal HopVerdict RecheckAt(float retryAt)
+                => new HopVerdict(Proven, retryAt, Through, Gate, GateEntry, GateExit, ExitTile);
         }
     }
 }

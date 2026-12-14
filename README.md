@@ -2,245 +2,145 @@
 
 ![About Y4NGZ](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/about-y4ngz.png)
 
-I am Y4NGZ, an up and coming rapper out of NYC/Detroit. All of my mods are
-inspired by the music I write. If you are interested in knowing more about me,
-check out my SoundCloud: https://soundcloud.com/y4ngz
+<p align="center"><a href="https://soundcloud.com/y4ngz"><img src="https://img.shields.io/badge/SoundCloud-FF5500?style=for-the-badge&amp;logo=soundcloud&amp;logoColor=white" alt="Y4NGZ on SoundCloud"></a>&nbsp;&nbsp;&nbsp;<a href="https://www.youtube.com/@marylandcollective3007"><img src="https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&amp;logo=youtube&amp;logoColor=white" alt="Y4NGZ on YouTube"></a>&nbsp;&nbsp;&nbsp;<a href="https://www.instagram.com/officialy4ngz/"><img src="https://img.shields.io/badge/Instagram-E4405F?style=for-the-badge&amp;logo=instagram&amp;logoColor=white" alt="Y4NGZ on Instagram"></a>&nbsp;&nbsp;&nbsp;<a href="https://x.com/TheKiddY4ngz"><img src="https://img.shields.io/badge/X-000000?style=for-the-badge&amp;logo=x&amp;logoColor=white" alt="Y4NGZ on X"></a></p>
+
+I am **Y4NGZ**, an up and coming rapper out of NYC/Detroit. All of my mods are inspired by the music I write. I want to thank all of you in the Lethal Company Modding Community for your kind words and support of all of my music. Without you I would never have been able to accomplish my dream of becoming a full time musician. I will be touring across the global southern hemisphere in Summer 2027. Dates and cities TBA. If there is somewhere you want me to visit please contact me on my [Soundcloud](https://soundcloud.com/y4ngz).
 
 ## Generative AI usage
 
-The entire code base of this mod was created with generative AI. Assets are
-free, licensed, paid for, or generated with AI tools. If you do not wish to play
+The entire code base of this mod was created with generative AI. Assets are  
+free, licensed, paid for, or generated with AI tools. If you do not wish to play  
 with AI-generated content, do not install this mod.
 
-## What Contracted does
+## ![Features](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-features.png)
 
-The goal of Contracted is to enhance the vanilla gameplay loop by adding "Contracts"
-as a guaranteed part of every moon landing, including rewards and penalties for successfully
-completing or failing a contract. All contracts scale with risk level, and are intended
-to be vanilla friendly in regards to assets and theme. Additionally there are "Escalations"
-which are random events that have a chance to occur mid-round to disrupt the mission including:
-a chainsaw killer, a special-ops team, and a mysterious congregation outside of the facility. All
-features can be individually enabled or disabled in the config.
+### What Contracted does
 
-**How it works**
+Contracted adds objectives that have a reward for clearing it and a penalty for failing it. Contracts are automatically assigned to each moon and change after each moon landing, and a moon's contract stays fixed once you route to it. Escalations are random events that occur mid-round.
 
-1. Route to a moon. The terminal and ship monitor show the contract attached to it.
-2. Land and complete the objective before you leave, or fail it.
-3. The performance report settles it: success lowers your quota by the moon's risk percentage,
-   failure raises it by the same percentage.
+Rewards and penalties are set up into packages which can be set for each risk tier in the config. An example of a package would be a quota reduction as the reward, and a decrease in credits as the penalty. Current rewards include a quota cut, credits, items on the next landing's dropship, ship upgrades (with ShipSystems) and XP for every player (with Y4NGZ Upgrades). Current penalties include a quota increase or credits. By default rewards and penalties are set as below:
 
-| Risk | D | C | B | A | S |
-| --- | --- | --- | --- | --- | --- |
-| Quota +/- | 15% | 15% | 20% | 25% | 30% |
+| Risk | Quota cut or rise |
+| ---- | ----------------- |
+| D    | 15%               |
+| C    | 15%               |
+| B    | 20%               |
+| A    | 25%               |
+| S    | 30%               |
 
-Defaults shown. The host can change the table per risk tier or per contract.
+Every contract can also set its own reward and penalty with `Reward Effects Override` and `Penalty Effects Override` in its config section. Blank uses the risk table and `none` turns that side off. Separate reward packages with `|`. An optional weight before `@` sets each package's chance. Each moon rolls one package. A penalty is always one package. This example gives Survey two weighted rewards and no penalty:
 
-![Contract HUD](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/ui.gif)
+```ini
+[Survey]
+Reward Effects Override = 70@credits:150|30@next_landing_item:Shovel:2
+Penalty Effects Override = none
+```
 
-![Contract on the terminal](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/terminal.png)
+![Contract card appearing after landing, then the view zooming out to the full screen](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/contract-card.webp)
 
-![Contract assignment on the ship monitor](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/ship-monitor.png)
+![Contracts listed on the ship terminal, then the contract assignment on the ship monitor](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/terminal-ship-monitor.webp)
 
-![End-of-round performance report](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/performance-report.gif)
+![End-of-round performance report](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/performance-report.webp)
 
-## Requirements
+### Contracts
 
-Your mod manager installs these automatically:
+#### Blackout Audit
 
-- **BepInExPack**
-- **LethalLib**
-- **DawnLib**
-- **CSync**
-- **LethalNetworkAPI**
-- **LethalCompany InputUtils**
-- **Y4NGZCore**
+The facility starts without power. Reset every breaker box; riskier moons have more.
 
-## Contracts
+![Blackout Audit](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/blackout-audit.webp)
 
-Contracts are assigned when you route to a moon and are locked to that route. Every time the
-ship returns to orbit contracts are re-rolled and moons get a new contract.
+---
 
-### Blackout Audit
+#### Survey
 
-The facility starts without power. Find and reset every breaker box; each one restores part of
-the power, and moon risk sets how many breakers there are and how often the power flickers back on.
+Pick up the one-handed beacons and follow the arrow into the facility. Inside, blue means the site is above you and purple means below. When the ring turns green and the beeps speed up, drop the beacon. You have one second to pick it back up before it locks in place.
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/blackout-audit.gif" alt="Blackout Audit" width="640">
-</details>
+![Survey](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/survey.webp)
 
-### Survey
+---
 
-Carry survey beacons to marked rooms deep in the facility and deploy each one.
+#### Containment Breach
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/survey.gif" alt="Survey" width="640">
-</details>
+The facility locks down and waves of the moon's own enemies spawn. Keep someone inside until the last wave ends.
 
-### Containment Breach
+![Containment Breach](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/containment-breach.webp)
 
-Stay inside the locked-down facility and survive every enemy wave; leaving before the last wave
-fails the contract. Enemies come from the moon's own enemy pool, and the config sets how many spawn.
+---
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/containment-breach.gif" alt="Containment Breach" width="640">
-</details>
+#### Shadow Raid
 
-### Shadow Raid
+Collect the drill and drop it in front of the container lock when the drill reads **DROP**. After the doors open, hold interact to unlatch the cache and take the hard drive.
 
-Collect the drill from the drop ship, drop it in front of the sealed container, wait for it to
-finish drilling, then recover the hard drive inside.
+![Shadow Raid](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/shadow-raid.webp)
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/shadow-raid.png" alt="Shadow Raid" width="640">
-</details>
+---
 
-### Payload
+#### Payload
 
-Push a heavy cargo cart through the facility and deliver it to the ship.
+Take the handle and use sprint on straight, level stretches. If the cart stalls, keep pushing briefly so it can back out. Park on the outward side of the ship magnet, release the cart and switch on the lever.
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/payload.gif" alt="Payload" width="640">
-</details>
+![Payload](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/payload.webp)
 
-### Whistleblower
+---
 
-An informant is hiding deep in the facility and runs for an exit. Find and kill him before he
-escapes, or the contract fails.
+#### Whistleblower
 
-### Pest Control
+Find the witness inside the facility. He can flee once on C or B moons and twice on A or S moons. When he runs out of room or gets winded, stay close and hold Interact for two seconds to secure him. His death also completes the job. If Blacksite takes him off the moon first, the contract fails.
 
-Lure a monster onto the containment platform, drop the cage on it, and leave the moon with it.
+![The Whistleblower hiding behind a shelf, then running off when spotted](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/whistleblower.webp)
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/pest-control.gif" alt="Pest Control" width="640">
-</details>
+---
 
-### Waste Disposal
+#### Pest Control
 
-Feed scrap into the waste incinerator up to the target value, repair any malfunctions, and wait
-for the burn to finish before you leave.
+Lure monsters onto the platform and drop the cage; its zap kills each capture. Riskier moons ask for more.
 
-<details>
-<summary>Show preview</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/waste-disposal.png" alt="Waste Disposal" width="640">
-</details>
+![Pest Control](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/pest-control.webp)
 
-### Lategame Upgrades contracts (optional)
+---
 
-With **Lategame Upgrades** installed, five of its contracts join the rotation. They are
-assigned like any other contract and play as Lategame Upgrades built them, with its loot on
-top of the contract reward:
+#### Waste Disposal
 
-- **Data Retrieval** - Find the abandoned laptop, run `bruteforce` on its IP from the ship
-  terminal, log in, and download `survey.db`.
-- **Extermination** - Kill the hoarding bugs guarding the nest, then destroy the nest.
-- **Extraction** - Find the downed scavenger, treat him with a medkit, and carry him back to
-  the ship.
-- **Exorcism** - Find the pentagram, run `demon` with the demon's name on the terminal for its
-  item list, and place those items in the pentagram. A wrong item calls ghost girls onto the
-  crew and fails the contract.
-- **Defusal** - Find the armed device, run `lookup` with its serial on the terminal, and cut
-  the wires in the order it gives before the countdown on the card runs out.
+Load scrap until you reach the target, close the door and press Start. Each burn takes up to 60 seconds plus interruptions. Hold interact to repair a fault. The incinerator can fault on its own once per burn, and nearby enemies can still damage it. Collect the optional Fused Slag Ingot from the floor in front of the machine. It sells for 70% of the burned value by default.
 
-Contracted turns off Lategame Upgrades' own contract shop by default; set
-`Contracts / Suppress LGU Contract Shop` to false to buy those contracts yourself.
+![Waste Disposal](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/waste-disposal.webp)
 
-## Escalations
+With **Lategame Upgrades** installed, its five contracts (Data Retrieval, Extermination,
+Extraction, Exorcism and Defusal) join the rotation, and its own contract shop stays off unless
+the host turns it back on.
 
-Any landing can escalate, independently of the contract roll, and you will not know until it
-starts.
+### Escalations
 
-### The Stranger
+Each landing can draw one escalation, which starts a few minutes in.
 
-A chainsaw killer hunts the crew by sound and sight, sprints when he loses you, and can only be
-knocked down temporarily; he chases one victim at a time, marked on the UI, and moves to the
-next when that victim dies. If **ShipSystems** is installed he can also destroy the ship's battery.
+#### The Stranger
 
-<details>
-<summary>Spoiler - show The Stranger</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/the-stranger.gif" alt="The Stranger" width="640">
-</details>
+A chainsaw killer hunts one crew member at a time by sound and sight. Knocking him down only stops him for a while.
 
-### Blacksite Retrieval
+![The Stranger](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/the-stranger.webp)
 
-A rival squad arrives by ship, either landing or hovering while its soldiers rope down, and its
-two guards patrolling outside carry the Assault Rifle when **Better Armory** is installed. Inside,
-melee raiders go for your objective on Whistleblower, Payload and Shadow Raid (otherwise the
-Apparatus or the facility's scrap) and call for backup when they meet danger.
+---
 
-<details>
-<summary>Spoiler - show Blacksite Retrieval</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/blacksite-retrieval.gif" alt="Blacksite Retrieval" width="640">
-<br><br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/blacksite-retrieval-2.gif" alt="Blacksite drop" width="640">
-<br><br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/blacksite-idle.gif" alt="Blacksite soldiers holding position" width="640">
-</details>
+#### Blacksite Retrieval
 
-### The Congregation
+A rival squad arrives by ship. Its raiders go for your objective, the Apparatus or the scrap, and call for backup when threatened.
 
-Cultists gather outside the facility to perform a ritual. Kill the Cult Leader or every cultist
-before the ritual finishes, or it summons a monster.
+![Blacksite Retrieval](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/blacksite-retrieval.webp)
 
-<details>
-<summary>Spoiler - show The Congregation</summary>
-<br>
-<img src="https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/congregation.gif" alt="The Congregation" width="640">
-</details>
+---
 
-## Configuration
+#### The Congregation
 
-| Section | What it controls |
-| --- | --- |
-| **Each contract** | Every contract has its own section with an `Enabled` switch, a selection weight, a quota-unlock gate, optional moon/constellation/interior allow and deny lists, and that contract's own balance values. Turn off any contract you don't want, or make a favorite roll more often. |
-| **`Contracts`** | Rewards and penalties default to a shared risk-tier table in the `Contracts` section, and every contract can override its own reward or failure penalty percent. |
-| **`Quota`** | Controls the starting quota, per-completion increase, first-quota player scaling, and how crew deaths punish the quota (`Death Penalty Mode`: Off, Static, or Dynamic). |
-| **`Escalations`** | Has a master switch plus per-escalation enables, chances, delays, and headcounts. |
-| **`The Stranger`** | Carries his volumes, speeds, and stagger/finisher tuning. |
+Cultists gather outside for a ritual. Kill the Cult Leader or every cultist before it ends, or it summons a monster.
 
-Risk scaling is one line per value: entries like
-`Breakers Required By Risk = C=1, B=2, A=3, S=3` set all four tiers at once.
+![The Congregation](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/contracted/congregation.webp)
 
-> Settings marked "Host only" are read from the host's config in multiplayer.
-The configuration file is `BepInEx/config/com.y4ngz.company.cfg`.
+### Configuration
 
-## Compatibility
+Each contract has its own section with its on/off switch and where it can appear. Contracts with their own mechanics keep their balance values there too, such as `Breakers Required By Risk = C=1, B=2, A=3, S=4` in `Blackout Audit`. The shared reward and penalty tables and `Hazard Pay Percent By Weather` sit in `Contracts`. The quota rules sit in `Quota`. The escalations sit in `Escalations`. The Stranger also has its own section. For settings marked Host only, the host's value applies. The file is `BepInEx/config/com.y4ngz.company.cfg`.
 
-Independent installation: Contracted needs only Y4NGZCore and the libraries listed under
-Requirements. The other Y4NGZ packages are optional companions - install any combination
-and each one lights up its extra behavior.
-
-The required Core package is `Y4NGZ313-Y4NGZCore-1.0.10` or newer.
-
-| Mod | What it adds |
-| --- | --- |
-| **LethalCCTV** | Contract camera pings, mainframe and Company Stash integration, and facility security reactions; Contracted also feeds the stash loot table. |
-| **Y4NGZ Monitor Takeover** | Quota milestones and takeover broadcasts. |
-| **Y4NGZ Upgrades** | Contract XP sources and contract-aware upgrades. |
-| **LethalConstellations** | Constellation based contract blacklist/whitelist and weights. |
-| **FacilityMeltdown** | A failed Defuse starts the meltdown sequence. |
-| **Lategame Upgrades** | Its five contracts (Data Retrieval, Extermination, Extraction, Exorcism, Defusal) join the Contracted rotation, assigned by the Company instead of bought from its shop. |
-| **More Company** | Contracted Performance Report re-sized to fit More Company's Performance report. |
-| **Better Armory** | Blacksite Retrieval's two patrolling guards outside are armed with the Assault Rifle. |
-| **MoonsPlus** | Compatible with MoonsPlus. |
-
-## Asset credits
+### Asset credits
 
 - [Chainsaw Attacks](https://assetstore.unity.com/packages/3d/animations/chainsaw-attacks-227373)
 - [Chainsaw Industrial with Blood FX](https://assetstore.unity.com/packages/3d/props/weapons/chainsaw-industrial-with-blood-fx-88655)
@@ -252,10 +152,27 @@ The required Core package is `Y4NGZ313-Y4NGZCore-1.0.10` or newer.
 - [Ophanim Throne Angel](https://assetstore.unity.com/packages/3d/characters/creatures/ophanim-throne-angel-281106)
 - [SCP MTF Nine-Tailed Fox](https://sketchfab.com/3d-models/scp-mtf-ninetailedfox-2673984b99a24836986c9987d2977100)
 
-## GitHub
+## ![Compatibility](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-compatibility.png)
 
-Source code: https://github.com/y4ngz313/Contracted
+| Mod                        | What it adds                                                                                                                                        |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **LethalCCTV**             | Contract objectives show on the CCTV radar and feeds, and contract risk sets how likely security is.                                                |
+| **Y4NGZ Monitor Takeover** | Its quota milestones can unlock contracts.                                                                                                          |
+| **Y4NGZ Upgrades**         | Contract XP, and contract objectives on its Sixth Sense outline and Supervisor minimap perks.                                                       |
+| **ShipSystems**            | The Stranger can break the ship's battery. Rewards can include its ship upgrades. Its keyboard terminal shows each moon's reward on the MOONS page. |
+| **Better Armory**          | Blacksite guards carry its Assault Rifle. Without it, every soldier carries a baton.                                                                |
+| **LethalConstellations**   | Contract allow and deny lists and weights can name constellations.                                                                                  |
+| **More Company**           | When the crew is larger than the round-end report has rows (four by default), the vanilla report page shows every player.                           |
+| **DarmuhsTerminalStuff**   | Each moon in its list shows its contract.                                                                                                           |
+| **GeneralImprovements**    | Its monitors show the same ship monitor text, REWARD line included.                                                                                 |
+| **QuotaOverhaul**          | It owns the quota, so the default rewards and penalties become credits: 60 for D and C, 80 for B, 100 for A and 120 for S.                          |
 
-## Bugs
+## ![Bugs](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-bugs.png)
 
-Report bugs at https://github.com/y4ngz313/Contracted/issues.
+Report bugs at [https://github.com/y4ngz313/Contracted/issues](https://github.com/y4ngz313/Contracted/issues).
+
+## ![More music by Y4NGZ](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-more-music.png)
+
+- **[y4ngz freestyle (y4ngz)(prod. kmankillerxxx)](https://soundcloud.com/ea-bundy/y4ngz-freestyle)**: nothing written down for this. almost five minutes off the top and i only regret some of it.
+- **[Master Plan](https://soundcloud.com/ethan-aa/master-plan)**: there was no plan. i named it after i finished.
+- **[EABUNDYDISS](https://soundcloud.com/y4ngz/eabundydiss)**: it's a diss track. we're fine. mostly.

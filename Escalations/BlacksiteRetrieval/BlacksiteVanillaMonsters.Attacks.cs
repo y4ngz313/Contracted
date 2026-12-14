@@ -173,6 +173,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 Gate = (e, s) => !((FlowermanAI)e).inKillAnimation && !((FlowermanAI)e).carryingPlayerBody,
                 Act = (e, s) => BeginCapture(e, s, Event.BrackenGrab),
             },
+            // #1702 S9: vanilla OnCollideWithPlayer's own gate, then a zero-damage grab through the prey seam; the
+            // kill comes at vanilla's killAnimation timing from MaskedVsSoldiers.TickServer, not on the touch.
+            [typeof(MaskedPlayerEnemy)] = new ContactRow
+            {
+                Gate = (e, s) => MaskedVsSoldiers.MayGrab((MaskedPlayerEnemy)e),
+                Act = (e, s) => MaskedVsSoldiers.Grab((MaskedPlayerEnemy)e, s),
+            },
             [typeof(ForestGiantAI)] = new ContactRow
             {
                 Reach = 5f,
@@ -384,7 +391,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (!ReferenceEquals(capture.Rescuer, null) && BlacksiteDiagnostics.Enabled)
                 BlacksiteDiagnostics.Log("Rescue", $"release victim={capture.Soldier?.MemberIndex}, rescuer={capture.Rescuer.MemberIndex}, "
                     + $"cause={RescueReleaseCause(enemy, capture)}, capture={capture.Kind}, held={Time.time - capture.RescuerSince:0.00}s.");
-            capture.Soldier?.EndMonsterCapture();
+            // Y4NGZMonsters#346: the record is gone; the presentation ends unless this peer's predator hold still claims him.
+            capture.Soldier?.RefreshMonsterCapturePresentation();
             if (enemy == null || HasNativePlayerCapture(enemy)) return;
             enemy.inSpecialAnimation = false;
             if (enemy is FlowermanAI bracken)
@@ -545,13 +553,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 Write(crawler, "timeSinceHittingPlayer", 0f); Write(crawler, "agentSpeedWithNegative", -.5f);
                 crawler.creatureAnimator?.SetTrigger("HitPlayer"); Play(crawler.creatureVoice, crawler.bitePlayerSFX); return;
             }
+            // Y4NGZMonsters#346: on a client VictimCaptured reads only the capture records, which arrive in event
+            // order, so a replicated predator hold that has not caught up with its release never drops this grab.
             if (Captures.ContainsKey(enemy) || VictimCaptured(soldier)) return;
             // #874 S13: the pose the captor is in BEFORE anything below triggers a capture clip,
             // read from this peer's own animator. RestoreCapturePose fades back to it when the
             // capture is interrupted; see the derivation above it.
             Captures[enemy] = new Capture { Soldier = soldier, Kind = action, Started = Time.time,
                 NextDamage = Time.time + 2f, PoseRestoreState = CapturePoseState(enemy) };
-            soldier.BeginMonsterCapture();
+            soldier.RefreshMonsterCapturePresentation();
             enemy.movingTowardsTargetPlayer = false;
             if (enemy.agent != null && enemy.agent.enabled && enemy.agent.isOnNavMesh) enemy.agent.speed = 0f;
             enemy.inSpecialAnimation = true;

@@ -41,7 +41,18 @@ namespace Y4NGZCompany.Contracts._Shared
                 { "BaboonHawk", "Baboon Hawk" },
                 { "SpringMan", "Coil-Head" },
                 { "Earth Leviathan", "Earth Leviathan" },
+                { "SandWorm", "Earth Leviathan" },
+                { "CaveDweller", "Maneater" },
+                { "GiantKiwi", "Giant Sapsucker" },
                 { "LassoMan", "Lasso Man" },
+                // NEW-26 / B5-F4: Contracted escalation internal enemy IDs.
+                { "Bundy", "The Stranger" },
+                { "Chainsaw Bundy", "The Stranger" },
+                { "The Stranger", "The Stranger" },
+                { "The Congregation Ophanim", "Seraphim" },
+                { "Ophanim", "Seraphim" },
+                { "Seraphim", "Seraphim" },
+                { "Congregant", "Congregant" },
             };
 
         /// <summary>

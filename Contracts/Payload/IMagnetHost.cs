@@ -21,13 +21,14 @@ namespace Y4NGZCompany.Contracts.Payload
     /// <summary>
     /// #1305 H1 (R20): one magnet rule for both ships. A magnet's field is the outward half-space
     /// within <see cref="Reach"/> of its point. With the lever on, a free cart whose MagnetPoint is in
-    /// the field rolls along the ground toward the dock at <see cref="PullSpeed"/>; within
-    /// <see cref="DockRadius"/> of it (horizontally) it rises straight up onto the magnet at
-    /// <see cref="AttachSpeed"/>. Anywhere else nothing happens and nothing is said.
+    /// the field rolls along the ground toward the dock, easing in and out
+    /// (<see cref="PayloadCartMotionMath.MagnetPullSpeed"/>); within <see cref="DockRadius"/> of it
+    /// (horizontally) a swept dock lifts and turns it onto the magnet
+    /// (<see cref="PayloadCartMotionMath.MagnetDockSpeed"/>). Anywhere else nothing happens and nothing is said.
     /// </summary>
     internal static class MagnetRule
     {
-        internal const float Reach = 10f, PullSpeed = 3f, DockRadius = 1f, AttachSpeed = 6f;
+        internal const float Reach = 10f, DockRadius = 1f;
         private const float DockClearance = .04f;
 
         internal static Vector3 Outward(Transform magnetPoint) => Outward(magnetPoint.rotation);
@@ -62,7 +63,19 @@ namespace Y4NGZCompany.Contracts.Payload
 
         private PlayerShipMagnetHost() { }
 
-        public bool LeverOn => StartOfRound.Instance != null && StartOfRound.Instance.magnetOn && MagnetPoint != null;
+        public bool LeverOn
+        {
+            get
+            {
+                StartOfRound round = StartOfRound.Instance;
+                return round != null
+                    && round.magnetOn
+                    && round.shipHasLanded
+                    && !round.shipIsLeaving
+                    && !round.inShipPhase
+                    && MagnetPoint != null;
+            }
+        }
 
         public Transform MagnetPoint
         {

@@ -45,31 +45,6 @@ namespace Y4NGZCompany.Contracts._Shared
             return slots;
         }
 
-        private const string HudHeader = "Notes: \n";
-
-        internal static string FormatHudText(string note)
-        {
-            return string.IsNullOrWhiteSpace(note)
-                ? HudHeader
-                : HudHeader + note.Trim();
-        }
-
-        /// <summary>
-        /// Composes our note with whatever another mod already wrote into the same slot —
-        /// Coroner puts its cause of death there. Both lines live under one "Notes:" header,
-        /// ours first, so the slot reads as one note rather than two competing ones.
-        /// </summary>
-        internal static string FormatHudText(string note, string foreignNote)
-        {
-            string body = StripHudHeader(foreignNote);
-            if (string.IsNullOrWhiteSpace(body))
-                return FormatHudText(note);
-
-            return string.IsNullOrWhiteSpace(note)
-                ? HudHeader + body
-                : HudHeader + note.Trim() + "\n" + body;
-        }
-
         /// <summary>
         /// Returns a slot's text without the "Notes:" header, or empty when there is no body.
         /// The header is vanilla's, so anything that rewrote the slot in place still carries it.
@@ -82,8 +57,8 @@ namespace Y4NGZCompany.Contracts._Shared
             string trimmed = slotText.Trim();
             int newline = trimmed.IndexOf('\n');
             // #654: vanilla seeds each slot with a bare "Notes: " header and no body. After
-            // Trim that is a single line with no newline, and treating it as body text made
-            // FormatHudText stack a second header on top of it.
+            // Trim that is a single line with no newline, and treating it as body text read
+            // the header back as another mod's note.
             if (newline < 0)
             {
                 return trimmed.EndsWith("Notes:", StringComparison.OrdinalIgnoreCase)

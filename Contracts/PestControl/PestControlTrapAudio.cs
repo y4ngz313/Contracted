@@ -1,41 +1,129 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.IO;
-using BepInEx;
+using System.Reflection;
 using UnityEngine;
-using UnityEngine.Networking;
+using Y4NGZCompany.Assets;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Contracts.PestControl
 {
     /// <summary>
-    /// #756. The Pest Control trap's authored cues, loaded once per session from the loose
-    /// <c>ContractAudio\PestControl</c> folder the csproj stages beside the DLL (the same loose-file
-    /// pipeline Waste Disposal and Containment Breach use). Everything here is optional: a missing
-    /// or unreadable file leaves its slot null and the controller falls back to the vanilla
-    /// placeholder it played before.
+    /// #756 / #1702 S17. The Pest Control trap's authored cues, loaded from
+    /// <c>y4ngz-contracted-audio.bundle</c> one step per frame by the round-start preload
+    /// (<see cref="PestControlContract.PreloadTrapAudio"/>), or synchronously by the first trap's sound
+    /// rig when that has not finished, so the first pull of a round is never silent. Everything here is
+    /// optional: a missing clip leaves its slot null and <see cref="PestControlTrapSoundRig"/> falls back
+    /// to the vanilla placeholder (slam, winch) or stays silent (lever, zap), logging once.
     /// </summary>
     internal static class PestControlTrapAudio
     {
-        private const string AudioFolder = "PestControl";
+        internal const string LeverClackAAddress = "contracts/pestcontrol/pest_lever_clack_a.wav";
+        internal const string LeverClackBAddress = "contracts/pestcontrol/pest_lever_clack_b.wav";
+        internal const string SlamAddress = "contracts/pestcontrol/pest_cage_slam.wav";
+        internal const string WinchRunLoopAddress = "contracts/pestcontrol/pest_winch_run_loop.wav";
+        internal const string WinchStopAddress = "contracts/pestcontrol/pest_winch_stop.wav";
+        internal const string ZapAddress = "contracts/pestcontrol/pest_zap.wav";
+
         private const string LogPrefix = "[MoonContracts.PestControl]";
 
-        private static readonly string[] LeverFileNames = { "lever_mx_1.ogg", "lever_2.ogg" };
-        private const string DropFileName = "heavy_door_lock-unlock_1.ogg";
-        private const string RaiseFileName = "heavy_door_open-close_1.ogg";
+        private static readonly string[] CueAddresses =
+        {
+            LeverClackAAddress,
+            LeverClackBAddress,
+            SlamAddress,
+            WinchRunLoopAddress,
+            WinchStopAddress,
+            ZapAddress
+        };
 
         private static readonly List<AudioClip> LeverClipList = new List<AudioClip>(2);
-        private static bool _loadStarted;
+        private static readonly HashSet<string> LoggedOnce = new HashSet<string>(StringComparer.Ordinal);
+        private static int _loadedCues;
 
-        /// <summary>Lever throw; one of these is picked at random per pull. Empty until loaded.</summary>
+        /// <summary>True once every cue has been loaded.</summary>
+        internal static bool IsLoaded => _loadedCues >= CueAddresses.Length;
+
+        /// <summary>Lever clack; one of these is picked at random per pull. Empty when missing.</summary>
         internal static IReadOnlyList<AudioClip> LeverClips => LeverClipList;
 
-        /// <summary>Cage landing. Null until loaded or when the file is missing.</summary>
-        internal static AudioClip DropClip { get; private set; }
+        /// <summary>Cage landing. Null when missing.</summary>
+        internal static AudioClip SlamClip { get; private set; }
 
-        /// <summary>Winch raise start. Null until loaded or when the file is missing.</summary>
-        internal static AudioClip RaiseClip { get; private set; }
+        /// <summary>Seamless winch-running loop. Null when missing.</summary>
+        internal static AudioClip WinchRunClip { get; private set; }
+
+        /// <summary>Winch stop clunk at the end of the raise. Null when missing.</summary>
+        internal static AudioClip WinchStopClip { get; private set; }
+
+        /// <summary>#1702 S7 electric zap on a caught pest. Null when missing.</summary>
+        internal static AudioClip ZapClip { get; private set; }
+
+        /// <summary>
+        /// One load step: opens the audio bundle, then each later step loads the next cue. True while
+        /// a step remains after this one; loads nothing once every cue is loaded.
+        /// </summary>
+        internal static bool LoadNext()
+        {
+            if (IsLoaded)
+                return false;
+
+            if (!CompressedContractAudio.LoadAttempted)
+            {
+                using (new MoonContractTimingScope("PestControl.Audio.Bundle"))
+                    CompressedContractAudio.EnsureBundle();
+                return true;
+            }
+
+            string address = CueAddresses[_loadedCues++];
+            AudioClip clip;
+            using (new MoonContractTimingScope("PestControl.Audio.Load"))
+                clip = CompressedContractAudio.Load(address);
+            Store(address, clip);
+
+            if (!IsLoaded)
+                return true;
+
+            ContractsBootstrap.Log?.LogInfo(
+                $"{LogPrefix} Trap audio loaded: lever={LeverClipList.Count}/2 " +
+                $"slam={(SlamClip != null ? "ok" : "fallback")} " +
+                $"winchRun={(WinchRunClip != null ? "ok" : "fallback")} " +
+                $"winchStop={(WinchStopClip != null ? "ok" : "missing")} " +
+                $"zap={(ZapClip != null ? "ok" : "missing")}");
+            return false;
+        }
+
+        /// <summary>Loads whatever the round-start preload has not, synchronously. Idempotent.</summary>
+        internal static void EnsureLoaded()
+        {
+            while (LoadNext())
+            {
+            }
+        }
+
+        private static void Store(string address, AudioClip clip)
+        {
+            switch (address)
+            {
+                case LeverClackAAddress:
+                case LeverClackBAddress:
+                    if (clip != null)
+                        LeverClipList.Add(clip);
+                    break;
+                case SlamAddress:
+                    SlamClip = clip;
+                    break;
+                case WinchRunLoopAddress:
+                    WinchRunClip = clip;
+                    break;
+                case WinchStopAddress:
+                    WinchStopClip = clip;
+                    break;
+                case ZapAddress:
+                    ZapClip = clip;
+                    break;
+            }
+        }
 
         internal static AudioClip PickLeverClip()
         {
@@ -46,86 +134,44 @@ namespace Y4NGZCompany.Contracts.PestControl
         }
 
         /// <summary>
-        /// Kicks off the one-time load on <paramref name="host"/>. Safe to call from every trap;
-        /// only the first call does anything. The load is asynchronous, so a lever pulled in the
-        /// first second of a round may still hit the vanilla fallback.
+        /// Vanilla stand-in for a missing slam: the metal door slam, the same clip the Containment
+        /// lockdown gate uses.
         /// </summary>
-        internal static void EnsureLoaded(MonoBehaviour host)
+        internal static AudioClip ResolveSlamFallback()
         {
-            if (_loadStarted || host == null)
-                return;
+            StartOfRound start = StartOfRound.Instance;
+            AudioClip[] clips = start != null ? start.shutDoorMetal : null;
+            if (clips == null)
+                return null;
 
-            _loadStarted = true;
-            host.StartCoroutine(LoadAll());
-        }
-
-        private static IEnumerator LoadAll()
-        {
-            for (int i = 0; i < LeverFileNames.Length; i++)
+            for (int i = 0; i < clips.Length; i++)
             {
-                yield return LoadClip(LeverFileNames[i], clip => LeverClipList.Add(clip));
-            }
-
-            yield return LoadClip(DropFileName, clip => DropClip = clip);
-            yield return LoadClip(RaiseFileName, clip => RaiseClip = clip);
-
-            ContractsBootstrap.Log?.LogInfo(
-                $"{LogPrefix} Trap audio loaded: lever={LeverClipList.Count}/{LeverFileNames.Length} " +
-                $"drop={(DropClip != null ? "ok" : "fallback")} raise={(RaiseClip != null ? "ok" : "fallback")}");
-        }
-
-        private static IEnumerator LoadClip(string fileName, Action<AudioClip> assign)
-        {
-            string path = ResolveAudioPath(fileName);
-            if (string.IsNullOrEmpty(path))
-            {
-                ContractsBootstrap.Log?.LogWarning($"{LogPrefix} Trap audio file missing: {fileName}");
-                yield break;
-            }
-
-            using (UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, GetAudioType(path)))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    ContractsBootstrap.Log?.LogWarning($"{LogPrefix} Failed loading trap audio '{fileName}': {request.error}");
-                    yield break;
-                }
-
-                AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
-                if (clip == null)
-                    yield break;
-
-                clip.name = "LGU_PestTrap_" + Path.GetFileNameWithoutExtension(fileName);
-                assign?.Invoke(clip);
-            }
-        }
-
-        private static AudioType GetAudioType(string path)
-        {
-            string extension = Path.GetExtension(path)?.ToLowerInvariant();
-            if (extension == ".ogg") return AudioType.OGGVORBIS;
-            if (extension == ".mp3") return AudioType.MPEG;
-            return AudioType.WAV;
-        }
-
-        private static string ResolveAudioPath(string fileName)
-        {
-            string assemblyDir = Path.GetDirectoryName(typeof(ContractsBootstrap).Assembly.Location) ?? string.Empty;
-            string[] candidates =
-            {
-                Path.Combine(assemblyDir, "ContractAudio", AudioFolder, fileName),
-                Path.Combine(Paths.PluginPath, "Y4NGZCompany", "ContractAudio", AudioFolder, fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", "ContractAudio", AudioFolder, fileName),
-                Path.Combine(Paths.PluginPath, "ContractAudio", AudioFolder, fileName),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ContractAudio", AudioFolder, fileName),
-            };
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                if (File.Exists(candidates[i])) return candidates[i];
+                if (clips[i] != null)
+                    return clips[i];
             }
 
             return null;
+        }
+
+        /// <summary>Vanilla stand-in for a missing winch loop: StartOfRound's start-game whir.</summary>
+        internal static AudioClip ResolveWinchFallback()
+        {
+            StartOfRound start = StartOfRound.Instance;
+            if (start == null)
+                return null;
+
+            FieldInfo field = typeof(StartOfRound).GetField(
+                "startGameWhir",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var source = field?.GetValue(start) as AudioSource;
+            return source != null ? source.clip : null;
+        }
+
+        /// <summary>Warns once per session per <paramref name="key"/>; cue paths call this every play.</summary>
+        internal static void LogOnce(string key, string message)
+        {
+            if (LoggedOnce.Add(key))
+                ContractsBootstrap.Log?.LogWarning($"{LogPrefix} {message}");
         }
     }
 }

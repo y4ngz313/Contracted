@@ -36,7 +36,7 @@ namespace Y4NGZCompany.Escalations.Bundy
         private static bool _disabledByPackFailure;
         // The Interactions API initializes after this plugin, so an early registration attempt
         // fails with interaction_animation_api_not_initialized. That failure is transient: retry
-        // (throttled) instead of permanently falling back to the legacy proxy path.
+        // (throttled) instead of permanently disabling chainsaw finishers.
         private static float _nextRegistrationRetryAt;
         private static bool _transientFailureLogged;
         /// <summary>#716 G6. Set once type resolution fails for a reason that cannot change while
@@ -78,9 +78,6 @@ namespace Y4NGZCompany.Escalations.Bundy
         {
             get
             {
-                if (!ConfigEnabled)
-                    return false;
-
                 if (!_packRegistered && !_disabledByPackFailure)
                     TryRegisterVictimPack();
 
@@ -88,16 +85,17 @@ namespace Y4NGZCompany.Escalations.Bundy
             }
         }
 
-        internal static bool ConfigEnabled =>
-            BundyPlugin.ModConfig?.ChainsawFinisherVictimUsesInteractionsApi?.Value ?? true;
+        /// <summary>
+        /// #1863 S2: the stop-reason enum the API types resolved to, or null before they resolve. A
+        /// plain read that never attempts resolution, so <see cref="BundyFinisherCodeWarm"/> can parse
+        /// it ahead of the first kill's stop.
+        /// </summary>
+        internal static Type ResolvedStopReasonType => _typesResolved ? _stopReasonType : null;
 
         internal static bool TryInitialize()
         {
             if (_typesResolved)
                 return true;
-
-            if (!ConfigEnabled)
-                return false;
 
             // #716 G6: a definitive miss stays latched for the session; only an Y4NGZInteractions
             // assembly load lifts it (see AbandonTypeResolution).
@@ -213,7 +211,7 @@ namespace Y4NGZCompany.Escalations.Bundy
             if (_packRegistered)
                 return true;
 
-            if (!ConfigEnabled || _disabledByPackFailure)
+            if (_disabledByPackFailure)
                 return false;
 
             if (Time.realtimeSinceStartup < _nextRegistrationRetryAt)
@@ -386,12 +384,25 @@ namespace Y4NGZCompany.Escalations.Bundy
         }
 
         /// <summary>
+        /// #1746 SP7 (Q1a): true while this player's tracked Bundy session is still live in the API,
+        /// so the real body holds the clip pose right now. Unlike <see cref="IsVictimFinisherActive"/>
+        /// it never stops anything: the kill reads it just before its own stop.
+        /// </summary>
+        internal static bool IsVictimPresentationLive(PlayerControllerB victim)
+        {
+            int playerIndex = GetPlayerIndex(victim);
+            return playerIndex >= 0 &&
+                ActiveInteractions.TryGetValue(playerIndex, out ActiveVictimInteraction active) &&
+                IsApiHandleActive(active.Handle);
+        }
+
+        /// <summary>
         /// #321 (alignment): retarget a live victim lock's pinned world pose. The lock captures a
         /// FIXED origin at begin and re-asserts it every LateUpdate, which holds the pair's relative
         /// root transform but nothing about the two ANIMATED bodies — the finisher clips translate
         /// each actor's pelvis inside its own pinned root, and the pair interpenetrates as they do.
         /// The AI's per-frame alignment loop owns that correction and pushes the new pin through
-        /// here. Returns false when this player has no Bundy lock (legacy proxy path, or already
+        /// here. Returns false when this player has no Bundy lock (its start failed, or already
         /// released), so the caller can stand down instead of retrying every frame.
         /// </summary>
         internal static bool TryUpdateVictimPairedPose(PlayerControllerB victim, Vector3 pairedOrigin)
@@ -408,9 +419,9 @@ namespace Y4NGZCompany.Escalations.Bundy
         }
 
         /// <summary>
-        /// #321 (B3/A2): release any Bundy victim lock still pinning this player. The legacy proxy
-        /// fallback moves the real body itself, so a lock left over from a previous finisher would
-        /// fight it every LateUpdate and keep <c>inSpecialInteractAnimation</c> asserted.
+        /// #321 (B3/A2): release any Bundy victim lock still pinning this player. A lock left over
+        /// from a previous finisher would freeze the body and keep <c>inSpecialInteractAnimation</c>
+        /// asserted.
         /// </summary>
         internal static void ReleaseStaleVictimLock(PlayerControllerB victim, string reason)
         {
@@ -519,6 +530,8 @@ namespace Y4NGZCompany.Escalations.Bundy
                 SetProperty(request, "Player", victim);
                 SetProperty(request, "PackId", PackId);
                 SetProperty(request, "InteractionId", interactionId);
+                Y4NGZCore.Interop.InteractionsBridge.ApplyPriorityConflictPolicy(
+                    request, "EnemyOrCutscene");
 
                 object[] args = { request, null, null };
                 bool started = (bool)_tryStartInteraction.Invoke(null, args);
@@ -595,23 +608,7 @@ namespace Y4NGZCompany.Escalations.Bundy
                 ActiveInteractions[playerIndex] = active.WithLock(victimLock);
             }
 
-            BundyVictimDeathCam.Begin(victim, bundy, ResolveCameraTarget(victim), pairedOrigin, pairedRotation);
             return true;
-        }
-
-        internal static bool TryStopVictimFinisher(object handle, bool interrupted)
-        {
-            if (handle == null)
-                return false;
-
-            int playerIndex = FindActiveIndex(handle);
-            if (playerIndex >= 0 && ActiveInteractions.TryGetValue(playerIndex, out ActiveVictimInteraction active))
-            {
-                StopActiveInteraction(playerIndex, active, interrupted, "handle stop");
-                return true;
-            }
-
-            return TryStopApiHandle(handle, interrupted);
         }
 
         internal static bool TryStopVictimFinisher(PlayerControllerB victim, int bodyIndex, bool interrupted)
@@ -622,6 +619,38 @@ namespace Y4NGZCompany.Escalations.Bundy
 
             StopActiveInteraction(playerIndex, active, interrupted, "victim stop");
             return true;
+        }
+
+        // A11-F8: on 3rd-party observers (!victim.IsOwner), hold the victim's finisher death pose
+        // until KillPlayerClientRpc spawns the ragdoll (or a short safety deadline elapses) so the
+        // remote live model never snaps upright between the finisher kill RPC and the ragdoll swap.
+        internal static bool DeferStopUntilDeathOrTimeout(PlayerControllerB victim, int bodyIndex, float timeoutSeconds)
+        {
+            int playerIndex = GetPlayerIndex(victim);
+            if (playerIndex < 0 || !ActiveInteractions.TryGetValue(playerIndex, out ActiveVictimInteraction active))
+                return false;
+
+            if (active.Lock != null)
+            {
+                active.Lock.ArmDeferredDeathStop(timeoutSeconds);
+                return true;
+            }
+
+            StopActiveInteraction(playerIndex, active, interrupted: false, "victim stop (no lock)");
+            return true;
+        }
+
+        internal static void CompleteDeferredDeathStop(PlayerControllerB victim)
+        {
+            int playerIndex = GetPlayerIndex(victim);
+            if (playerIndex < 0 || !ActiveInteractions.TryGetValue(playerIndex, out ActiveVictimInteraction active))
+                return;
+
+            if (active.Lock == null || !active.Lock.IsDeferredDeathStopArmed)
+                return;
+
+            StopActiveInteraction(playerIndex, active, interrupted: false, "deferred death ragdoll swap");
+            ClearVictimSpecialAnimationForDeath(victim, "deferred death ragdoll swap");
         }
 
         internal static bool IsVictimFinisherActive(PlayerControllerB victim, int bodyIndex)
@@ -661,6 +690,39 @@ namespace Y4NGZCompany.Escalations.Bundy
             }
         }
 
+        /// <summary>
+        /// Last resort after <see cref="EndForBundy"/>: every player still in an animation with this
+        /// Bundy gets the finisher's input and position locks dropped, whatever left them set.
+        /// </summary>
+        internal static void ClearLocksHeldBy(EnemyAI bundy)
+        {
+            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
+            if (players == null || bundy == null)
+                return;
+
+            foreach (PlayerControllerB player in players)
+            {
+                if (player != null && player.inAnimationWithEnemy == bundy)
+                    ClearHeldPlayerLocks(player);
+            }
+        }
+
+        /// <summary>
+        /// Drops one held player's finisher input and position locks. Its own method so the input
+        /// watchdog attributes a write only when a player was actually held.
+        /// </summary>
+        private static void ClearHeldPlayerLocks(PlayerControllerB player)
+        {
+            player.inSpecialInteractAnimation = false;
+            player.snapToServerPosition = false;
+            player.disableMoveInput = false;
+            player.disableLookInput = false;
+            player.disableSyncInAnimation = false;
+            player.inAnimationWithEnemy = null;
+            player.serverPlayerPosition = player.transform.localPosition;
+            player.ResetFallGravity();
+        }
+
         private static void StopActiveInteraction(
             int playerIndex,
             ActiveVictimInteraction active,
@@ -670,7 +732,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             TryStopApiHandle(active.Handle, interrupted);
             if (active.Lock != null)
                 active.Lock.ReleaseNow(reason);
-            BundyVictimDeathCam.End(active.Victim, active.Lock != null ? active.Lock.Bundy : null, reason);
             ActiveInteractions.Remove(playerIndex);
             LogInfo(
                 $"Stopped victim Interactions finisher for {PlayerLabel(active.Victim)}; " +
@@ -755,8 +816,8 @@ namespace Y4NGZCompany.Escalations.Bundy
 
         /// <summary>
         /// #321 (C6): distinguishes "this one interaction's asset is broken" from "the whole pack is
-        /// gone". Only the former should ban a single body index; the latter still disables the
-        /// bridge so Bundy drops to the legacy proxy path as before.
+        /// gone". Only the former should ban a single body index; the latter disables the bridge,
+        /// which turns chainsaw finishers off.
         /// </summary>
         private static bool IsVariantSpecificStartFailure(string reason)
         {
@@ -768,17 +829,6 @@ namespace Y4NGZCompany.Escalations.Bundy
                 reason.IndexOf("clip_not_found", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 reason.IndexOf("override_clip", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 reason.IndexOf("manifest_invalid", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static int FindActiveIndex(object handle)
-        {
-            foreach (KeyValuePair<int, ActiveVictimInteraction> pair in ActiveInteractions)
-            {
-                if (Equals(pair.Value.Handle, handle))
-                    return pair.Key;
-            }
-
-            return -1;
         }
 
         private static object CreatePackDefinition(BundyVictimPackManifest manifest, string resolvedBundlePath)
@@ -1031,16 +1081,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             return null;
         }
 
-        private static Transform ResolveCameraTarget(PlayerControllerB victim)
-        {
-            if (victim == null)
-                return null;
-
-            return victim.lowerSpine != null
-                ? victim.lowerSpine
-                : (victim.playerBodyAnimator != null ? victim.playerBodyAnimator.transform : victim.transform);
-        }
-
         private static Type FindType(string fullName)
         {
             Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
@@ -1127,8 +1167,8 @@ namespace Y4NGZCompany.Escalations.Bundy
             }
             catch
             {
-                // Best effort: without the hook the bridge simply stays on the legacy path for the
-                // session, which is where the un-latched retry loop ended up anyway.
+                // Best effort: without the hook the bridge stays unavailable for the session, so
+                // chainsaw finishers stay off.
             }
         }
 
@@ -1166,7 +1206,7 @@ namespace Y4NGZCompany.Escalations.Bundy
             _packFailureLogged = true;
             LogWarning(
                 $"Bundy victim Interactions bridge unavailable; {summary}. " +
-                $"{detail}. Legacy ChainsawFinisherPresentationMode path will be used.");
+                $"{detail}. Chainsaw finishers are disabled; the Stranger uses his basic attack.");
         }
 
         private static int GetPlayerIndex(PlayerControllerB player)
@@ -1212,6 +1252,33 @@ namespace Y4NGZCompany.Escalations.Bundy
         {
             if (BundyPlugin.Log != null)
                 BundyPlugin.Log.LogWarning("[Bundy] " + message);
+        }
+
+        /// <summary>
+        /// #1746: vanilla glues the local visor in PlayerControllerB.LateUpdate before this later root re-pin, so carry the visor through the pin.
+        /// </summary>
+        internal static void PinVictimRootKeepingVisor(PlayerControllerB player, Vector3 position, Quaternion rotation)
+        {
+            if (player == null)
+                return;
+
+            if (GameNetworkManager.Instance == null
+                || GameNetworkManager.Instance.localPlayerController != player
+                || player.isPlayerDead)
+            {
+                player.transform.SetPositionAndRotation(position, rotation);
+                return;
+            }
+
+            Transform visor = player.localVisor, visorTarget = player.localVisorTargetPoint;
+            bool visorGlued = visor != null && visorTarget != null
+                && (visor.position - visorTarget.position).sqrMagnitude < 1e-4f;
+            Quaternion visorLag = visorGlued ? Quaternion.Inverse(visorTarget.rotation) * visor.rotation : default;
+
+            player.transform.SetPositionAndRotation(position, rotation);
+
+            if (visorGlued)
+                visor.SetPositionAndRotation(visorTarget.position, visorTarget.rotation * visorLag);
         }
 
         private sealed class ActiveVictimInteraction
@@ -1323,11 +1390,13 @@ namespace Y4NGZCompany.Escalations.Bundy
                 _savedInAnimationWithEnemy = _player.inAnimationWithEnemy;
                 _configured = true;
                 LockNow();
-                if (BundyFinisherPlaybackSync.TryCreate(bundy.creatureAnimator, player.playerBodyAnimator,
+                // #1702 S11 D2: the victim track only. Bundy samples its own attacker track, so the
+                // attacker has a single writer.
+                if (BundyFinisherPlaybackSync.TryCreateVictim(player.playerBodyAnimator,
                     bodyIndex, networkStartTime, out _playback, out string syncReason))
-                    LogInfo("BundyFinisherClock bound: " + syncReason);
+                    LogInfo("BundyFinisherClock victim bound: " + syncReason);
                 else
-                    LogWarning("BundyFinisherClock unavailable; retaining trigger playback: " + syncReason);
+                    LogWarning("BundyFinisherClock victim unavailable; Interactions keeps victim playback: " + syncReason);
             }
 
             internal void ReleaseNow(string reason)
@@ -1355,13 +1424,40 @@ namespace Y4NGZCompany.Escalations.Bundy
                 if (!_configured)
                     return;
 
+                if (_deferredDeathStopDeadline > 0f && Time.time >= _deferredDeathStopDeadline)
+                {
+                    PlayerControllerB deferredPlayer = _player;
+                    _deferredDeathStopDeadline = 0f;
+                    if (deferredPlayer != null)
+                        CompleteDeferredDeathStop(deferredPlayer);
+                    else
+                        RestorePlayer("deferred death stop timeout");
+                    return;
+                }
+
                 if (_player == null || _bundy == null || _bundy.isEnemyDead || _player.isPlayerDead)
                 {
+                    if (_deferredDeathStopDeadline > 0f && _player != null)
+                    {
+                        PlayerControllerB deferredPlayer = _player;
+                        _deferredDeathStopDeadline = 0f;
+                        CompleteDeferredDeathStop(deferredPlayer);
+                        return;
+                    }
                     RestorePlayer("actor invalid");
                     return;
                 }
 
                 LockNow();
+            }
+
+            private float _deferredDeathStopDeadline;
+
+            internal bool IsDeferredDeathStopArmed => _deferredDeathStopDeadline > 0f;
+
+            internal void ArmDeferredDeathStop(float timeoutSeconds)
+            {
+                _deferredDeathStopDeadline = Time.time + Mathf.Max(0.1f, timeoutSeconds);
             }
 
             private void OnDestroy()
@@ -1388,7 +1484,7 @@ namespace Y4NGZCompany.Escalations.Bundy
                 _player.disableSyncInAnimation = true;
                 _player.freeRotationInInteractAnimation = true;
                 _player.inAnimationWithEnemy = _bundy;
-                _player.transform.SetPositionAndRotation(_pairedOrigin, _pairedRotation);
+                PinVictimRootKeepingVisor(_player, _pairedOrigin, _pairedRotation);
                 _player.serverPlayerPosition = _player.transform.localPosition;
                 _player.ResetFallGravity();
             }
@@ -1396,6 +1492,7 @@ namespace Y4NGZCompany.Escalations.Bundy
             private void RestorePlayer(string reason)
             {
                 _playback = null;
+                _deferredDeathStopDeadline = 0f;
                 if (!_configured || _player == null)
                     return;
 

@@ -68,6 +68,32 @@ namespace Y4NGZCompany.Escalations.Bundy
             return $"drop jump: armed for the next eligible owner-authoritative Bundy; live={liveInstances}.";
         }
 
+        /// <summary>
+        /// Start one Stranger portal relocation on the first live Bundy this machine hosts, through the
+        /// sequence's full start gate; the reply says whether it started or why not.
+        ///
+        /// RENAME HAZARD: Y4NGZDebugTools binds this by string, and that project is gitignored, so a
+        /// rename here disables the button with no compile error and no diff to review.
+        /// </summary>
+        public static string ForcePortalRelocation()
+        {
+            try
+            {
+                foreach (BundyAIBase instance in UnityEngine.Object.FindObjectsOfType<BundyAIBase>())
+                {
+                    if (instance.IsServer && !instance.isEnemyDead)
+                        return instance.ForceDebugPortalRelocation();
+                }
+
+                return "portal relocation: no live Stranger on this host.";
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[BundyDebugApi] Portal relocation failed: " + e.Message);
+                return "portal relocation failed: " + e.Message;
+            }
+        }
+
         public static float GetSprintSpeed()
         {
             return BundyPlugin.ModConfig?.ChainsawSprintSpeed?.Value ?? 7.65f;
@@ -98,32 +124,6 @@ namespace Y4NGZCompany.Escalations.Bundy
             BundyPlugin.ModConfig.ChainsawArmElbowsOutDegrees.Value = Mathf.Clamp(degrees, -30f, 30f);
         }
 
-        public static float GetClavicleProtractLeftDegrees()
-        {
-            return BundyPlugin.ModConfig?.ChainsawClavicleProtractLeftDegrees?.Value ?? 0f;
-        }
-
-        public static void SetClavicleProtractLeftDegrees(float degrees)
-        {
-            if (BundyPlugin.ModConfig?.ChainsawClavicleProtractLeftDegrees == null)
-                return;
-            BundyPlugin.ModConfig.ChainsawClavicleProtractLeftDegrees.Value =
-                Mathf.Clamp(degrees, -30f, 30f);
-        }
-
-        public static float GetClavicleProtractRightDegrees()
-        {
-            return BundyPlugin.ModConfig?.ChainsawClavicleProtractRightDegrees?.Value ?? 0f;
-        }
-
-        public static void SetClavicleProtractRightDegrees(float degrees)
-        {
-            if (BundyPlugin.ModConfig?.ChainsawClavicleProtractRightDegrees == null)
-                return;
-            BundyPlugin.ModConfig.ChainsawClavicleProtractRightDegrees.Value =
-                Mathf.Clamp(degrees, -30f, 30f);
-        }
-
         public static bool GetHeadAimEnabled()
         {
             return BundyPlugin.ModConfig?.ChainsawHeadAimEnabled?.Value ?? true;
@@ -138,7 +138,7 @@ namespace Y4NGZCompany.Escalations.Bundy
 
         public static float GetHeadAimYawClampDegrees()
         {
-            return BundyPlugin.ModConfig?.ChainsawHeadAimYawClampDegrees?.Value ?? 60f;
+            return BundyPlugin.ModConfig?.ChainsawHeadAimYawClampDegrees?.Value ?? BundyHeadAimMath.DefaultYawClampDegrees;
         }
 
         public static void SetHeadAimYawClampDegrees(float degrees)
@@ -150,7 +150,7 @@ namespace Y4NGZCompany.Escalations.Bundy
 
         public static float GetHeadAimPitchClampDegrees()
         {
-            return BundyPlugin.ModConfig?.ChainsawHeadAimPitchClampDegrees?.Value ?? 25f;
+            return BundyPlugin.ModConfig?.ChainsawHeadAimPitchClampDegrees?.Value ?? BundyHeadAimMath.DefaultPitchClampDegrees;
         }
 
         public static void SetHeadAimPitchClampDegrees(float degrees)
@@ -296,10 +296,9 @@ namespace Y4NGZCompany.Escalations.Bundy
             float[] hair = GetHairTint();
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "HeadAim={0}  YawClamp={1:F1}  PitchClamp={2:F1}  ElbowsOut={3:F1}  ClavProtractL={4:F1}  ClavProtractR={5:F1}  Skin=({6:F2},{7:F2},{8:F2})  Hair=({9:F2},{10:F2},{11:F2})",
+                "HeadAim={0}  YawClamp={1:F1}  PitchClamp={2:F1}  ElbowsOut={3:F1}  Skin=({4:F2},{5:F2},{6:F2})  Hair=({7:F2},{8:F2},{9:F2})",
                 GetHeadAimEnabled(), GetHeadAimYawClampDegrees(), GetHeadAimPitchClampDegrees(),
-                GetElbowsOutDegrees(), GetClavicleProtractLeftDegrees(),
-                GetClavicleProtractRightDegrees(), skin[0], skin[1], skin[2],
+                GetElbowsOutDegrees(), skin[0], skin[1], skin[2],
                 hair[0], hair[1], hair[2]);
         }
 

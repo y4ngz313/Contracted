@@ -1,10 +1,8 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
@@ -54,10 +52,11 @@ public abstract partial class BundyAIBase : EnemyAI
     private enum ReactionSuppression
     {
         None = 0,
-        // A paired finisher / paired basic attack: the pose is choreographed against a locked
+        // A paired finisher: the pose is choreographed against a locked
         // partner, so neither a stagger nor an additive bone offset may touch it. The victim is
-        // watching it from a first-person paired camera driven by a playable graph that evaluates
-        // BEFORE LateUpdate, so a flinch offset applied there cannot be corrected — it just breaks.
+        // watching it from a first-person camera that rides his body animator, which
+        // Y4NGZInteractions drives through a swapped controller evaluated BEFORE LateUpdate, so a
+        // flinch offset applied in LateUpdate cannot be corrected — it just breaks.
         PairedAction = 1 << 0,
         // #208 sprint arrival swing: tier 2 only. Emptying the bar still puts him down.
         SprintArrivalAttack = 1 << 1,
@@ -70,8 +69,8 @@ public abstract partial class BundyAIBase : EnemyAI
         Finisher,
         PullStart,
         Stagger,
-        Contextual,
         Emote,
+        DoorSaw,
     }
 
     private enum AttackPhase
@@ -94,9 +93,9 @@ public abstract partial class BundyAIBase : EnemyAI
 
     private const float AttackImpactFallbackSeconds = 3.5f;
     private const float AttackRecoverFallbackSeconds = 5.25f;
-    private const float FinisherGrabFallbackSeconds = 1.5f;
-    private const float FinisherImpactFallbackSeconds = 10f;
-    private const float FinisherEndFallbackSeconds = 14f;
+    // #1702 S11: the unpaired finisher's kill/end offsets live with the rest of its timeline.
+    private const float FinisherImpactFallbackSeconds = (float)BundyFinisherTimeline.FallbackDurationSeconds;
+    private const float FinisherEndFallbackSeconds = (float)BundyFinisherTimeline.FallbackRecoverSeconds;
     private const float PullStartFallbackSeconds = 3.25f;
     private const float ActionApproachStopDistance = 1.15f;
     private const float ActionApproachSpeedMultiplier = 0.75f;
@@ -104,26 +103,16 @@ public abstract partial class BundyAIBase : EnemyAI
     private const float ManualFacingCloseRange = 12f;
     private const float DefaultAgentAngularSpeedDegrees = 720f;
     private const float DefaultAgentAcceleration = 18f;
-    private const float PressUpThrowDefaultVictimForwardOffset = 0f;
     private const float PairedFinisherRootBackoff = 0.35f;
     private const float PairedFinisherMaxRootSnapDistance = 4f;
-    private const float PairedFinisherKillLeadSeconds = 0.25f;
-    private const float PairedFinisherRecoverTailSeconds = 0.18f;
-    private const float PairedRootCorrectionDeadZone = 0.025f;
     // B3 maneuver shaping. The backstep leash used to be 1.55x the engage range, which parked a point
     // most corridors could not hold; 1.2x is roughly a body length shorter and stays inside the band
     // the arc maneuvers also work in.
     private const float CombatManeuverBackstepLeashScale = 1.2f;
     private const float CombatManeuverMinBackstepMeters = 1f;
     private const float CombatManeuverBackstepClearanceMargin = 0.75f;
-    private const float PairedRootCorrectionMaxStep = 0.85f;
-    private const float PairedRootCorrectionMaxDistance = 6.25f;
-    private const float PairedRootCorrectionLogInterval = 0.75f;
     private const float PairedGroundProbeHeight = 2.5f;
     private const float PairedGroundProbeDistance = 7f;
-    private const float PairedPresentationGroundClearance = 0.03f;
-    private const float PairedPresentationMaxLift = 2.35f;
-    private const float PairedPresentationLogInterval = 0.5f;
     private const float KnockbackGuardSeconds = 0.7f;
     private const float KnockbackGuardSphereRadius = 0.34f;
     private const float KnockbackGuardWallPadding = 0.18f;
@@ -132,16 +121,12 @@ public abstract partial class BundyAIBase : EnemyAI
     // by NextSearchChatterIntervalSeconds in Audio.cs.
     private const float DialogueAfterEventDelaySeconds = 1f;
     private const float FootstepAudioMinInterval = 0.18f;
-    private const float VoiceAudioDedupSeconds = 1.25f;
-    // C3.2: attack lines raised 6 -> 11s (Lawson wants FEWER combat lines); the vocal itself is
-    // also delayed past attack begin so it lands after the windup is visibly underway. Hurt
-    // responds to most hits but not to every tick of a rapid-fire weapon.
-    private const float AttackVocalDedupSeconds = 11f;
+    // The attack vocal is delayed past attack begin so it lands after the windup is visibly
+    // underway. The vocal dedup windows live in BundyVocalPolicy.
     private const float AttackVocalWindupDelaySeconds = 0.45f;
-    private const float HurtVocalDedupSeconds = 2.5f;
     private const float ShortAudioDedupSeconds = 0.08f;
-    // C4.1: collapses same-beat rev double-fires (HUNT acquire + pull start) into one bark while
-    // leaving per-swing revs (2s attack cooldown) untouched.
+    // Collapses same-beat pull-start double-fires into one while leaving per-swing cues
+    // (2s attack cooldown) untouched.
     private const float ChainsawRevDedupSeconds = 0.5f;
     private const float NavigationObstacleProbeHeight = 0.75f;
     private const float NavigationObstacleDetourForwardStep = 1.5f;
@@ -234,7 +219,6 @@ public abstract partial class BundyAIBase : EnemyAI
     // snapshot target) return before reaching it, so the exit cannot be driven from that branch alone.
     private const float ShipSiegeFallbackStaleSeconds = 0.75f;
     private const float StrangerBoundaryRouteLogIntervalSeconds = 1.5f;
-    private const float AssignedStrangerEntranceUseDistance = 3.5f;
     private const float AssignedStrangerEntranceRouteSampleDistance = 8f;
     private const float AssignedStrangerEntranceApproachSearchRadius = 28f;
     private const float AssignedStrangerEntranceForceUseDistance = 5.5f;
@@ -281,37 +265,24 @@ public abstract partial class BundyAIBase : EnemyAI
     private const float BoundarySmartLinkCacheSeconds = 1f;
     private const float BoundarySmartLinkCacheMoveTolerance = 6f;
     private const float BatterySabotageDiagnosticIntervalSeconds = 5f;
-    private const float AnimatorStateDiagnosticIntervalSeconds = 5f;
     private const float ObstacleDetourDiagnosticIntervalSeconds = 2f;
-    private const float BlockedTargetTauntCooldownSeconds = 8f;
-    private const float BlockedTargetHideCooldownSeconds = 3.5f;
-    private const float BlockedTargetLogIntervalSeconds = 2f;
     private const float PunchAudioVolume = 0.95f;
     // 2026-07-22 round 2: vocals at -16 dB mean played at 1.0 through a flat rolloff read as
-    // "too loud / fake"; footsteps at -28.8 dB files x 0.65 were inaudible. Both are now
-    // config-backed (Audio/BundyVoiceVolume, Audio/BundyFootstepVolume) for live dialing.
-    private float FootstepAudioVolume => BundyPlugin.ModConfig?.BundyFootstepVolume?.Value ?? 0.9f;
+    // "too loud / fake"; config-backed (Audio/BundyVoiceVolume) for live dialing.
     private float VoiceAudioVolume => BundyPlugin.ModConfig?.BundyVoiceVolume?.Value ?? 0.75f;
-    // #212: ONE answer for how far a footstep propagates as AI/mechanic noise. Two playback paths
-    // disagreed — the vanilla-clip RPC hardcoded (8 m, 0.4) while PlayBundyAudio's generic table
-    // pinned footsteps at (8 m, 0.35) — for the same event. 0.4 is kept because the vanilla path is
-    // the default one and is therefore what has actually been shipping.
+    // #1746 SP4: vanilla PlayerControllerB.PlayFootstepSound's own loudness (PCB:4343-4347): 0.9
+    // sprinting, 0.6 otherwise, on an emitter copied from the player's movementAudio.
+    private const float SprintFootstepVolume = 0.9f;
+    private const float WalkFootstepVolume = 0.6f;
+    // #212, #1746 SP4: ONE answer for how far a footstep propagates as AI/mechanic noise;
+    // PlayVanillaFootstepLocal is the only caller. 8 m / 0.4 is what the default footstep path shipped with.
     private const float FootstepNoiseRange = 8f;
     private const float FootstepNoiseLoudness = 0.4f;
-    // #213. The sprint and the taunt should announce themselves from further away. Two dials, because
-    // they are two different things: this one is what OTHER MONSTERS and the radar react to, and
-    // HeavyGaitFootstepRangeScale below is what a player hears. Raising this one alone produces no
-    // audible change while making the map's other enemies notice him, so it is deliberately the more
-    // conservative of the pair and can be zeroed back to 1.0 if it makes rounds chaotic.
+    // #213. The sprint and the taunt should announce themselves from further away to OTHER MONSTERS
+    // and the radar. This is not what a player hears (#1746 SP4 made that vanilla's movementAudio),
+    // so it can be zeroed back to 1.0 if it makes rounds chaotic without changing the sound.
     private static float HeavyGaitFootstepNoiseScale =>
         Mathf.Clamp(BundyPlugin.ModConfig?.BundyHeavyGaitFootstepNoiseScale?.Value ?? 1.75f, 1f, 4f);
-    // #213, the audible half. maxDistance rather than volume: AudioSource.volume is hard-clamped to 1
-    // and BundyFootstepVolume already sits at 0.9, so a gain would spend almost all of itself against
-    // that ceiling — the same wall BundyTauntStompVolumeScale hit. The footstep rolloff is a Custom
-    // curve evaluated over d/maxDistance, so widening the range lifts the WHOLE shape instead of just
-    // moving the silence line.
-    private static float HeavyGaitFootstepRangeScale =>
-        Mathf.Clamp(BundyPlugin.ModConfig?.BundyHeavyGaitFootstepRangeScale?.Value ?? 1.5f, 1f, 3f);
     // #210. The blood take is layered UNDER the impact, never level with it — Lawson, 2026-08-01:
     // "Make sure the blood sounds aren't too loud." The gap is measured from each impact clip's own
     // peak (BundyAudioCatalog), so this is only the "how long after the peak" part.
@@ -329,10 +300,6 @@ public abstract partial class BundyAIBase : EnemyAI
     private const float ChainsawWallImpactMaxVerticalNormal = 0.62f;
     private const float ChainsawWallImpactMinFacingDot = 0.15f;
     private const float ChainsawWallImpactCooldownSeconds = 0.45f;
-    private const float ChainsawWallImpactStuckPauseSeconds = 0.38f;
-    private const float ChainsawWallImpactAnimatorSpeed = 0.08f;
-    private const int ChainsawWallImpactDustBurstCount = 18;
-    private const int ChainsawMetalSparkBurstCount = 26;
     // Saw stall cycle (2026-07-22): wall hit -> STALLED (idle loop, no attacks) -> dwell -> PullStart -> RUNNING.
     private const float SawStallDwellSeconds = 0.8f;
     // Swing-feel modulation on the loop source: pitch/volume track the saw prop's world speed.
@@ -388,7 +355,7 @@ public abstract partial class BundyAIBase : EnemyAI
     private const float TauntLoopStompBlipVolume = 0.16f;
     // Foot-plant detection for the taunt stomps. The plant is the frame a descending foot stops
     // descending while it is near the ground — animation-agnostic, so it stays in sync with the
-    // clip instead of with a hardcoded cycle fraction the way Walk/Run do.
+    // clip instead of with fixed event times the way the locomotion clips' OnFootstep events do.
     private const float TauntFootDescendSpeed = 0.35f;      // m/s downward to count as a fall
     private const float TauntFootPlantMaxHeight = 0.32f;    // root-relative foot height at plant
     private const float TauntStompPitchScale = 0.88f;       // heavier than an ordinary step
@@ -398,12 +365,9 @@ public abstract partial class BundyAIBase : EnemyAI
     private static float LoopSpeechDuckGain => RangeExtensionEnabled ? 0.35f : 0.55f;
     // #187: a live contact swell releases the speech duck, so the blade landing is never quieter for
     // the accident of him being mid-sentence.
-    private static bool ContactSwellOverridesSpeechDuck =>
-        BundyPlugin.ModConfig?.ChainsawContactOverridesSpeechDuck?.Value ?? true;
-    private static bool BladeProximityModulationEnabled =>
-        BundyPlugin.ModConfig?.ChainsawBladeProximityModulation?.Value ?? true;
-    private static float BladeProximityNearGain =>
-        Mathf.Clamp(BundyPlugin.ModConfig?.ChainsawBladeProximityNearGain?.Value ?? 0.45f, 0f, 1.5f);
+    private static bool ContactSwellOverridesSpeechDuck => _cachedConfig.ContactSwellOverridesSpeechDuck;
+    private static bool BladeProximityModulationEnabled => _cachedConfig.BladeProximityModulationEnabled;
+    private static float BladeProximityNearGain => _cachedConfig.BladeProximityNearGain;
     private static bool TauntLoopOscillationEnabled =>
         BundyPlugin.ModConfig?.ChainsawTauntLoopOscillation?.Value ?? true;
     private static bool TauntStompFootstepsEnabled =>
@@ -424,24 +388,15 @@ public abstract partial class BundyAIBase : EnemyAI
     private const float MovementWallClampMaxStep = 3.5f;
     private const float MovementWallClampMinDistance = 0.04f;
     private const float MovementWallClampDiagnosticIntervalSeconds = 2f;
-    // #271: holding at a closed door waits out the open animation; the cap keeps a door that refuses
-    // to open (open RPC failing, remote authority) from becoming an infinite stall, and the rearm
-    // keeps a failed door from re-triggering a fresh hold every time he pushes into it again.
+    // The wall clamp's hold at a closed unlocked door waits for vanilla's enemy door meter
+    // (DoorLock.OnTriggerStay) to open it; the cap keeps a door that does not open from becoming an
+    // infinite stall, and the rearm keeps it from re-triggering a fresh hold every time he pushes into it again.
     private const float MovementWallClampDoorHoldMaxSeconds = 1f;
     private const float MovementWallClampDoorHoldRearmSeconds = 3f;
     private const float MovementWallClampDoorHoldPauseSeconds = 0.25f;
     private static readonly RaycastHit[] ChainsawWallImpactHits = new RaycastHit[16];
-    private static Material _chainsawWallDustMaterial;
-    private static bool _searchedChainsawWallDustMaterial;
-    private static Material _chainsawSparkMaterial;
-    private static bool _searchedChainsawSparkMaterial;
 
     private int _lastMotionState = -1;
-    private float _nextAnimatorStateDiagnosticAt;
-    private Transform _animStateHandL;
-    private Transform _animStateHandR;
-    private Transform _animStateSawProp;
-    private Renderer _animStateSawRenderer;
     private float _lastAppliedVisualYaw = float.NaN; // Stage 3: last applied visual yaw, for log-on-change.
     private float _lastAppliedVisualRoll = float.NaN; // Stage 3b: last applied visual roll, for log-on-change.
     private bool _lungeActive;                  // Stage 2: a lunging basic attack is in progress.
@@ -450,10 +405,11 @@ public abstract partial class BundyAIBase : EnemyAI
     private float _lungeLayerWeight;            // Stage 2: current (lerped) lower-body override weight.
     private float _moveX;                        // Stage 4: smoothed local-space right velocity (MoveX).
     private float _moveY;                        // Stage 4: smoothed local-space forward velocity (MoveY).
-    private Vector2 _moveDir = new Vector2(0f, 1f); // Stage 4: smoothed UNIT travel heading (rides the blend ring).
     private float _moveMag;                       // Stage 4: smoothed travel magnitude (radius into the blend ring).
-    private Vector3 _lastDirectionalPos;         // Stage 4: previous-frame position for actual-velocity measurement.
-    private bool _hasLastDirectionalPos;
+    private BundyPlanarVelocitySmoother _directionalVelocitySmoother;
+    private Vector3 _smoothedDirectionalVelocity;
+    private int _lastDirectionalSampleFrame = -1;
+    private BundyPlanarSpeedSmoother _planarSpeedSmoother;
     private Vector2 _lastNonZeroDirectionalBlend;
     private bool _hasLastNonZeroDirectionalBlend;
     private float _observedStationarySince = -1f;
@@ -466,14 +422,10 @@ public abstract partial class BundyAIBase : EnemyAI
     private const string LungeLowerBodyLayer = "LungeLowerBody"; // must match BundyAssetBuilder layer name.
     private bool _finisherLungeActive;          // Stage 2 Part B: running in for a finisher (full-body run, no swing).
     private float _finisherLungeUntil;          // Stage 2 Part B: finisher-lunge timeout.
-    private const float FinisherLungeTimeoutSeconds = 2.25f;
     private Vector3 _lungeTargetPoint;          // Player position captured at basic-lunge START (committed, no re-tracking).
     private Vector3 _lungeAttackDirection;      // Planar facing captured at lunge start; keeps attack root from yawing with NavMesh drift.
     private bool _hasLungeAttackDirection;
     private float _nextLungeFacingLogAt;
-    private float _nextLungeDriveLogAt;         // Job 2a: throttle for the BundyLungeDrive diagnostic.
-    private float _lastLungeTimedSpeed = -1f;   // R1: speed the swing clock asked for, last lunge frame.
-    private float _lastLungeStoppableSpeed = -1f; // R1: speed still brakeable inside the remaining gap.
     private float _lastLateralManeuverAt = -999f; // R2: last frame a circle/backstep drove the agent.
     private bool _nextCombatCircleLeft;          // B2: alternates circle side per commit (deterministic variation).
     private bool LungeAimActive => _lungeActive; // any committed lunge (basic OR finisher) holds its aim, no re-tracking.
@@ -485,6 +437,9 @@ public abstract partial class BundyAIBase : EnemyAI
     // #318: minimum gap between two accepted slams from the SAME spike trap. Comfortably longer than
     // one slam-and-retract cycle, so the per-physics-frame OnTriggerStay storm collapses to one hit.
     private const float SpikeTrapSlamDedupSeconds = 1.5f;
+    // Minimum gap between two kills turned into knockdowns: the host runs KillEnemy twice for one
+    // owner-side kill, and a hazard can call it every frame.
+    private const float ConvertedKillDedupSeconds = 1.5f;
     private const string RuntimeBodyHitboxName = "BundyBodyHitbox";
     private const int EnemyHitboxLayer = 19;
     private const float RuntimeBodyHitboxRadius = 0.58f;
@@ -499,9 +454,9 @@ public abstract partial class BundyAIBase : EnemyAI
     private float _staggerBar = float.NaN;
     private float _lastStaggerBarDamageAt = float.NegativeInfinity;
     private bool _sprintArrivalAttackActive;   // #288/#208: this swing was converted from a sprint arrival.
-    // #288: the reaction-suppression mirror. _actionKind / _activeBasicVictimPaired /
-    // _sprintArrivalAttackActive are OWNER-ONLY (written behind IsOwner gates, permanently
-    // None/false on remotes), but hit reactions are dispatched on EVERY client — so a guard reading
+    // #288: the reaction-suppression mirror. _actionKind / _sprintArrivalAttackActive are
+    // OWNER-ONLY (written behind IsOwner gates, permanently None/false on remotes), but hit
+    // reactions are dispatched on EVERY client — so a guard reading
     // them directly suppresses on the owner and nowhere else. The owner republishes this mask
     // whenever it changes and the server fans it out; every client's guards read the mirror.
     private ReactionSuppression _reactionSuppression;
@@ -517,6 +472,12 @@ public abstract partial class BundyAIBase : EnemyAI
     private float _staggerKnockdownStartedAt;
     private bool _staggerAnimatorSlowdownActive;
     private bool _staggerAgentStopApplied;
+    // Every peer that received the rig's zap: the one mark that lets a kill through (KillEnemy).
+    private bool _rigCaptured;
+    // Server: when KillEnemy last turned a kill into a knockdown.
+    private float _lastConvertedKillAt = float.NegativeInfinity;
+    // Owner: a stun the server accepted is holding the stagger action (MaintainStunHold).
+    private bool _stunHoldActive;
     private static readonly int StaggerLargeStateHash = Animator.StringToHash("Stagger_Large");
     private static readonly int StaggerLargeFromBehindStateHash = Animator.StringToHash("Stagger_LargeFromBehind");
     private bool _hasActedOnce;                          // taunt after the FIRST attack (once per life).
@@ -524,8 +485,6 @@ public abstract partial class BundyAIBase : EnemyAI
     private bool _warnedMissingAgent;
     private bool _warnedAgentNotOnNavMesh;
     private bool _warnedMissingAnimator;
-    private bool _loggedRuntimeDiagnostics;
-    private float _dirLocoLogNextAt; // throttle: directional locomotion instrumentation.
     private AudioSource _footstepAudioSource;
 
     private PursuitMode _pursuitMode = PursuitMode.PrimaryStalk;
@@ -636,6 +595,7 @@ public abstract partial class BundyAIBase : EnemyAI
     private Vector3 _batterySabotageDestination;
     private bool _batterySiegeSwingPoseActive;
     private int _lastBatterySiegeSwingAttackIndex = -1;
+    private float _pendingBatterySiegeWallImpactAt = BundyGameplayPolishPolicy.BatterySiegeImpactIdle;
     // Job 3a state.
     private bool _shipSiegeFallbackActive;
     private float _shipSiegeFallbackLastTickAt = float.NegativeInfinity;
@@ -678,7 +638,6 @@ public abstract partial class BundyAIBase : EnemyAI
     private bool _actionGrabResolved;
     private bool _actionImpactResolved;
     private bool _actionRecoverResolved;
-    private float _actionGrabFallbackAt;
     private float _actionImpactFallbackAt;
     private float _actionRecoverFallbackAt;
     private float _actionStartedAt;
@@ -711,10 +670,10 @@ public abstract partial class BundyAIBase : EnemyAI
     private float _loopSwellUntil;
     private float _loopSwellCurrent;
     private bool _audioMixerRoutingApplied;
-    private float _nextAudioMixerRoutingAttemptAt;
-    private int _audioMixerRoutingAttempts;
+    // Whether the mixer group came from a vanilla enemy's voice, and when to look for one next.
+    private bool _audioMixerTemplateResolved;
+    private float _nextAudioMixerUpgradeAt;
     private UnityEngine.Audio.AudioMixerGroup _resolvedAudioMixerGroup;
-    private AudioClip _vanillaVoiceTestClip;
     private float _loopWobbleSeed;
     private OccludeAudio _voiceOcclude;
     private OccludeAudio _sfxOcclude;
@@ -723,31 +682,19 @@ public abstract partial class BundyAIBase : EnemyAI
     private AudioSource _movementLoopNearAudioSource;      // C2.3 short-range blade-tip loop layer
     private Vector3 _nearLoopLocalOffset;                  // blade-tip offset in chainsaw-prop local space
     private OccludeAudio _contactOcclude;                  // #187 blade contact emitter occlusion
-    // #212: footsteps were the ONE Bundy source routed without an OccludeAudio, so they had neither
-    // the occlusion low-pass nor the reverb send nor any air absorption — excluded from the whole
-    // distance-realism model every other Bundy sound gets.
-    private OccludeAudio _footstepOcclude;
-    private bool _loggedFootstepSurfaceMapping;            // #209 one-shot surface -> pool dump
     private AudioSource _chainsawContactAudioSource;       // #187 blade contact one-shot emitter
     private Vector3 _chainsawContactLocalOffset;           // its blade offset in chainsaw-prop local space
-    private float _pursuitStallBestDistance = float.PositiveInfinity;   // #496 best of the CURRENT bucket
-    private float _pursuitStallPreviousBestDistance = float.PositiveInfinity; // #496 best of the previous bucket
-    private float _pursuitStallBucketStartedAt = float.NegativeInfinity;
-    private float _pursuitStallTrendDistance = float.PositiveInfinity;  // #496 slow-closing trend anchor
-    private float _pursuitStallTrendAt = float.NegativeInfinity;
-    private float _pursuitStallBestAt = float.NegativeInfinity;
-    private float _nextPursuitStallReportAt;
     private float _nextAirAbsorptionResolveAt;
     private float _nextAudioOcclusionCheckAt;
     private bool _audioPathOccluded;
     private AudioReverbFilter _voiceReverb;                 // owned by OccludeAudio; re-written in LateUpdate
-    private BundyAudioLateTick _audioLateTick;              // the LateUpdate slot the reverb needs
+    private BundyAudioLateTick _audioLateTick;              // the LateUpdate slot the voice reverb and layer filters need
     private float _bladeProximity01;                        // smoothed blade-to-listener proximity, 0-1
-    // One base-layer clip sample per frame, shared by the synthetic footstep driver and the
-    // taunt-aware loop modulation — both run on every client and both used to fetch it separately.
+    // One base-layer clip sample per frame (name and length), shared by every per-frame reader of the
+    // current base-layer clip.
     private int _baseLayerClipFrame = -1;
     private string _baseLayerClipName = string.Empty;
-    private float _baseLayerClipFraction;
+    private float _baseLayerClipLength;
     private Transform _leftFootBone;
     private Transform _rightFootBone;
     private Animator _footBoneSearchAnimator;
@@ -759,16 +706,10 @@ public abstract partial class BundyAIBase : EnemyAI
     private float _tauntLoopStompBlipAt = float.NegativeInfinity;
     private float _currentSawAudioMaxDistance;
     private float _nextAudioRangeEscalationUpdateAt;
-    private Coroutine _chainsawWallStuckPauseRoutine;
     private float _nextWallImpactSuppressedLogAt;
-    private bool _attackVisualExitArmed;
-    private bool _attackVisualExitApplied;
-    private int _attackVisualReturnStateHash = BaseLayerIdleStateHash;
     private BundyChainsawBladeHitbox _chainsawBladeHitbox;
     private BundyChainsawPropSpin _chainsawPropSpin;
     private bool _chainsawBladeWindowActive;
-    private float _nextBladeAimDiagnosticAt;
-    private float _nextChainsawGripDriftDiagnosticAt;
     private Vector3 _lastMovementWallClampPosition;
     private bool _hasLastMovementWallClampPosition;
     private float _nextMovementWallClampLogAt;
@@ -780,39 +721,55 @@ public abstract partial class BundyAIBase : EnemyAI
     private int _activeAttackIndex = -1;
     private bool _activeAttackCountsAsGrab;
     private PlayerControllerB _activeBasicVictim;
-    private bool _activeBasicVictimPaired;
     private PlayerControllerB _activeFinisherVictim;
     private int _activeFinisherEntryIndex = -1;
     protected int _activeFinisherBodyIndex = -1;
     private bool _activeFinisherVictimPaired;
     private bool _finisherBloodVisualStarted;
     private bool _finisherBloodVisualPlayedLocal;
-    private float _finisherBloodFallbackAt = float.PositiveInfinity;
+    // #1702 S11 D1: the owner's finisher action milestones, offsets from one server-clock start.
+    private BundyFinisherTimeline _finisherTimeline;
+    // #1702 S11 D3: the server's record of the current paired finisher. Server-written, read by
+    // every client, so a late joiner or a client that missed an RPC reconciles to it.
+    private readonly NetworkVariable<BundyFinisherSnapshot> _finisherSnapshot =
+        new NetworkVariable<BundyFinisherSnapshot>(
+            default,
+            NetworkVariableReadPermission.Everyone,
+            NetworkVariableWritePermission.Server);
+    // A14-F3 / A11-F5: replicate host-only stagger and gait settings so remote clients simulate
+    // identical poise thresholds and locomotion cadence.
+    private readonly NetworkVariable<BundySyncedHostConfig> _syncedHostConfig =
+        new NetworkVariable<BundySyncedHostConfig>(
+            default,
+            NetworkVariableReadPermission.Everyone,
+            NetworkVariableWritePermission.Server);
+    // The server's portal sequence (BundyAIBase.Portal.cs): server-written, read by every client.
+    private readonly NetworkVariable<BundyPortalSnapshot> _portalSnapshot =
+        new NetworkVariable<BundyPortalSnapshot>(
+            default,
+            NetworkVariableReadPermission.Everyone,
+            NetworkVariableWritePermission.Server);
+    private bool _finisherSnapshotSubscribed;
+    // Server: the last generation issued. Monotonic per Bundy instance, never reused.
+    private uint _finisherGenerationCounter;
+    // Every peer: which finisher generations this client has applied (RPCs, snapshot, reconcile).
+    private readonly BundyFinisherGenerationGate _finisherGate = new BundyFinisherGenerationGate();
+    // Every peer: the finisher this client is presenting (lock, camera, cut, attacker), its
+    // snapshot and timeline; and a snapshot waiting for the victim to exist here (late join).
+    private bool _finisherLocalPresentationActive;
+    private BundyFinisherSnapshot _finisherLocalSnapshot;
+    private BundyFinisherTimeline _finisherLocalTimeline;
+    private bool _finisherReconcilePending;
+    // D2: this client's one attacker writer for the presented finisher, sampled until the kill.
+    private BundyFinisherPlaybackSync _finisherAttackerSampler;
+    private double _finisherAttackerSampleUntil = double.NegativeInfinity;
     private bool _pairedActionRootLockActive;
     private Vector3 _pairedActionRootPosition;
     private Quaternion _pairedActionRootRotation = Quaternion.identity;
     private string _activePairedActionId;
     private bool _activeChainsawFinisherUsesInteractions;
-    // #321 (B3): per-client, not networked. True when THIS client's TryStartInteraction failed and
-    // the legacy victim playable took over, while the rest of the lobby may still be on the
-    // Interactions path. Kept separate from _activeChainsawFinisherUsesInteractions so a host-side
-    // fallback cannot reroute the lobby-wide release.
-    private bool _chainsawFinisherVictimFallbackLocal;
-    private float _nextPairedRootCorrectionLogAt;
-    private float _nextPairedSyncDebugAt;
-    private int _pairedSyncDebugTick;
-    private bool _pairedVisualLocalPositionSaved;
-    private Vector3 _pairedVisualSavedLocalPosition;
-    private float _pairedPresentationLiftY;
-    private float _nextPairedPresentationLogAt;
         private float _nextMovementRecoveryLogAt;
         private float _nextAttackGateDiagnosticAt;
-        private float _nextFacingProbeAt;
-        private float _nextFacingProbeClientAt;
-    private float _nextMovementContextAllowedAt;
-    private float _nextBlockedTargetTauntAt;
-    private float _nextBlockedTargetHideAt;
-    private float _nextBlockedTargetLogAt;
     private PlayerControllerB _blockedPursuitTarget;
     private float _blockedPursuitStartedAt;
     private Vector3 _lastMovementProgressPosition;
@@ -843,64 +800,31 @@ public abstract partial class BundyAIBase : EnemyAI
     private float _nextMaskedReactionAt;
     private BundyLipsync _lipsyncForVocals;
     private float _nextFootstepAudioAt;
-    private float _nextFootstepAnimEventLogAt;
-    // Synthetic footstep timing: the baked locomotion clips (R40 rebake chain, ship v02) lost
-    // their OnFootstep AnimationEvents; these are the authored event times from
-    // SourcePackCHN Chainsaw_WalkForward (0.12/0.70/1.28 of 1.3333s) and Chainsaw_RunForward
-    // (0.08/0.42/0.76 of 0.8333s) as cycle fractions, fired from animator playback instead.
-    private static readonly float[] WalkFootstepCycleFractions = { 0.090f, 0.525f, 0.960f };
-    private static readonly float[] RunFootstepCycleFractions = { 0.096f, 0.504f, 0.912f };
-    // Issue #213. The sprint had NO table and therefore no footsteps at all — UpdateSyntheticFootsteps
-    // matches WalkForward/RunForward/Taunt by clip name and early-returns on everything else, so a
-    // sprinting Bundy was silent-footed rather than mistimed.
-    //
-    // Derived from the clip's own authoring rather than captured or eyeballed. In
-    // author_bundy_sprint_set.py, `stride_phase` defines phase 0 as THAT FOOT'S contact with the left
-    // leading and the right half a cycle behind, so on a 20-frame cycle the contacts are frames 0 and
-    // 10 — normalized 0.000 and 0.500. They are nudged 0.02 later because the crossing test in
-    // UpdateSyntheticFootsteps is `f > prev`, which can never fire on exactly 0. At the loop's 0.667 s
-    // that nudge is 13 ms of lateness, well under the ~30 ms an ear resolves against a visual.
-    private static readonly float[] SprintLoopFootstepCycleFractions = { 0.020f, 0.520f };
-    // The intro's contacts are NOT evenly spaced: its phase clock advances as sqrt(v) over a linear
-    // speed ramp, so the two steps are not half a clip apart. Computed by replaying the authoring's
-    // own speed_ramp/stride_length/phase_clock: the left foot's contact is frame 0 (a standing pose at
-    // 0 m/s — no impact to sound), the right foot plants at frame 18.736 of 29 = 0.646 normalized,
-    // 0.625 s in and already doing 5.01 m/s, and the left's next contact IS the end of the intro,
-    // which is the loop's own frame-0 plant and fires 13 ms into the first lap instead.
-    private static readonly float[] SprintIntroFootstepCycleFractions = { 0.646f };
-    private int _syntheticFootstepCycleKind;
-    private float _syntheticFootstepLastFrac = -1f;
-    // Single-vocal channel state: only one voiceline may play at a time on the voice source.
-    private int _vocalChannelPriority;
+    // #1746 SP4: the controller EnsureLocomotionFootstepEvents last walked for this spawn (the clip ids
+    // it touched are process-wide), the vanilla movementAudio copy latch, and the two once-per-spawn
+    // playtest lines.
+    private RuntimeAnimatorController _footstepEventsController;
+    private bool _footstepVanillaProfileApplied;
+    private bool _loggedFootstepProfileMatch;
+    private bool _loggedFirstLocalFootstep;
+    // Single-vocal channel state on this peer: only one voiceline may play at a time on the voice source.
+    private BundyAudioCue _vocalChannelCue;
     private float _vocalChannelEndsAt;
     private bool _audioAnchorsApplied;
     private readonly int[] _lastVocalClipIndex = CreateUnsetIndexArray();
-    private int _lastFootstepClipIndex = -1;
-    private int _suppressedFootstepAnimEventLogs;
+    private int _lastFootstepClipIndex; // vanilla's previousFootstepClip, which also starts at 0
     private AudioSource _movementLoopAudioSource;
     private bool _movementLoopAudioRequested;
     private float _movementLoopAudioReadyUntil = float.NegativeInfinity;
-    private readonly float[] _nextAudioCueAllowedAt = new float[Enum.GetValues(typeof(BundyAudioCue)).Length];
+    private readonly float[] _nextAudioCueAllowedAt = new float[AudioCueSlotCount];
     private float _nextTurnClipAllowedAt;
-    private bool _loggedTurnSuppressThisFrame;
     private float _locomotionIntentHoldUntil;
     private bool _turnClipRootLockActive;
     private float _turnClipRootLockStartedAt;
     private float _turnClipRootLockUntil;
-    private int _turnClipRootLockIndex = -1;
     private Quaternion _turnClipRootStartRotation = Quaternion.identity;
     private Quaternion _turnClipRootTargetRotation = Quaternion.identity;
     private CombatBehavior _currentCombatBehavior = CombatBehavior.DirectChase;
-
-    // [BundyAttackSeam] R39 §6 sampler (#87): event-driven seam telemetry around attack start,
-    // visual/authored exit, and action cleanup. Read in Update, so poses are the previous frame's
-    // fully evaluated (rendered) result — same convention as FormatSkeletonTruth.
-    private Transform _attackSeamPelvis;
-    private bool _attackSeamPelvisResolved;
-    private float _attackSeamTailLogUntil;
-    private bool _attackSeamPreExitActiveLastFrame;
-    private string _attackSeamLastFacingWriter = "<none>";
-    private int _attackSeamLastFacingWriterFrame = -1;
     private CombatBehavior _lastCombatBehavior = CombatBehavior.DirectChase;
     private float _nextCombatBehaviorChangeAt;
     private int _consecutiveAttackMisses;
@@ -930,10 +854,7 @@ public abstract partial class BundyAIBase : EnemyAI
     private bool _boundarySmartLinkCacheOutside;
     private Vector3 _boundarySmartLinkCacheDestination;
     private float _boundarySmartLinkCacheUntil;
-    [SerializeField] private bool _rigLabMode;
-
     protected virtual string VariantName => "Bundy";
-    protected bool IsRigLabMode => _rigLabMode;
     protected virtual float WalkSpeed => 3.5f;
     protected virtual float RunSpeed => 5f;
     // Issue #205: the overhead sprint's ground speed. Base variants have no sprint clip set, so this
@@ -941,24 +862,20 @@ public abstract partial class BundyAIBase : EnemyAI
     protected virtual float SprintSpeed => RunSpeed;
     protected virtual bool UsesOverheadSprint => false;
     protected virtual int BasicAttackDamage => 30;
-    protected virtual float FinisherChance => 0.5f;
     protected virtual int FinisherBodyCount => 1;
     protected virtual bool UsesPullStart => false;
     protected virtual bool BasicActionsEnabled => true;
     protected virtual bool FinishersEnabled => false;
-    protected virtual bool RequireHalfHealthForFinisher => true;
     protected virtual bool UsesForcedCriticalFinisherGate => false;
     protected virtual BundyAudioCue BasicAttackDamageAudioCue => BundyAudioCue.Punch;
     protected virtual float BasicAttackDamageAudioVolume => PunchAudioVolume;
-    protected virtual BundyAudioCue FootstepAudioCue => BundyAudioCue.Footstep;
     protected virtual BundyAudioCue? FinisherDamageAudioCue => null;
     protected virtual BundyAudioCue? PullStartAudioCue => null;
     protected virtual BundyAudioCue? MovementLoopAudioCue => null;
     // C2.1 (2026-07-30): the loop base volume is config-backed at 0.65, NOT ChainsawAudioVolume (1.0).
     // At 1.0 the Clamp01 in UpdateMovementLoopAudioModulation ate every positive boost, so the speed
     // boost and attack swell had never once been audible. One-shots keep the 1.0 constant.
-    protected virtual float MovementLoopAudioVolume =>
-        Mathf.Clamp01(BundyPlugin.ModConfig?.ChainsawLoopBaseVolume?.Value ?? 0.65f);
+    protected virtual float MovementLoopAudioVolume => _cachedConfig.MovementLoopAudioVolume;
     protected virtual bool KeepMovementLoopAudioUntilBasicAttackImpact => false;
     protected virtual bool UsesFiniteMovementLoopAudioWindow => false;
     // True when the movement-loop clip is a seamless loop segment (engine idle) rather than a
@@ -1034,7 +951,6 @@ public abstract partial class BundyAIBase : EnemyAI
         Mathf.Max(MaxPhysicalBasicAttackRootReach, GetBasicAttackStartRange(BasicAttackRange) + BasicAttackContactRadius + 1.0f);
     protected virtual float AttackActiveLeadSeconds => 0.08f;
     protected virtual float AttackActiveTrailSeconds => 0.12f;
-    protected virtual bool UsesBasicAttackVisualExit => false;
     protected virtual float BasicAttackVisualExitBlendSeconds => 0.05f;
     // R39 A2: turn rate applied on the lunge-commit frame. +inf = legacy same-frame snap to the
     // committed direction; MaintainCommittedLungeFacing keeps turning at ManualActionTurnSpeedDegrees
@@ -1068,10 +984,6 @@ public abstract partial class BundyAIBase : EnemyAI
     // divergent body cants, blending between them wobbles the visible facing as the nav heading
     // wiggles; the AI root already rotates toward travel, so the variants add only cant noise.
     protected virtual bool LockDirectionalLocomotionToForward => false;
-    // How fast the smoothed travel HEADING rotates toward the real one (deg/s). The heading is smoothed
-    // angularly so a direction reversal sweeps AROUND the blend ring instead of cutting through the Idle
-    // clip at the centre — that center-transit was why he "moved with no animation" on every turn.
-    protected virtual float DirectionalTurnResponseDegrees => 540f;
     // Below this planar speed he is treated as stopped (blend eases back to Idle). Above it he is "moving"
     // and the blend magnitude is floored to DirectionalMinMoveRadius so a directional clip always dominates.
     protected virtual float DirectionalMoveDeadband => 0.12f;
@@ -1085,21 +997,16 @@ public abstract partial class BundyAIBase : EnemyAI
     // supplies the actual animation triggers.
     protected virtual bool StaggersEnabled => false;
     protected virtual bool TauntsEnabled => false;
-    protected virtual bool BlockedTargetTauntsEnabled => TauntsEnabled;
-    protected virtual bool BlockedTargetHideEnabled => true;
-    protected virtual bool UsesBatterySabotageDiversion => true;
-    protected virtual bool UsesPerceptionAcquireRev => false;
     protected bool ShouldUseIdleChainsawLoop =>
+        !_isAfterlifePossessed &&
         _strangerTargetingActive &&
         _pursuitMode != PursuitMode.NonTargetInterrupt &&
         _strangerPerceptionState != StrangerPerceptionState.Hunt;
     protected virtual bool TryEnterShipSiege(PlayerControllerB target)
     {
-        BundyShipSystemsBridge.TryForceBatterySabotageTarget(this);
         return TryRunBatterySabotageRoute();
     }
     protected virtual void PlayStaggerAnimation(int staggerType) { }
-    protected bool IsNonTargetInterruptActive => _pursuitMode == PursuitMode.NonTargetInterrupt;
 
     protected virtual void SetFinisherPropVisibilityLocal(int bodyIndex, bool visible)
     {
@@ -1109,15 +1016,90 @@ public abstract partial class BundyAIBase : EnemyAI
     {
     }
 
-    private float RunThreshold => BundyPlugin.ModConfig?.RunThreshold?.Value ?? 5f;
-    private bool FarSprintEnabled => BundyPlugin.ModConfig?.FarSprintEnabled?.Value ?? true;
+    // #1702 S12: the config keys read every frame (stagger regen, gait, air absorption, loop
+    // modulation, motion state, facing, the movement watchdog) come from this snapshot
+    // instead of a ModConfig?.X?.Value chain per read. RefreshCachedConfigIfChanged re-reads it at the
+    // top of Start and Update, and only when BundyConfig.Version moved (a SettingChanged or reload of
+    // the bound ConfigFile) or ModConfig itself was replaced, so live tuning through a config editor
+    // lands on the next frame. A key belongs here only when nothing writes it at runtime except that
+    // ConfigFile: a FixedSetting written in code (BundyDebugApi's sprint, drop-trigger, IK and tint
+    // keys) never bumps Version and must stay a live read.
+    private struct CachedConfigSnapshot
+    {
+        internal float RunThreshold;
+        internal bool FarSprintEnabled;
+        internal float StopDistance;
+        internal float BasicAttackRange;
+        internal float StaggerBarMax;
+        internal float StaggerBarRegenDelaySeconds;
+        internal float StaggerBarRegenPerSecond;
+        internal bool StaggerMovementLockEnabled;
+        internal bool ContactSwellOverridesSpeechDuck;
+        internal bool BladeProximityModulationEnabled;
+        internal float BladeProximityNearGain;
+        internal float MovementLoopAudioVolume;
+        internal bool DistanceAirAbsorptionEnabled;
+        internal bool RangeExtensionEnabled;
+        internal float ContactMaxDistance;
+        internal float NearFieldMaxDistance;
+        internal float VoiceMaxDistance;
+
+        // The same defaults and clamps the live properties applied, so a null config caches exactly
+        // what those properties returned without one.
+        internal static CachedConfigSnapshot Read(BundyConfig config)
+        {
+            bool rangeExtension = config?.BundyAudioRangeExtension?.Value ?? true;
+            return new CachedConfigSnapshot
+            {
+                RunThreshold = config?.RunThreshold?.Value ?? 5f,
+                FarSprintEnabled = config?.FarSprintEnabled?.Value ?? true,
+                StopDistance = config?.StopDistance?.Value ?? 1.75f,
+                BasicAttackRange = config?.BasicAttackRange?.Value ?? 2.25f,
+                StaggerBarMax = Mathf.Max(1f, config?.StaggerBarMax?.Value ?? 100f),
+                StaggerBarRegenDelaySeconds = config?.StaggerBarRegenDelaySeconds?.Value ?? 4f,
+                StaggerBarRegenPerSecond = config?.StaggerBarRegenPerSecond?.Value ?? 5f,
+                StaggerMovementLockEnabled = config?.StaggerMovementLock?.Value ?? true,
+                ContactSwellOverridesSpeechDuck = config?.ChainsawContactOverridesSpeechDuck?.Value ?? true,
+                BladeProximityModulationEnabled = config?.ChainsawBladeProximityModulation?.Value ?? true,
+                BladeProximityNearGain = Mathf.Clamp(config?.ChainsawBladeProximityNearGain?.Value ?? 0.45f, 0f, 1.5f),
+                MovementLoopAudioVolume = Mathf.Clamp01(config?.ChainsawLoopBaseVolume?.Value ?? 0.65f),
+                DistanceAirAbsorptionEnabled = config?.BundyDistanceAirAbsorption?.Value ?? true,
+                RangeExtensionEnabled = rangeExtension,
+                ContactMaxDistance = Mathf.Clamp(config?.ChainsawContactMaxDistance?.Value ?? 30f, 12f, 60f),
+                NearFieldMaxDistance = Mathf.Clamp(config?.ChainsawNearFieldMaxDistance?.Value ?? 7f, 4f, 12f),
+                VoiceMaxDistance = Mathf.Clamp(config?.BundyVoiceMaxDistance?.Value ?? 40f, 20f, 60f),
+            };
+        }
+    }
+
+    // Seeded by the type initializer, so a read before the first refresh (Start's audio routing, a
+    // ClientRpc that lands on the spawn frame) gets configured values rather than zeros. Static because
+    // ModConfig is: one refresh per edit serves every live Bundy. Version -1 forces the first refresh.
+    private static CachedConfigSnapshot _cachedConfig = CachedConfigSnapshot.Read(BundyPlugin.ModConfig);
+    private static BundyConfig _cachedConfigSource;
+    private static int _cachedConfigVersion = -1;
+
+    private static void RefreshCachedConfigIfChanged()
+    {
+        BundyConfig config = BundyPlugin.ModConfig;
+        int version = config?.Version ?? 0;
+        if (ReferenceEquals(config, _cachedConfigSource) && version == _cachedConfigVersion)
+            return;
+
+        _cachedConfig = CachedConfigSnapshot.Read(config);
+        _cachedConfigSource = config;
+        _cachedConfigVersion = version;
+    }
+
+    private float RunThreshold => _cachedConfig.RunThreshold;
+    private bool FarSprintEnabled => _cachedConfig.FarSprintEnabled;
     private float FarSprintMinDistanceMeters => BundyPlugin.ModConfig?.FarSprintMinDistanceMeters?.Value ?? 60f;
     private bool TeleporterRevealEnabled => BundyPlugin.ModConfig?.TeleporterRevealEnabled?.Value ?? true;
     private bool ShipSiegeFallbackEnabled => BundyPlugin.ModConfig?.ShipSiegeFallbackEnabled?.Value ?? true;
     private float ShipSiegeProwlRadiusMeters => BundyPlugin.ModConfig?.ShipSiegeProwlRadiusMeters?.Value ?? 3.5f;
     private float ShipSiegePoundIntervalSeconds => BundyPlugin.ModConfig?.ShipSiegePoundIntervalSeconds?.Value ?? 3.5f;
-    private float StopDistance => BundyPlugin.ModConfig?.StopDistance?.Value ?? 1.75f;
-    private float BasicAttackRange => BundyPlugin.ModConfig?.BasicAttackRange?.Value ?? 2.25f;
+    private float StopDistance => _cachedConfig.StopDistance;
+    private float BasicAttackRange => _cachedConfig.BasicAttackRange;
     private float FinisherAttackRange => BundyPlugin.ModConfig?.FinisherAttackRange?.Value ?? 2.75f;
     private float AttackCooldown => BundyPlugin.ModConfig?.AttackCooldown?.Value ?? 2f;
     // R2 interim: keep combat maneuvers and the attack lunge out of the same beat. Config-backed so it
@@ -1168,9 +1150,14 @@ public abstract partial class BundyAIBase : EnemyAI
     private float StrangerEscalationDurationSeconds => BundyPlugin.ModConfig?.StrangerEscalationDurationSeconds?.Value ?? 300f;
     private float EscalatedStrangerPingIntervalSeconds => BundyPlugin.ModConfig?.EscalatedStrangerPingIntervalSeconds?.Value ?? 3.5f;
     private float EscalatedPingPositionNoiseMeters => BundyPlugin.ModConfig?.EscalatedPingPositionNoiseMeters?.Value ?? 4f;
-    // #288 stagger bar.
-    private float StaggerBarMax => Mathf.Max(1f, BundyPlugin.ModConfig?.StaggerBarMax?.Value ?? 100f);
-    private float StaggerBarDamagePerForce => BundyPlugin.ModConfig?.StaggerBarDamagePerForce?.Value ?? 5f;
+    // #288 stagger bar (A14-F3: prefer host-synced values on non-server peers).
+    private bool UseSyncedHostConfig => !IsServer && _syncedHostConfig.Value.HasSynced;
+    private float StaggerBarMax => UseSyncedHostConfig
+        ? Mathf.Max(1f, _syncedHostConfig.Value.StaggerBarMax)
+        : _cachedConfig.StaggerBarMax;
+    private float StaggerBarDamagePerForce => UseSyncedHostConfig
+        ? _syncedHostConfig.Value.StaggerBarDamagePerForce
+        : (BundyPlugin.ModConfig?.StaggerBarDamagePerForce?.Value ?? 5f);
     private float StaggerBarDamageMin => BundyPlugin.ModConfig?.StaggerBarDamageMin?.Value ?? 4f;
     // The two bounds are independent config entries, so a profile can legally set min > max —
     // Mathf.Clamp(value, min, max) with min > max silently returns max, which would pin EVERY hit to
@@ -1178,16 +1165,59 @@ public abstract partial class BundyAIBase : EnemyAI
     private float StaggerBarDamageMax =>
         Mathf.Max(StaggerBarDamageMin, BundyPlugin.ModConfig?.StaggerBarDamageMax?.Value ?? 25f);
     private float StaggerBarStunThreshold =>
-        StaggerBarMax * Mathf.Clamp01((BundyPlugin.ModConfig?.StaggerBarStunThresholdPercent?.Value ?? 50f) / 100f);
-    private float StaggerBarRegenDelaySeconds => BundyPlugin.ModConfig?.StaggerBarRegenDelaySeconds?.Value ?? 4f;
-    private float StaggerBarRegenPerSecond => BundyPlugin.ModConfig?.StaggerBarRegenPerSecond?.Value ?? 5f;
+        StaggerBarMax * Mathf.Clamp01((UseSyncedHostConfig
+            ? _syncedHostConfig.Value.StaggerBarStunThresholdPercent
+            : (BundyPlugin.ModConfig?.StaggerBarStunThresholdPercent?.Value ?? 50f)) / 100f);
+    protected bool TryGetSyncedHostGait(out float walkSpeed, out float runSpeed, out float sprintSpeed)
+    {
+        if (UseSyncedHostConfig)
+        {
+            BundySyncedHostConfig synced = _syncedHostConfig.Value;
+            walkSpeed = synced.WalkSpeed;
+            runSpeed = synced.RunSpeed;
+            sprintSpeed = synced.SprintSpeed;
+            return true;
+        }
+
+        walkSpeed = 0f;
+        runSpeed = 0f;
+        sprintSpeed = 0f;
+        return false;
+    }
+
+    private int _lastPublishedHostConfigVersion = -1;
+
+    private void PublishHostConfigServer()
+    {
+        if (!IsServer || !IsSpawned)
+            return;
+
+        _lastPublishedHostConfigVersion = _cachedConfigVersion;
+        BundyConfig config = BundyPlugin.ModConfig;
+        BundySyncedHostConfig next = new BundySyncedHostConfig
+        {
+            HasSynced = true,
+            StaggerBarMax = Mathf.Max(1f, config?.StaggerBarMax?.Value ?? 100f),
+            StaggerBarDamagePerForce = config?.StaggerBarDamagePerForce?.Value ?? 5f,
+            StaggerBarStunThresholdPercent = config?.StaggerBarStunThresholdPercent?.Value ?? 50f,
+            KnockdownImmunitySeconds = config?.KnockdownImmunitySeconds?.Value ?? 30f,
+            WalkSpeed = WalkSpeed,
+            RunSpeed = RunSpeed,
+            SprintSpeed = SprintSpeed,
+            AllowBossPossession = config?.AllowBossPossession?.Value ?? true,
+        };
+        if (!_syncedHostConfig.Value.Equals(next))
+            _syncedHostConfig.Value = next;
+    }
+    private float StaggerBarRegenDelaySeconds => _cachedConfig.StaggerBarRegenDelaySeconds;
+    private float StaggerBarRegenPerSecond => _cachedConfig.StaggerBarRegenPerSecond;
     private float StaggerBarStunDeviceCost => BundyPlugin.ModConfig?.StaggerBarStunDeviceCost?.Value ?? 30f;
     private float StaggerCooldownSeconds => BundyPlugin.ModConfig?.StaggerCooldownSeconds?.Value ?? 1.6f;
     private bool ProceduralFlinchEnabled => BundyPlugin.ModConfig?.ProceduralFlinchEnabled?.Value ?? true;
     private float ProceduralFlinchIntensityScale => BundyPlugin.ModConfig?.ProceduralFlinchIntensityScale?.Value ?? 1f;
     private float StaggerKnockdownImpactSlowdown => BundyPlugin.ModConfig?.StaggerKnockdownImpactSlowdown?.Value ?? 0.65f;
     private float StaggerKnockdownSlowdownStartFraction => BundyPlugin.ModConfig?.StaggerKnockdownSlowdownStartFraction?.Value ?? 0.5f;
-    private bool StaggerMovementLockEnabled => BundyPlugin.ModConfig?.StaggerMovementLock?.Value ?? true;
+    private bool StaggerMovementLockEnabled => _cachedConfig.StaggerMovementLockEnabled;
     private int SpikeTrapHitForce => Mathf.Max(0, BundyPlugin.ModConfig?.SpikeTrapHitForce?.Value ?? 5);
     // Job 5a: drop-down follow ("jump"). See BundyAIBase.DropJump.cs. Always on — the old
     // DropDownFollowEnabled toggle was retired when the drop became core pursuit behaviour; the
@@ -1210,19 +1240,6 @@ public abstract partial class BundyAIBase : EnemyAI
     private bool SprintIntroSpeedRampEnabled => BundyPlugin.ModConfig?.ChainsawSprintIntroSpeedRamp?.Value ?? true;
     private bool ForceSprintEnabled => BundyPlugin.ModConfig?.ChainsawForceSprint?.Value ?? false;
 
-    internal void ConfigureRigLabMode(bool enabled)
-    {
-        _rigLabMode = enabled;
-        if (enabled)
-            LogInfo("RigLab mode enabled: battery sabotage diversion disabled; turn-clip test path enabled by variant.");
-    }
-
-    internal int ActiveAttackIndexForDiagnostics => _activeAttackIndex;
-    internal string AttackPhaseForDiagnostics => _attackPhase.ToString();
-    internal float AttackElapsedForDiagnostics => _actionKind == ActionKind.Attack ? Time.time - _actionStartedAt : -1f;
-    internal float AttackActiveWindowRemainingForDiagnostics => _actionKind == ActionKind.Attack ? _attackActiveWindowEndAt - Time.time : 0f;
-    internal bool AttackLungeActiveForDiagnostics => _lungeActive;
-
     internal static EnemyBehaviourState[] CreateSafeBehaviourStates()
     {
         return new[]
@@ -1234,6 +1251,7 @@ public abstract partial class BundyAIBase : EnemyAI
 
     public override void Start()
     {
+        RefreshCachedConfigIfChanged(); // #1702 S12: before ConfigureAgent and the audio routing read it
         try
         {
             base.Start();
@@ -1247,10 +1265,14 @@ public abstract partial class BundyAIBase : EnemyAI
         {
             EnsureInstanceBehaviourStates();
             ResolveRuntimeReferences();
-            RunSkinMaterialDiagnosticsForInstance();
-            ApplyBodySkinTintForInstance();
-            BundyStrangerSack.ApplyToInstance(this);
-            LogRuntimeDiagnosticsOnce();
+            // Presentation first so the material pass skips hidden original-body renderers.
+            _presentation = BundyStrangerSack.ApplyToInstance(this);
+            EnsureSharedRendererProbeAnchor();
+            if (OriginalBodyVisible)
+            {
+                ApplyBodySkinTintForInstance();
+            }
+            ResetDirectionalLocomotionSmoothing();
             ConfigureAgent();
             ApplyVisualYawCorrection();
             SetLocalBehaviourState(BehaviourStateIdle);
@@ -1268,46 +1290,67 @@ public abstract partial class BundyAIBase : EnemyAI
         {
             LogError($"Start setup exception: {e}");
         }
+
+        // #1863 S2: once per process, on Contracted's host from the next frame, so the first finisher
+        // kill finds its code compiled.
+        BundyFinisherCodeWarm.Begin();
     }
 
     public override void EnableEnemyMesh(bool enable, bool overrideDoNotSet = false, bool tamperWithMeshes = false)
     {
         BundyStrangerEmployee.RefreshVisibilityCaches(this);
-        base.EnableEnemyMesh(enable, overrideDoNotSet, tamperWithMeshes);
+        // While the portal hides him every caller's request is held back and replayed on reveal.
+        _enemyMeshRequested = enable;
+        base.EnableEnemyMesh(enable && !_portalBodyHidden, overrideDoNotSet, tamperWithMeshes);
         // Vanilla may rebuild its renderer lists when tamperWithMeshes is requested.
         BundyStrangerEmployee.RefreshVisibilityCaches(this);
     }
 
+    private static BundyPerceptionActionKind ToPerceptionActionKind(ActionKind kind)
+    {
+        switch (kind)
+        {
+            case ActionKind.Attack:
+                return BundyPerceptionActionKind.Attack;
+            case ActionKind.Finisher:
+                return BundyPerceptionActionKind.Finisher;
+            case ActionKind.PullStart:
+                return BundyPerceptionActionKind.PullStart;
+            case ActionKind.Stagger:
+                return BundyPerceptionActionKind.Stagger;
+            case ActionKind.Emote:
+                return BundyPerceptionActionKind.Emote;
+            case ActionKind.DoorSaw:
+                return BundyPerceptionActionKind.DoorSaw;
+            default:
+                return BundyPerceptionActionKind.None;
+        }
+    }
+
     public override void Update()
     {
-        long updateTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
         try
         {
-        try
-        {
+            // #1702 S12: all clients, and before base.Update() — its DoAIInterval reads the cache too.
+            RefreshCachedConfigIfChanged();
+            if (IsServer && IsSpawned && _cachedConfigVersion != _lastPublishedHostConfigVersion)
+                PublishHostConfigServer();
             base.Update();
 
             UpdateForcedCriticalFinisherState();
 
-            long ensureAgentTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-            try
-            {
-                EnsureAgentOnNavMesh();
-            }
-            finally
-            {
-                BundyRuntimePerformanceDiagnostics.End(
-                    BundyRuntimeStep.EnsureAgentOnNavMesh,
-                    ensureAgentTimingStarted);
-            }
+            EnsureAgentOnNavMesh();
             ReportEscalationAudioSignal();
             if (isEnemyDead)
             {
+                CancelPendingBatterySiegeWallImpact();
                 // #323: the gore bed's fade/stop backstop and the engine muffle's release both live
                 // in this driver, and death returns before the main call site below. Without this a
                 // Bundy killed mid-finisher leaves a looping gore bed playing from his corpse and
                 // the muffle frozen at full depth.
                 UpdateFinisherGoreAudio();
+                StopAudioOnDeathLocal();
+                TearDownSawContactLocal();
                 RestoreStaggerAnimatorSpeed();
                 _staggerKnockdownActive = false;
                 // Death returns before UpdateStaggerImpactSlowdown's backstop can run, so the pin has to
@@ -1324,31 +1367,29 @@ public abstract partial class BundyAIBase : EnemyAI
                 return;
             }
 
-            // #300 instrumentation: everything from here to the end of Update was untimed, which is
-            // where the constant 21-27ms Tier-3 drip has to live if it is Bundy's at all. One residual
-            // bracket splits "Bundy's tail" from "vanilla base.Update()" in a single report window.
-            long updateTailTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-            try
-            {
             ResolveRuntimeReferences();
             ApplyVisualYawCorrection(); // Stage 3: live-tunable stance yaw, applied on all clients.
-            UpdateSyntheticFootsteps();
-            UpdateFootstepGaitRange(); // #213: all clients — each evaluates its own listener distance
+            // #1746 SP4: all clients. Walk/run/sprint steps are animation events; the taunt has none,
+            // so its stomps come from this foot-plant detector.
+            UpdateTauntStompFootsteps();
             UpdateMovementLoopAudioModulation(); // all clients, before the owner gate
             // #323: all clients, and BEFORE the air absorption that reads its muffle envelope.
             // Separate from UpdateMovementLoopAudioModulation on purpose — that method early-returns
             // when the engine loop is not playing, and a finisher still has to make the body sound
             // when the saw happens to be stalled or the loop emitter has not resolved yet.
             UpdateFinisherGoreAudio();
-            // #321/#322/#323: all clients. A release RPC that never arrives would otherwise leave a
-            // remote client's suppression, chute and muffle armed forever — no CompleteAction runs
-            // anywhere but the server.
-            UpdateFinisherLocalTeardownBackstop();
+            UpdateSawCutLoop(Time.deltaTime); // all clients, before the owner gate
+            UpdateSawFx(); // all clients: contact particles, chop marks, exhaust, glow
+            // #321/#322/#323, #1702 S11: all clients. Samples the attacker on the server clock,
+            // reconciles a snapshot that could not apply yet (late join), and ends the presentation
+            // when its timeline reaches recover (the action's own peer ends it through its completion).
+            UpdateFinisherLocalTimeline();
+            UpdatePortalLocal(); // all clients: the portal snapshot's apply, his outside state and the hidden body
+            UpgradeAudioMixerGroupFromTemplate(); // all clients
             UpdateAudioAirAbsorption(); // all clients, before the owner gate
             UpdateStaggerBarRegen();       // #288: all clients — the bar is simulated identically everywhere
             UpdateStaggerImpactSlowdown(); // all clients — each drives its own animator during staggers
-            if (DebugLogs)
-                LogFacingProbe("pre-owner-gate");
+            UpdatePendingBatterySiegeWallImpact(); // server-authoritative delayed wall impact on siege swings
             if (!IsOwner)
             {
                 MaintainPairedActionRootLock();
@@ -1364,11 +1405,19 @@ public abstract partial class BundyAIBase : EnemyAI
             MaintainReactionSuppressionMirror();
             UpdatePullStartCompletion(); // C4.3: before the fallback check so a retime lands same-frame
             UpdateChainAttack(); // #281: a due chain rep re-arms the fallbacks before they can resolve
+            MaintainStunHold(); // before the fallback check, so a live stun keeps the stagger action
             UpdateActionFallbacks();
+            UpdateSawContactServer();
             if (_actionKind == ActionKind.Stagger && StaggerMovementLockEnabled)
                 HoldAgentForStagger();
             MaintainPairedActionRootLock();
             MaintainPairedFinisherAlignment(); // #321, same frame as the root pin it reads
+            // The portal sequence owns his root and his tick while it runs, like the drop jump below.
+            if (UpdatePortalSequenceServer())
+            {
+                UpdateMovementLoopAudioState();
+                return;
+            }
             // Job 5a: while the drop-down arc is airborne it owns the root outright — facing, position,
             // the locomotion channels and the movement watchdog all belong to it for that window. Audio
             // and dialogue keep ticking so a 1s fall does not leave the chainsaw loop stuck.
@@ -1378,30 +1427,27 @@ public abstract partial class BundyAIBase : EnemyAI
                 UpdateMovementLoopAudioState();
                 return;
             }
+            if (UpdateActivePossessedJump())
+            {
+                UpdateDialoguePlayback();
+                UpdateMovementLoopAudioState();
+                return;
+            }
+            if (_isAfterlifePossessed)
+            {
+                UpdatePossessedOwnerFrame();
+                return;
+            }
             UpdateTrackedTargetMotion();
             UpdateActiveTurnClipRootSync();
             UpdateManualTargetFacing();
             CheckPursuitZeroRelease();
             UpdateStrangerSightRefresh(); // #307: owner-only, throttled LOS re-acquire in HUNT/TRACK
             ApplyMotionStateFromMovement();
-            UpdateSprintIntroTravelSample();
             UpdateLungeLayerWeight();
             UpdateAttackPhase();
-            UpdateBasicAttackVisualExit();
-            UpdateAttackSeamSampler();
             ClampMovementAgainstWorldGeometry();
-            LogTurnClipDiagnostics();
-            long recoveryTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-            try
-            {
-                RecoverMovementIfNeeded();
-            }
-            finally
-            {
-                BundyRuntimePerformanceDiagnostics.End(
-                    BundyRuntimeStep.RecoverMovement,
-                    recoveryTimingStarted);
-            }
+            RecoverMovementIfNeeded();
             // #300: a sliced reachable-point sweep must not depend on the caller that opened it asking
             // again -- the ship-siege caller backs off for seconds. Pump it here so it completes at
             // frame rate. The gate is "was the stuck-recovery sweep ATTEMPTED this frame", not "is a
@@ -1412,36 +1458,25 @@ public abstract partial class BundyAIBase : EnemyAI
             if (!StuckRecoveryAttemptedThisFrame)
                 AdvancePendingReachableNavPointSearch();
             UpdateDirectionalLocomotion();
-            LogThrottledAnimatorState();
-            if (DebugLogs)
-                LogFacingProbe("owner-after-movement");
             UpdateDialoguePlayback();
             UpdateMaskedReaction();
             UpdateMovementLoopAudioState();
-            }
-            finally
-            {
-                BundyRuntimePerformanceDiagnostics.End(
-                    BundyRuntimeStep.UpdateTail,
-                    updateTailTimingStarted);
-            }
         }
         catch (Exception e)
         {
             LogError($"Update exception: {e}");
         }
-        }
-        finally
-        {
-            BundyRuntimePerformanceDiagnostics.End(BundyRuntimeStep.Update, updateTimingStarted);
-        }
     }
+
+    // Owner: whether this AI interval found the forced-critical finisher window open; false on an interval that
+    // returns before checking it. The switch task reads it.
+    internal bool IsForcedCriticalFinisherWindowActive { get; private set; }
 
     public override void DoAIInterval()
     {
-        long intervalTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
         try
         {
+            IsForcedCriticalFinisherWindowActive = false;
             if (!IsOwner || isEnemyDead)
                 return;
 
@@ -1451,7 +1486,13 @@ public abstract partial class BundyAIBase : EnemyAI
             // this interval. base.DoAIInterval still runs (via RunBaseAIIntervalIfSafe) because its
             // SyncPositionToClients is what lets remote clients see the fall — inSpecialAnimation is
             // deliberately never set for exactly that reason.
-            if (IsDropJumpActive())
+            if (IsDropJumpActive() || _possessedJumpActive)
+            {
+                RunBaseAIIntervalIfSafe();
+                return;
+            }
+
+            if (PortalSequenceActive)
             {
                 RunBaseAIIntervalIfSafe();
                 return;
@@ -1461,6 +1502,12 @@ public abstract partial class BundyAIBase : EnemyAI
             {
                 StopMovement();
                 SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
+                RunBaseAIIntervalIfSafe();
+                return;
+            }
+
+            if (TryStartPendingPortalRelocation())
+            {
                 RunBaseAIIntervalIfSafe();
                 return;
             }
@@ -1476,7 +1523,7 @@ public abstract partial class BundyAIBase : EnemyAI
             }
 
             PlayerControllerB forcedCriticalFinisherTarget = null;
-            bool forcedCriticalFinisherWindowActive =
+            bool forcedCriticalFinisherWindowActive = IsForcedCriticalFinisherWindowActive =
                 UsesForcedCriticalFinisherGate &&
                 TryGetForcedCriticalFinisherTarget(out forcedCriticalFinisherTarget);
             if (!IsActionLocked() && forcedCriticalFinisherWindowActive)
@@ -1498,7 +1545,19 @@ public abstract partial class BundyAIBase : EnemyAI
             if (!IsActionLocked() &&
                 !forcedCriticalFinisherWindowActive &&
                 TryPlayPendingTaunt())
+            {
+                // #2210 D6: starting a taunt must not starve Stranger perception or leave movement
+                // drifting for an AI interval while he stares directly at his target.
+                if (BundyGameplayPolishPolicy.PerceptionTicksDuringAction(ToPerceptionActionKind(_actionKind)) &&
+                    TryPrepareStrangerSnapshotTarget())
+                {
+                    UpdateStrangerPerception();
+                }
+
+                MaintainActionMovement();
+                RunBaseAIIntervalIfSafe();
                 return;
+            }
 
             if (!forcedCriticalFinisherWindowActive && !TryPrepareStrangerSnapshotTarget())
             {
@@ -1508,22 +1567,18 @@ public abstract partial class BundyAIBase : EnemyAI
                 return;
             }
 
-            long perceptionTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-            try
+            UpdateStrangerPerception();
+            if (UpdateBoundaryEntryFailsafe() || TryPortalLostContactRelocation())
             {
-                UpdateStrangerPerception();
-                UpdateStrangerPursuitStallWatchdog();
-                UpdateBoundaryEntryFailsafe();
-                MaybeExpireStrangerShipSiegeFallback();
+                RunBaseAIIntervalIfSafe();
+                return;
             }
-            finally
-            {
-                BundyRuntimePerformanceDiagnostics.End(
-                    BundyRuntimeStep.Perception,
-                    perceptionTimingStarted);
-            }
+            MaybeExpireStrangerShipSiegeFallback();
 
-            if (!forcedCriticalFinisherWindowActive && TryRunBatterySabotageRoute())
+            // One route decision per interval. The closed-door fallback below runs only
+            // after this attempt declined, including when ShipSystems is absent.
+            if (!forcedCriticalFinisherWindowActive &&
+                (_strangerTargetingActive ? TryEnterShipSiege(_strangerTarget) : TryRunBatterySabotageRoute()))
                 return;
 
             if (!forcedCriticalFinisherWindowActive &&
@@ -1580,13 +1635,17 @@ public abstract partial class BundyAIBase : EnemyAI
             if (CanUseLiveHuntTarget(huntTarget) && TryBeginAttackOpportunity(huntTarget))
                 return;
 
-            if (!forcedCriticalFinisherWindowActive &&
-                CanUseLiveHuntTarget(huntTarget) &&
-                TryBeginMovementContext(huntTarget))
+            // The door saw's approach and the switch task walk him to a stand point and hold him there; the
+            // pursuit resolver would repath him off it.
+            if (!forcedCriticalFinisherWindowActive && _doorOpener != null
+                && (_doorOpener.IsApproachingDoorSaw || _doorOpener.IsWorkingSwitch))
+            {
+                RunBaseAIIntervalIfSafe();
                 return;
+            }
 
-            // Job 5a: last thing before the pursuit resolver. Deliberately after the attack and
-            // movement-context opportunities — a swing that is already available always beats a drop.
+            // Job 5a: last thing before the pursuit resolver. Deliberately after the attack
+            // opportunity — a swing that is already available always beats a drop.
             if (!forcedCriticalFinisherWindowActive && TryBeginDropDownFollow(huntTarget))
                 return;
 
@@ -1607,17 +1666,7 @@ public abstract partial class BundyAIBase : EnemyAI
                 return;
             }
 
-            long movementTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-            try
-            {
-                UpdateMovementDestination(huntTarget);
-            }
-            finally
-            {
-                BundyRuntimePerformanceDiagnostics.End(
-                    BundyRuntimeStep.MovementDestination,
-                    movementTimingStarted);
-            }
+            UpdateMovementDestination(huntTarget);
             UpdateDirectionalLocomotion();
             RunBaseAIIntervalIfSafe();
         }
@@ -1625,16 +1674,34 @@ public abstract partial class BundyAIBase : EnemyAI
         {
             LogError($"DoAIInterval exception: {e}");
         }
-        finally
+    }
+
+    public override void OnNetworkSpawn()
+    {
+        base.OnNetworkSpawn();
+        ResetDirectionalLocomotionSmoothing();
+        PublishHostConfigServer();
+        OnPortalNetworkSpawn();
+        if (!_finisherSnapshotSubscribed)
         {
-            BundyRuntimePerformanceDiagnostics.End(BundyRuntimeStep.DoAIInterval, intervalTimingStarted);
+            _finisherSnapshot.OnValueChanged += OnFinisherSnapshotChanged;
+            _finisherSnapshotSubscribed = true;
         }
+
+        // #1702 S11 D3: OnValueChanged never fires for the value that arrived with the spawn
+        // payload, so a late joiner reconciles off it (retried from Update until the victim exists).
+        ApplyFinisherSnapshot(_finisherSnapshot.Value, "network spawn");
     }
 
     public override void CancelSpecialAnimationWithPlayer()
     {
         BundyVictimInteractionsBridge.EndForBundy(this, "Bundy special animation cancelled");
-        BundyVictimPlayableController.EndForBundy(this, "Bundy special animation cancelled");
+        BundyVictimInteractionsBridge.ClearLocksHeldBy(this);
+        // #1702 S11 D3: an interrupted finisher is Released for the whole lobby, not just here. Once
+        // the kill is issued the victim's own death can reach this cancel; the action's completion
+        // releases that generation instead.
+        if (_finisherSnapshot.Value.Phase == BundyFinisherSnapshot.PhaseActive)
+            ReleaseFinisherSnapshotServer("special animation cancelled");
         // #321/#322/#323: vanilla cancels the paired animation from paths that never reach our own
         // release (a teleport, a vehicle grab, another enemy taking the player). Runs on every
         // client this cancel reaches, and is a no-op when no finisher is in flight.
@@ -1642,33 +1709,81 @@ public abstract partial class BundyAIBase : EnemyAI
         base.CancelSpecialAnimationWithPlayer();
     }
 
+    // Only the Pest Control rig kills the Stranger (its capture marks him on every peer). Every other
+    // kill is the full knockdown, which the server starts and fans out through ForceKnockdownClientRpc,
+    // so a client's copy of the kill (vanilla runs KillEnemy on every peer, and twice on the host for
+    // an owner-side kill) starts nothing. A kill during a paired finisher or a portal sequence changes nothing.
     public override void KillEnemy(bool destroy = false)
     {
-        ClearForcedCriticalFinisherStateOnTeardown("Bundy killed");
-        // #321/#322/#323: death never reaches CompleteAction and Update early-returns on
-        // isEnemyDead, so this is the only teardown a Bundy killed mid-finisher gets. Before
-        // base.KillEnemy: it is what despawns/disables the body the colliders belong to.
-        RunFinisherLocalTeardown("Bundy killed");
-        base.KillEnemy(destroy);
+        switch (BundyStalkerPolicy.DecideKill(_rigCaptured, IsReactionSuppressed(ReactionSuppression.PairedAction) || PortalSequenceActive, isEnemyDead))
+        {
+            case BundyKillOutcome.Die:
+                ResetPossessionStateOnTeardown();
+                CancelPendingBatterySiegeWallImpact();
+                ClearForcedCriticalFinisherStateOnTeardown("Bundy killed");
+                ReleaseFinisherSnapshotServer("Bundy killed");
+                // Death never reaches CompleteAction and Update early-returns on isEnemyDead, so this
+                // is the only teardown a Bundy killed mid-finisher gets. Before base.KillEnemy: it is
+                // what despawns/disables the body the colliders belong to.
+                RunFinisherLocalTeardown("Bundy killed");
+                EndPortalForTeardown("Bundy killed", despawning: false);
+                if (IsServer)
+                    EndSawContact("Bundy killed");
+                StopAudioOnDeathLocal();
+                base.KillEnemy(destroy);
+                return;
+            case BundyKillOutcome.KnockDown:
+                if (!IsServer || !IsSpawned || Time.time - _lastConvertedKillAt < ConvertedKillDedupSeconds)
+                    return;
+
+                _lastConvertedKillAt = Time.time;
+
+                LogInfo(
+                    BundyLogCategory.Combat, 1,
+                    $"[BundyStalker] kill -> knockdown destroy={destroy} knockdownActive={_staggerKnockdownActive}");
+                ForceKnockdownClientRpc(StaggerLargeType);
+                return;
+            default:
+                if (IsServer && !isEnemyDead)
+                    LogInfo(BundyLogCategory.Combat, 1, $"[BundyStalker] kill ignored (paired finisher or portal sequence) destroy={destroy}");
+                return;
+        }
     }
 
     public override void OnNetworkDespawn()
     {
+        ResetPossessionStateOnTeardown();
+        ResetDirectionalLocomotionSmoothing();
+        CancelPendingBatterySiegeWallImpact();
         ClearForcedCriticalFinisherStateOnTeardown("Bundy network despawn");
+        // #1702 S11 D3: the round-end despawn is the round reset for a Bundy mid-finisher.
+        ReleaseFinisherSnapshotServer("Bundy network despawn");
         RunFinisherLocalTeardown("Bundy network despawn", stopAudioImmediately: true);
         ClearDamageBloodOnTeardown();
+        TearDownSawContactLocal();
+        if (_finisherSnapshotSubscribed)
+        {
+            _finisherSnapshot.OnValueChanged -= OnFinisherSnapshotChanged;
+            _finisherSnapshotSubscribed = false;
+        }
+
+        EndPortalForTeardown("Bundy network despawn", despawning: true);
         base.OnNetworkDespawn();
     }
 
     public override void OnDestroy()
     {
+        ResetPossessionStateOnTeardown();
+        CancelPendingBatterySiegeWallImpact();
         ClearForcedCriticalFinisherStateOnTeardown("Bundy destroyed");
         // Also purges this Bundy's registry entry outright, so a destroyed instance can never leave
         // the static suppression dictionary holding references to destroyed colliders.
         RunFinisherLocalTeardown("Bundy destroyed", stopAudioImmediately: true);
         ClearDamageBloodOnTeardown();
+        TearDownSawContactLocal();
         _smartPathing?.Dispose();
         _smartPathing = null;
+        EndPortalForTeardown("Bundy destroyed", despawning: true);
         base.OnDestroy();
     }
 

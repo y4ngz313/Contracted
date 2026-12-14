@@ -9,15 +9,14 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
     /// only reaction that a hit is guaranteed to produce — the stun (tier 2) and knockdown (tier 3)
     /// staggers are earned off the stagger bar in BundyAIBase.Animation.cs.
     ///
-    /// Mechanism: the vendored Procedural Hit Reactions System (see the header notes in
-    /// BodyPartReactor.cs / HitReactionController.cs). BodyPartReactor.LateUpdate multiplies a
-    /// decaying offset onto the bone's local rotation AFTER the Animator has written the authored
-    /// pose, so whatever clip is playing keeps playing — a flinch cannot interrupt a swing.
+    /// Mechanism: the vendored Procedural Hit Reactions System, trimmed to what this flinch uses.
+    /// BodyPartReactor.LateUpdate multiplies a decaying offset onto the bone's local rotation
+    /// AFTER the Animator has written the authored pose, so whatever clip is playing keeps
+    /// playing — a flinch cannot interrupt a swing.
     ///
     /// Everything is built at runtime: the ReactionProfile is a ScriptableObject instance created
     /// here (no bundle change), and the reactor GameObjects are children of this component's own
-    /// host object, named for the bone they drive so HitReactionController.React(partName, ...)
-    /// still resolves them the upstream way.
+    /// host object, named for the bone they drive.
     ///
     /// Suppression is "stop feeding it", never "snap it off": SetSuppressed only gates NEW hits, so
     /// an in-flight offset finishes blending out through the profile's blendOutSpeed.
@@ -29,7 +28,6 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
         private const string ChestBoneName = "spine_03";
         private const string HeadBoneName = "head";
 
-        private HitReactionController _controller;
         private BodyPartReactor _spineReactor;
         private BodyPartReactor _chestReactor;
         private BodyPartReactor _headReactor;
@@ -68,8 +66,7 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
 
         private bool Build(Animator animator)
         {
-            // Same resolution the rest of the rig code uses (BundyChainsawHandIK.ResolveSpineBones /
-            // ResolveHeadBones): the canonical armature first, the animator root as the fallback.
+            // Canonical armature first, the animator root as the fallback.
             Transform armature = FindChildRecursive(animator.transform, "Armature");
             Transform searchRoot = armature != null ? armature : animator.transform;
 
@@ -79,13 +76,9 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
             if (spine == null && chest == null && head == null)
                 return false;
 
-            _controller = gameObject.AddComponent<HitReactionController>();
-            _controller.animator = animator;
-
             // The upper body carries the weight of the flinch; the head snaps harder and shorter.
-            // 2026-08-05 playtest: the first-pass values (spine 5-7deg/0.20s, head 9-11deg/0.16s)
-            // read as no reaction at all in game — on a rig this large the flinch has to be
-            // overtly theatrical before it registers from a firefight distance.
+            // On a rig this large the flinch has to be overtly theatrical before it registers
+            // from a firefight distance.
             _spineProfile = BuildProfile(new Vector3(14f, 18f, 9f), 0.32f);
             _headProfile = BuildProfile(new Vector3(20f, 24f, 12f), 0.24f);
 
@@ -106,27 +99,11 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
             profile.blendOutSpeed = 5f;
             profile.blendCurve = AnimationCurve.EaseInOut(0f, 0f, 1f, 1f);
 
-            profile.useRotation = true;
             profile.rotationStrength = rotationStrengthDegrees;
-            // RandomOnly, deliberately. The direction-based modes build their target from
-            // Quaternion.LookRotation(effDir) * origRot, which on this generic (non-humanoid) rig
-            // produces an unbounded reorientation of the bone rather than a lean away from the shot.
-            // Random keeps the offset bounded by rotationStrength, which is the tunable the owner
-            // actually wants. Flip to RandomAndDirection once the directional look is playtested.
-            profile.rotationMode = ReactionMode.RandomOnly;
-            profile.directionRotationMultiplier = 0f;
 
-            // Translating a spine bone slides the mesh off the skeleton; rotation only.
-            profile.useTranslation = false;
-
-            profile.additive = true;                 // layer on top of the authored pose, never replace it
-            profile.offsetsFromCurrentPose = false;  // offsets are relative to the bind pose sampled in Start
-            profile.blendResetMode = ReactionProfile.BlendResetMode.HardReset;
             // Sustained fire must keep punching him, so every hit restarts the timer instead of
             // being swallowed while a previous flinch is still live.
             profile.hitAcceptance = ReactionProfile.HitAcceptance.RestartTimer;
-            profile.rotationAxisMask = Vector3.one;
-            profile.translationAxisMask = Vector3.one;
             return profile;
         }
 
@@ -135,7 +112,7 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
             if (bone == null)
                 return null;
 
-            // Named for the bone so HitReactionController.React(partName, ...) resolves it.
+            // Named for the bone it drives.
             GameObject holder = new GameObject(boneName);
             holder.transform.SetParent(transform, false);
             BodyPartReactor reactor = holder.AddComponent<BodyPartReactor>();
@@ -144,17 +121,14 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
             reactor.intensityMultiplier = intensity;
             reactor.durationMultiplier = 1f;
             // Before the first React(): the reactor is built and hit on the same frame, so Start()
-            // has not run and origRot would still be the default all-zero quaternion (see change 6
-            // in BodyPartReactor.cs).
+            // has not run and the baseline rotation would still be the default all-zero quaternion.
             reactor.CaptureBaseline();
-            _controller.reactors.Add(reactor);
             return reactor;
         }
 
         /// <summary>
-        /// Plays one flinch. <paramref name="hitDirection"/> is the world-space incoming direction
-        /// (source -> Bundy); it is unused while the profiles run in RandomOnly, but is still routed
-        /// through so flipping the profile to a directional mode needs no call-site change.
+        /// Plays one flinch. <paramref name="hitDirection"/> is unused: the reactor applies a random
+        /// rotation.
         /// </summary>
         internal void Flinch(int force, Vector3 hitDirection, float intensityScale)
         {
@@ -171,15 +145,12 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
             if (scale <= 0f)
                 return;
 
-            Vector3 direction = hitDirection.sqrMagnitude > 1e-6f ? hitDirection.normalized : -transform.forward;
-            Vector3 point = transform.position;
-
-            ApplyReactor(_spineReactor, 1f * scale, direction, point);
-            ApplyReactor(_chestReactor, 0.75f * scale, direction, point);
-            ApplyReactor(_headReactor, 1f * scale, direction, point);
+            ApplyReactor(_spineReactor, 1f * scale);
+            ApplyReactor(_chestReactor, 0.75f * scale);
+            ApplyReactor(_headReactor, 1f * scale);
         }
 
-        private static void ApplyReactor(BodyPartReactor reactor, float intensity, Vector3 direction, Vector3 point)
+        private static void ApplyReactor(BodyPartReactor reactor, float intensity)
         {
             if (reactor == null)
                 return;
@@ -187,7 +158,7 @@ namespace Y4NGZCompany.Escalations.Bundy.HitReactions
             // The reactor clamps its own multiplier to [0, 3] through the inspector Range attribute
             // only; do it here so a config-scaled value can never leave the authored band.
             reactor.intensityMultiplier = Mathf.Clamp(intensity, 0f, 3f);
-            reactor.React(direction, point);
+            reactor.React();
         }
 
         private static Transform FindChildRecursive(Transform root, string name)

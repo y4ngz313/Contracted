@@ -22,9 +22,8 @@ namespace Y4NGZCompany.Escalations.Bundy.AI;
 // UnlockAgentForMovement the action exit uses. _lastActionExitKind/_lastActionExitAt are untouched, so a
 // drop can never be misattributed to an action in that warning.
 //
-// Movement authority (plan step 8): "jump-drop" is a registered pursuit source. The begin marker keeps
-// [BundyMoveAuth] continuous across the airborne window (same idea as "action-override:{kind}") and the
-// landing issues the real destination through IssueRawAgentDestination.
+// Movement authority: the airborne window is owned by the scripted arc (the agent is parked); the landing
+// issues the real destination through IssueRawAgentDestination once the NavMesh has been re-acquired.
 //
 // Networking: the owner drives the arc by writing transform.position directly. inSpecialAnimation is
 // deliberately NOT set — vanilla EnemyAI.Update skips the remote SmoothDamp toward serverPosition while
@@ -73,8 +72,8 @@ public abstract partial class BundyAIBase
     private bool IsDropJumpActive() => _dropJumpActive;
 
     // Owner-side gate. Called from DoAIInterval immediately before UpdateMovementDestination, i.e. after
-    // the action/turn-clip locks and after the attack and movement-context opportunities have had their
-    // say — dropping off a ledge must never pre-empt a swing that is already available.
+    // the action/turn-clip locks and after the attack opportunity has had its say — dropping off a
+    // ledge must never pre-empt a swing that is already available.
     private bool TryBeginDropDownFollow(PlayerControllerB huntTarget)
     {
         if (_dropJumpActive || isEnemyDead || !IsOwner)
@@ -330,6 +329,7 @@ public abstract partial class BundyAIBase
             agent.updateRotation = false;
         }
 
+        ResetDirectionalLocomotionSmoothing();
         UpdateLocomotionSpeedMultiplier(false, false);
         // #308: MotionState is the only channel the arc used to leave alone, and it is the one that
         // decides which clip plays. On an animator that has no Jump_Fall state nothing takes him out of
@@ -340,8 +340,6 @@ public abstract partial class BundyAIBase
         SetMotionStateIfChanged(BundyAnimatorParams.MotionIdle);
         SetFallingAnimatorFlag(true);
 
-        // Movement authority: the airborne window is visible in [BundyMoveAuth] rather than a silent gap.
-        RecordPursuitDestination(landing, "jump-drop:begin", "drop-down follow; scripted arc owns movement");
         LogInfo(
             BundyLogCategory.Movement,
             0,
@@ -475,6 +473,7 @@ public abstract partial class BundyAIBase
         // restores updatePosition/updateRotation/stoppingDistance, re-syncs nextPosition and clears
         // isStopped, so nothing downstream sees a stranded hold.
         UnlockAgentForMovement($"drop-down follow {reason}");
+        ResetDirectionalLocomotionSmoothing();
         ResetMovementProgressTracker();
 
         if (!reacquired && landed)
@@ -493,11 +492,11 @@ public abstract partial class BundyAIBase
             $"position={FormatVector(transform.position)}, cooldown={DropDownFollowCooldownSeconds:F1}s.");
 
         if (agent != null && agent.enabled && agent.isOnNavMesh)
-            IssueRawAgentDestination(transform.position, "jump-drop", $"landed ({reason}); NavMesh re-acquired");
+            IssueRawAgentDestination(transform.position);
 
         // Resume pursuit the same way the action exit does — but only if we still own him; an ownership
         // change mid-arc lands through here too, and a non-owner must not write destinations.
-        if (!IsOwner || isEnemyDead)
+        if (!IsOwner || isEnemyDead || _isAfterlifePossessed)
             return;
 
         PlayerControllerB huntTarget = GetCurrentHuntTarget();

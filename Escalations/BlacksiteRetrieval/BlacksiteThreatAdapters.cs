@@ -431,14 +431,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         {
             if (enemy == null || enemy.isEnemyDead || EngagementRefusedFor(enemy) || !TryContactKey(enemy, out ulong contact)) return;
             if (!FutileDamage.RecordHit(contact, healthBefore, healthAfter)) return;
-            BlacksiteDiagnostics.LogRateLimited(
-                "monster.giveup." + contact,
-                30f,
-                "MonsterAdapter",
-                "giving up on " + (enemy.enemyType != null ? enemy.enemyType.enemyName : enemy.GetType().Name)
-                + "#" + contact + ": " + BlacksiteFutileDamageMemo.FutileHitsBeforeGivingUp
-                + " hits, hp unchanged at " + healthAfter + " (weapon=" + weapon
-                + "); this instance is weapons-excluded for the rest of the round.");
+            if (BlacksiteDiagnostics.Enabled
+                && BlacksiteDiagnostics.AllowRateLimited("monster.giveup." + contact, 30f)
+                && BlacksiteDiagnostics.AllowLine())
+                BlacksiteDiagnostics.Log(
+                    "MonsterAdapter",
+                    "giving up on " + (enemy.enemyType != null ? enemy.enemyType.enemyName : enemy.GetType().Name)
+                    + "#" + contact + ": " + BlacksiteFutileDamageMemo.FutileHitsBeforeGivingUp
+                    + " hits, hp unchanged at " + healthAfter + " (weapon=" + weapon
+                    + "); this instance is weapons-excluded for the rest of the round.");
         }
 
         /// <summary>#1083 (WP I): round reset. The memo is round state; nothing else clears it.</summary>

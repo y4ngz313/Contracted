@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Interop;
+using Y4NGZCore.Moons;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
@@ -16,12 +17,6 @@ namespace Y4NGZCompany.Contracts._Shared
     /// </summary>
     internal static class MoonContractOptionalTerminalCompatibility
     {
-        private static readonly string[] CatalogueTypeNames =
-        {
-            "TerminalUtils.Nodes.MoonCatalogue",
-            "TerminalFormatter.Nodes.Moons",
-        };
-
         private static readonly HashSet<MethodBase> PatchedMethods = new HashSet<MethodBase>();
         private static Harmony _harmony;
 
@@ -36,13 +31,11 @@ namespace Y4NGZCompany.Contracts._Shared
             if (_harmony == null)
                 return;
 
-            foreach (string typeName in CatalogueTypeNames)
+            foreach (string typeName in MoonRowText.CatalogueTypeNames)
             {
                 try
                 {
-                    Type targetType = AppDomain.CurrentDomain.GetAssemblies()
-                        .Select(assembly => assembly.GetType(typeName, throwOnError: false))
-                        .FirstOrDefault(type => type != null);
+                    Type targetType = TypeLookup.Find(typeName);
                     MethodInfo getNodeText = targetType?.GetMethod(
                         "GetNodeText",
                         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,

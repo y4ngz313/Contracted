@@ -10,7 +10,6 @@ public abstract partial class BundyAIBase
     private const float ForcedCriticalFinisherPositionTolerance = 0.75f;
     private const float ForcedCriticalFinisherYawToleranceDegrees = 40f;
     private const float ForcedCriticalFinisherFrontArcMinDot = 0.25f;
-    private const float ForcedCriticalApproachLogIntervalSeconds = 0.5f;
 
     // #716 G6: vanilla's player "Limp" bool was reasserted by string name on every frame of the
     // six-second window, hashing the name each time. Pre-hash it and write only on change.
@@ -21,13 +20,19 @@ public abstract partial class BundyAIBase
     private double _forcedCriticalExpiresAt = double.NegativeInfinity;
     private int _bundyBasicDamageSerial;
 
+    // #1396 D3 (server only). The window is keyed by slot index alone, so a window opened for a
+    // DebugTools dummy remembers that and is released once the slot stops being a living host
+    // dummy. The fallback index is the dummy slot whose last finisher window went unused, which
+    // makes its next attack opportunity a basic attack.
+    private bool _forcedCriticalWindowIsDummy;
+    private int _dummyFinisherFallbackPlayerIndex = -1;
+
     private int _localForcedCriticalPlayerIndex = -1;
     private int _localForcedCriticalGeneration;
     private double _localForcedCriticalExpiresAt = double.NegativeInfinity;
     private int _lastBundyBasicDamageSerial;
     private bool _hasForcedCriticalApproachForward;
     private Vector3 _forcedCriticalApproachForward;
-    private float _nextForcedCriticalApproachLogAt;
 
     // #374 heartbeat backstop: the window tick only runs from this Bundy instance's Update, so
     // a Bundy that dies/despawns mid-window (or whose Update stalls) leaves the local player
@@ -44,6 +49,8 @@ public abstract partial class BundyAIBase
     private void ApplyBundyBasicAttackDamage(PlayerControllerB victim, int damage)
     {
         if (!IsLivingPlayer(victim) || damage <= 0)
+            return;
+        if (BundyPossessionPolicy.ShouldSuppressBasicAttackDamage(_activeActionSuppressDamage, _isAfterlifePossessed, _possessedAllowLethal))
             return;
 
         // EnemyAI is server-owned in the live game. DamagePlayer itself is victim-owner-only, so the
@@ -62,10 +69,12 @@ public abstract partial class BundyAIBase
             return;
 
         int preHitHealth = victim.health;
-        bool wouldSurvive = preHitHealth > damage || (damage < 50 && !victim.criticallyInjured);
-        bool forceCritical = UsesForcedCriticalFinisherGate &&
-            preHitHealth < 100 &&
-            wouldSurvive;
+        bool forceCritical = BundyDummyVictimPolicy.ShouldForceCritical(
+            UsesForcedCriticalFinisherGate,
+            FinishersEnabled,
+            preHitHealth,
+            damage,
+            victim.criticallyInjured);
         int generation = 0;
         float durationSeconds = 0f;
 
@@ -77,6 +86,7 @@ public abstract partial class BundyAIBase
             generation = ++_forcedCriticalGeneration;
             durationSeconds = ForcedCriticalFinisherDurationSeconds;
             _forcedCriticalPlayerIndex = playerIndex;
+            _forcedCriticalWindowIsDummy = BundyDummyVictims.IsLivingHostDummy(victim);
             // #374: expiry is duration-based on the wire. Every peer (this server included)
             // anchors its own deadline to its local monotonic Time.timeAsDouble at receive
             // time, so no server-clock value crosses the wire and a peer whose
@@ -95,6 +105,37 @@ public abstract partial class BundyAIBase
             generation,
             durationSeconds,
             serial);
+    }
+
+    /// <summary>
+    /// #1396 D3: opens the server's forced-critical window for a Y4NGZDebugTools dummy on the first
+    /// valid attack opportunity, standing in for the qualifying basic hit a real player must take.
+    /// Server bookkeeping only: no damage, no <c>MakeCriticallyInjured</c> and no local window, so
+    /// no client RPC is sent and the host never shows a critical state for a slot it does not play.
+    /// The normal server release (expiry, victim gone, replaced) still broadcasts its end RPC, and
+    /// <see cref="EndLocalForcedCriticalFinisherWindow"/> ignores an index no peer ever opened.
+    /// </summary>
+    private bool TryOpenDummyFinisherWindow(PlayerControllerB victim)
+    {
+        if (!IsServer)
+            return false;
+
+        int playerIndex = GetPlayerIndex(victim);
+        if (playerIndex < 0)
+            return false;
+
+        if (_forcedCriticalPlayerIndex >= 0 && _forcedCriticalPlayerIndex != playerIndex)
+            ReleaseForcedCriticalFinisherWindow("replaced by a newer victim");
+
+        int generation = ++_forcedCriticalGeneration;
+        _forcedCriticalPlayerIndex = playerIndex;
+        _forcedCriticalWindowIsDummy = true;
+        _dummyFinisherFallbackPlayerIndex = playerIndex;
+        _forcedCriticalExpiresAt = Time.timeAsDouble + ForcedCriticalFinisherDurationSeconds;
+        WriteInfoLine(
+            $"BundyForcedCritical begin: victim={PlayerLabel(victim)}, generation={generation}, dummy=true, " +
+            $"reason=first attack opportunity, duration={ForcedCriticalFinisherDurationSeconds:F1}s.");
+        return true;
     }
 
     [ClientRpc]
@@ -190,12 +231,29 @@ public abstract partial class BundyAIBase
                 ReassertVanillaCriticalInjury(localVictim);
         }
 
-        if (!IsServer || _forcedCriticalPlayerIndex < 0)
+        if (!IsServer)
+            return;
+
+        // #1396: a flagged dummy that died by another cause (landmine) can be respawned by
+        // DebugTools in the same slot; that new dummy must start with the finisher.
+        if (_dummyFinisherFallbackPlayerIndex >= 0)
+        {
+            PlayerControllerB flagged = ResolvePlayerByIndex(_dummyFinisherFallbackPlayerIndex);
+            if (!IsLivingPlayer(flagged))
+                _dummyFinisherFallbackPlayerIndex = -1;
+        }
+
+        if (_forcedCriticalPlayerIndex < 0)
             return;
 
         PlayerControllerB serverVictim = ResolvePlayerByIndex(_forcedCriticalPlayerIndex);
         if (serverVictim == null || serverVictim.isPlayerDead)
             ReleaseForcedCriticalFinisherWindow("victim unavailable");
+        else if (_forcedCriticalWindowIsDummy &&
+                 !BundyDummyVictimPolicy.ShouldKeepDummyFinisherWindow(
+                     _forcedCriticalWindowIsDummy,
+                     BundyDummyVictims.IsLivingHostDummy(serverVictim)))
+            ReleaseForcedCriticalFinisherWindow("dummy slot no longer a dummy");
         else if (now >= _forcedCriticalExpiresAt)
             ReleaseForcedCriticalFinisherWindow("six-second window expired");
     }
@@ -224,6 +282,7 @@ public abstract partial class BundyAIBase
         int playerIndex = _forcedCriticalPlayerIndex;
         int generation = _forcedCriticalGeneration;
         _forcedCriticalPlayerIndex = -1;
+        _forcedCriticalWindowIsDummy = false;
         _forcedCriticalExpiresAt = double.NegativeInfinity;
 
         WriteInfoLine(
@@ -289,6 +348,7 @@ public abstract partial class BundyAIBase
     {
         if (IsServer)
             ReleaseForcedCriticalFinisherWindow(reason);
+        _dummyFinisherFallbackPlayerIndex = -1;
 
         if (_localForcedCriticalPlayerIndex >= 0)
         {
@@ -310,7 +370,15 @@ public abstract partial class BundyAIBase
         }
 
         victim = ResolvePlayerByIndex(_forcedCriticalPlayerIndex);
-        return IsLivingPlayer(victim);
+        if (!IsLivingPlayer(victim))
+            return false;
+
+        // #1396 D3: a dummy window whose slot was reused by a real player stops the approach on
+        // this tick, before the server tick releases it.
+        return !_forcedCriticalWindowIsDummy ||
+            BundyDummyVictimPolicy.ShouldKeepDummyFinisherWindow(
+                _forcedCriticalWindowIsDummy,
+                BundyDummyVictims.IsLivingHostDummy(victim));
     }
 
     private float GetForcedCriticalFinisherRemainingSeconds(PlayerControllerB victim)

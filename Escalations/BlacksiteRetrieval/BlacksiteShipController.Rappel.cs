@@ -1,6 +1,6 @@
 using Unity.Netcode;
 using UnityEngine;
-using Y4NGZCompany.Contracts.Defuse;
+using Y4NGZCompany.Contracts._Shared;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     internal sealed partial class BlacksiteShipController
@@ -80,8 +80,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             int layer = LayerMask.NameToLayer("InteractableObject"); volume.gameObject.layer = layer < 0 ? 9 : layer;
             volume.gameObject.tag = "InteractTrigger"; volume.gameObject.AddComponent<BoxCollider>().isTrigger = true;
             _rappelTrigger = volume.gameObject.AddComponent<InteractTrigger>();
-            DefuseInteractor.ConfigureCommonTrigger(_rappelTrigger, false, .1f);
-            _rappelTrigger.isLadder = true; _rappelTrigger.hoverTip = "Climb cable : [LMB]";
+            InteractTriggerSetup.ConfigureCommonTrigger(_rappelTrigger, false, .1f);
+            _rappelTrigger.isLadder = true; InteractPrompt.Set(_rappelTrigger, "Climb cable");
             _rappelTrigger.disabledHoverTip = "[ Cable in use ]";
             _rappelTrigger.bottomOfLadderPosition = _rappelBottom; _rappelTrigger.topOfLadderPosition = _rappelTop;
             _rappelTrigger.ladderPlayerPositionNode = _rappelPlane; _rappelTrigger.ladderHorizontalPosition = _rappelHorizontal;

@@ -64,9 +64,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // are world-size deltas in that solved frame, matching native third-person holding.
             var rotation = _holder.rotation;
             var position = _holder.position;
-            if (_soldier != null && _item.GetComponent<SurveyDroneItem>() != null
-                && _soldier.TryCarryWrists(out var left, out var right))
-                SurveyBeaconCarryPose.Solve(left, right, _soldier.transform.forward, false, out position, out rotation);
             if (_item.itemProperties != null)
             {
                 position += rotation * _item.itemProperties.positionOffset;

@@ -6,11 +6,12 @@ using System.Reflection;
 using HarmonyLib;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compatibility;
+using Y4NGZCore.Interop;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
-    /// #1219 H2. While Contracted suppresses Lategame Upgrades' contract shop, the exact word
+    /// While Contracted suppresses Lategame Upgrades' contract shop, the exact word
     /// <c>contracts</c> prints our contract list instead of opening LGU's
     /// <c>ContractApplication</c>. LGU's singular <c>contract</c> and every other application
     /// are never touched, and <c>contractlist</c> stays the guaranteed command either way.
@@ -89,7 +90,7 @@ namespace Y4NGZCompany.Contracts._Shared
             // LGU's application type missing (LGU not installed, or the type renamed) is
             // reported here. LGU present with contracts disabled is not: the type exists, the
             // word is simply unregistered, and the live owner test answers no.
-            if (FindType(LategameUpgradesMembers.ContractApplicationType) == null)
+            if (TypeLookup.Find(LategameUpgradesMembers.ContractApplicationType) == null)
             {
                 ReportOnce("unavailable:" + LategameUpgradesMembers.ContractApplicationType,
                     $"{LogPrefix} Lategame Upgrades type {LategameUpgradesMembers.ContractApplicationType} not found; '{Word}' is not taken over, the contract list is on '{MoonContractsTerminalCommand.Word}' only.",
@@ -100,7 +101,7 @@ namespace Y4NGZCompany.Contracts._Shared
             string member = PatcherTypeName + ".CustomParser(ref Terminal, ref TerminalNode)";
             try
             {
-                MethodInfo customParser = FindType(PatcherTypeName)?.GetMethod("CustomParser", BindingFlags.NonPublic | BindingFlags.Static,
+                MethodInfo customParser = TypeLookup.Find(PatcherTypeName)?.GetMethod("CustomParser", BindingFlags.NonPublic | BindingFlags.Static,
                     binder: null, types: new[] { typeof(Terminal).MakeByRefType(), typeof(TerminalNode).MakeByRefType() }, modifiers: null);
                 if (customParser == null || customParser.ReturnType != typeof(void))
                 {
@@ -227,7 +228,7 @@ namespace Y4NGZCompany.Contracts._Shared
             string member = ManagerTypeName;
             try
             {
-                Type manager = FindType(ManagerTypeName);
+                Type manager = TypeLookup.Find(ManagerTypeName);
                 if (manager == null)
                 {
                     ReportUnavailable(member, "not found");
@@ -266,25 +267,6 @@ namespace Y4NGZCompany.Contracts._Shared
         }
 
         private static bool IsDictionaryField(FieldInfo field) => field != null && typeof(IDictionary).IsAssignableFrom(field.FieldType);
-
-        private static Type FindType(string fullName)
-        {
-            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                try
-                {
-                    Type type = assembly.GetType(fullName, throwOnError: false);
-                    if (type != null)
-                        return type;
-                }
-                catch (Exception)
-                {
-                    // An assembly that cannot answer (a broken or dynamic one) is not ITAPI.
-                }
-            }
-
-            return null;
-        }
 
         private static string Unreadable(Exception e) => $"unreadable ({e.GetType().Name}: {e.Message})";
 

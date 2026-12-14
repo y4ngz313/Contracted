@@ -19,19 +19,16 @@ namespace Y4NGZCompany.Escalations.Bundy.AI;
 // entry frame is the only frame the 1.15m root offset describes.
 //
 // Why the authored anchor data cannot do this job. bundy_paired_actions.json carries per-time
-// samples with an anchorDelta, and ApplyPairedPlayableRootCorrection consumes them for non-finisher
-// paired actions — but for the three chainsaw finishers the data is unusable:
+// samples with an anchorDelta, but for the three chainsaw finishers the data is unusable, and no
+// runtime code reads it:
 //   * attackerAnchor is the CONSTANT (0.000, 1.693, -0.018) at every sample of all three actions,
-//     i.e. a static rest-pose bone, not a sampled curve. The attacker clips are not even in the
-//     shipping bundle any more ("Registered paired attacker playable clips: 0").
+//     i.e. a static rest-pose bone, not a sampled curve.
 //   * victimAnchor moves only in Y (0.93 -> 0.14, the body sinking); its XZ is zero throughout.
 //   * every sample reports horizontalDistance = 0.018m, so the file carries no planar separation
 //     information at all.
-// The metadata was harvested 2026-06-23 from the legacy bundle whose victim clips
-// ('chainsaw_Paired_Chainsaw_SawMiddle_Vic' and siblings) the log now reports as MISSING — what
-// actually plays is the re-exported Interactions pack. So there is no authored curve to follow,
-// which is why the finisher branch of ApplyPairedPlayableRootCorrection returns early and why this
-// runs a MEASURED loop instead.
+// The metadata was harvested from a bundle whose victim clips the shipped bundy.bundle does not
+// carry; what plays is the Interactions pack. So there is no authored curve to follow, which is
+// why this runs a MEASURED loop instead.
 //
 // The mechanism. One driver, chosen deliberately: Bundy stays hard-locked (he owns the navmesh, the
 // ground resolve and the agent) and the VICTIM pin moves. Each frame the loop measures the real
@@ -170,10 +167,6 @@ public abstract partial class BundyAIBase
             return;
         }
 
-        // The legacy proxy path moves the real body itself; there is no lock origin to retarget.
-        if (_chainsawFinisherVictimFallbackLocal)
-            return;
-
         // #716 G6: rate limit the recursive re-search instead of paying it every frame.
         if ((_pairedFinisherAttackerPelvis == null || _pairedFinisherVictimPelvis == null) &&
             Time.time >= _pairedFinisherPelvisRetryAt)
@@ -248,8 +241,7 @@ public abstract partial class BundyAIBase
                 _pairedFinisherAlignmentOrigin.z + fromOrigin.z);
         }
 
-        // Y is never corrected: the victim's height is the grounded resolve begin made and the
-        // presentation lift owns any clearance above it.
+        // Y is never corrected: the victim's height stays the grounded height begin resolved.
         if (!BundyVictimInteractionsBridge.TryUpdateVictimPairedPose(victim, _pairedFinisherAlignmentPin))
         {
             EndPairedFinisherAlignment("victim lock gone");
@@ -299,7 +291,7 @@ public abstract partial class BundyAIBase
             $"baselined={_pairedFinisherAlignmentBaselineCaptured}), pelvisPlanar={pelvisDistance:F3}m, " +
             $"forwardComponent={measuredForwardSeparation:F3}m, rootPlanar={rootDistance:F3}m, " +
             $"pinTravel={pinTravel.magnitude:F3}m {FormatVector(pinTravel)}, " +
-            $"enabled={PairedFinisherAlignmentEnabled}, fallback={_chainsawFinisherVictimFallbackLocal}.");
+            $"enabled={PairedFinisherAlignmentEnabled}.");
     }
 
     private float ResolvePairedFinisherAlignmentDuration(int bodyIndex, string pairedActionId)
@@ -323,8 +315,7 @@ public abstract partial class BundyAIBase
         return FindChildRecursive(searchRoot, "pelvis") ?? FindChildRecursive(transform, "pelvis");
     }
 
-    // Vanilla's player metarig names the hips bone 'spine' — the same mapping
-    // BundyVictimPlayableController's retarget table uses ("pelvis" -> "spine").
+    // Vanilla's player metarig names the hips bone 'spine' (the attacker's "pelvis").
     private static Transform ResolveVictimPelvis(PlayerControllerB victim)
     {
         return victim != null ? FindChildRecursive(victim.transform, "spine") : null;

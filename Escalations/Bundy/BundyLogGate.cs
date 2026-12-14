@@ -22,7 +22,7 @@ namespace Y4NGZCompany.Escalations.Bundy
     // Job 1: the single gate every Bundy diagnostic passes through.
     //
     // Two independent axes, both under the DebugLogs master:
-    //   - LogVerbosity 0..3 is a global level. A line prints when its own verbosity is <= the level.
+    //   - LogVerbosity 0..2 is a global level. A line prints when its own verbosity is <= the level.
     //   - The Log* category flags are additive reopeners. A flag forces its whole workstream on
     //     regardless of level, so investigating one subsystem does not mean restoring all of them.
     //

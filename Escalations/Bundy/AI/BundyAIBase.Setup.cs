@@ -1,15 +1,10 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Escalations.Bundy.HitReactions;
-using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -26,7 +21,44 @@ public abstract partial class BundyAIBase
             currentBehaviourState = enemyBehaviourStates[Mathf.Clamp(currentBehaviourStateIndex, 0, enemyBehaviourStates.Length - 1)];
     }
 
+    // #1746 SP8: every peer ran the full resolver on every living Update. The gate runs it on the
+    // first call, after InvalidateRuntimeReferences, and at most once a second while
+    // RuntimeReferencesPresent reports a gap; a stable frame pays only that probe.
+    private readonly BundyRuntimeReferenceGate _referenceGate = new BundyRuntimeReferenceGate();
+
     private void ResolveRuntimeReferences()
+    {
+        if (_referenceGate.ShouldResolve(RuntimeReferencesPresent(), Time.time))
+            ResolveRuntimeReferencesNow();
+    }
+
+    private void InvalidateRuntimeReferences()
+    {
+        _referenceGate.Invalidate();
+    }
+
+    // Allocation-free: one check per reference ResolveRuntimeReferencesNow assigns or ensures; the
+    // latched sub-steps answer through their own latch.
+    private bool RuntimeReferencesPresent()
+    {
+        return creatureAnimator != null &&
+            _footstepEventsController != null &&
+            agent != null &&
+            _chainsawBladeHitbox != null &&
+            ReferenceEquals(_chainsawBladeHitbox.owner, this) &&
+            _chainsawBladeHitbox.bladeRoot != null &&
+            eye != null &&
+            _audioAnchorsLatched &&
+            AudioAnchorLatchStillValid() &&
+            _footstepAudioSource != null &&
+            _footstepVanillaProfileApplied &&
+            _audioMixerRoutingApplied &&
+            _audioLateTick != null &&
+            _doorOpener != null &&
+            _runtimeBodyHitbox != null;
+    }
+
+    private void ResolveRuntimeReferencesNow()
     {
         if (creatureAnimator == null)
             creatureAnimator = GetComponentInChildren<Animator>(true);
@@ -43,6 +75,9 @@ public abstract partial class BundyAIBase
             _hasSprintingParameter = -1;
         }
 
+        // #1746 SP4: on every client, before any locomotion clip plays its first step.
+        EnsureLocomotionFootstepEvents();
+
         if (agent == null)
             agent = GetComponentInChildren<NavMeshAgent>(true);
         if (agent != null)
@@ -53,17 +88,17 @@ public abstract partial class BundyAIBase
         if (_chainsawBladeHitbox != null)
             _chainsawBladeHitbox.Configure(this, _chainsawBladeHitbox.bladeRoot);
 
-        if (_footstepAudioSource == null)
-            _footstepAudioSource = FindAudioSource("Footsteps") ?? creatureSFX;
-
         if (eye == null)
             eye = transform.Find("EyeTransform");
 
         EnsureAudioSourceAnchors();
+        EnsureFootstepAudioSource();
+        TryApplyVanillaMovementAudioProfile();
         EnsureAudioMixerRouting();
         EnsureAudioLateTick();
         EnsureDoorOpener();
         EnsureRuntimeBodyHitbox();
+        _referenceGate.MarkResolved(Time.time);
     }
 
     private void EnsureAudioLateTick()
@@ -93,6 +128,7 @@ public abstract partial class BundyAIBase
     internal void InvalidateAudioSourceAnchors()
     {
         _audioAnchorsLatched = false;
+        InvalidateRuntimeReferences();
     }
 
     private bool AudioAnchorLatchStillValid()
@@ -122,12 +158,6 @@ public abstract partial class BundyAIBase
             (BundyPlugin.ModConfig?.ChainsawNearFieldLayer?.Value ?? true))
             return false;
         if (_chainsawContactAudioSource == null && ContactBladeEmitterEnabled)
-            return false;
-
-        // A mixer group that resolved after the latch still needs adopting (Task E defect shape).
-        if (_resolvedAudioMixerGroup != null &&
-            ((_movementLoopNearAudioSource != null && _movementLoopNearAudioSource.outputAudioMixerGroup == null) ||
-             (_chainsawContactAudioSource != null && _chainsawContactAudioSource.outputAudioMixerGroup == null)))
             return false;
 
         return true;
@@ -286,12 +316,6 @@ public abstract partial class BundyAIBase
             _chainsawContactAudioSource.dopplerLevel = 0f;
         }
 
-        // Sources built after EnsureAudioMixerRouting ran (it latches _audioMixerRoutingApplied once)
-        // would otherwise keep outputAudioMixerGroup = none — no occlusion low-pass, no volume slider,
-        // no deafness. That is the exact Task E defect, re-entering through a later-created emitter.
-        AdoptResolvedMixerGroup(_movementLoopNearAudioSource);
-        AdoptResolvedMixerGroup(_chainsawContactAudioSource);
-
         if (!_audioAnchorsApplied || anchorsChanged)
         {
             _audioAnchorsApplied = true;
@@ -325,7 +349,6 @@ public abstract partial class BundyAIBase
         Saw,
         SawNear,      // C2.3 short-range blade-tip loop layer
         SawContact,   // #187 blade contact one-shots (hit / basic attack / finisher damage)
-        Footsteps,
     }
 
     // Task E (2026-07-22): every Bundy AudioSource shipped with outputAudioMixerGroup = none,
@@ -334,60 +357,33 @@ public abstract partial class BundyAIBase
     // mixer group a vanilla enemy voice uses and add the vanilla OccludeAudio component.
     // 2026-07-22 round 2: the prefab also ships flat LINEAR rolloff (min 1 / max 30) on every
     // source — a voice that is still at ~85% volume from 5m away reads as headphones, not a
-    // person. Routing now applies explicit per-role spatial profiles (fast perceptual falloff
-    // curve, spread, priority) instead of trusting the prefab or copying an arbitrary template.
-    // Local-only per client; falls back to the diagetic mixer's SFX group after ~10s if no
-    // vanilla enemy has spawned yet.
+    // person. Routing applies explicit per-role spatial profiles (fast perceptual falloff curve,
+    // spread, priority) instead of trusting the prefab or copying an arbitrary template.
+    // Local-only per client, on the first resolve: a spawned vanilla enemy's voice group when there
+    // is one, else the diagetic mixer's SFX group, which UpgradeAudioMixerGroupFromTemplate swaps
+    // for the vanilla group once a vanilla enemy appears.
     private void EnsureAudioMixerRouting()
     {
-        if (_audioMixerRoutingApplied || Time.time < _nextAudioMixerRoutingAttemptAt)
+        if (_audioMixerRoutingApplied)
             return;
 
-        _nextAudioMixerRoutingAttemptAt = Time.time + 2f;
-        _audioMixerRoutingAttempts++;
-
         AudioSource template = FindVanillaEnemyVoiceTemplate();
-        UnityEngine.Audio.AudioMixerGroup group = template != null ? template.outputAudioMixerGroup : null;
-        if (group == null && _audioMixerRoutingAttempts >= 5)
-            group = FindDiageticSfxMixerGroup();
+        UnityEngine.Audio.AudioMixerGroup group = template != null ? template.outputAudioMixerGroup : FindDiageticSfxMixerGroup();
+        // No SoundManager yet: the reference gate runs this again within a second.
         if (group == null)
             return;
 
         _resolvedAudioMixerGroup = group;
+        _audioMixerTemplateResolved = template != null;
+        SetMixerGroupOnAllSources(group);
         int routed = 0;
         routed += ApplyMixerRoutingToSource(creatureVoice, BundyAudioProfile.Voice, addOcclude: true) ? 1 : 0;
         routed += ApplyMixerRoutingToSource(creatureSFX, BundyAudioProfile.Saw, addOcclude: true) ? 1 : 0;
-        // #212: was addOcclude: false, alone among Bundy's six sources. No OccludeAudio meant no
-        // occlusion low-pass, no reverb send AND — because UpdateAudioAirAbsorption drives
-        // OccludeAudio.overridingLowPass — no air absorption either, so footsteps were the one cue
-        // excluded from the whole distance-realism model. That is the diagnosed cause of Lawson's
-        // "you are never really able to hear them at all" and of facilities not giving them the
-        // reverb vanilla monster footsteps get.
-        routed += ApplyMixerRoutingToSource(_footstepAudioSource, BundyAudioProfile.Footsteps, addOcclude: true) ? 1 : 0;
+        // #1746 SP4: the footstep emitter is not routed here. It copies a vanilla player's
+        // movementAudio instead (TryApplyVanillaMovementAudioProfile), mixer group included.
         routed += ApplyMixerRoutingToSource(_movementLoopAudioSource, BundyAudioProfile.Saw, addOcclude: true) ? 1 : 0;
         routed += ApplyMixerRoutingToSource(_movementLoopNearAudioSource, BundyAudioProfile.SawNear, addOcclude: true) ? 1 : 0;
         routed += ApplyMixerRoutingToSource(_chainsawContactAudioSource, BundyAudioProfile.SawContact, addOcclude: true) ? 1 : 0;
-
-        // Round 4: stop hand-tuning against an invisible reference — make Bundy's voice source
-        // spatially IDENTICAL to a live vanilla enemy voice (min/max/rolloff/spread/priority),
-        // and adopt the vanilla rolloff curve for the saw sources too. If audio still "floats"
-        // with provably identical settings, the delta is the assets, not the code.
-        bool matchVanilla = BundyPlugin.ModConfig?.BundyMatchVanillaVoiceSpatial?.Value ?? true;
-        if (template != null)
-            _vanillaVoiceTestClip = template.clip; // independent Debug/BundyVanillaVoiceClipTest A/B
-
-        if (template != null && matchVanilla)
-        {
-            CloneVanillaVoiceSpatial(creatureVoice, template);
-            // Job 4: with the range extension on, the saw carries a purpose-built carry curve
-            // over a 60-85m domain; a vanilla roar curve stretched over that domain is neither
-            // the vanilla sound nor ours. Voice cloning is unaffected.
-            if (!RangeExtensionEnabled)
-            {
-                AdoptTemplateRolloff(creatureSFX, template);
-                AdoptTemplateRolloff(_movementLoopAudioSource, template);
-            }
-        }
 
         _audioMixerRoutingApplied = true;
         // ApplyBundySpatialProfile just wrote the BASE voice range; force the #186 environment profile
@@ -395,39 +391,109 @@ public abstract partial class BundyAIBase
         _voiceEnvironmentIsInside = -1;
         LogInfo(
             $"Audio mixer routing applied: group='{group.name}', " +
-            $"template={(template != null ? template.gameObject.name : "<diagetic-mixer-fallback>")}, sources={routed}, " +
-            $"vanillaSpatialClone={(template != null && matchVanilla)}, testClip={(_vanillaVoiceTestClip != null ? _vanillaVoiceTestClip.name : "<none>")}, " +
-            $"rangeExtension={RangeExtensionEnabled}, sawMax={(creatureSFX != null ? creatureSFX.maxDistance : 0f):F0}m, " +
-            $"footstepMax={(_footstepAudioSource != null ? _footstepAudioSource.maxDistance : 0f):F0}m.");
+            $"template={(template != null ? template.gameObject.name : "<diagetic-mixer-sfx>")}, sources={routed}, " +
+            $"rangeExtension={RangeExtensionEnabled}, sawMax={(creatureSFX != null ? creatureSFX.maxDistance : 0f):F0}m.");
 
         // Forensics: full source dumps so vanilla-vs-Bundy settings can be diffed line by line.
         LogAudioSourceForensics("vanilla-template", template);
         LogAudioSourceForensics("bundy-voice", creatureVoice);
         LogAudioSourceForensics("bundy-sfx", creatureSFX);
-        LogAudioSourceForensics("bundy-footsteps", _footstepAudioSource);
         LogAudioSourceForensics("bundy-loop", _movementLoopAudioSource);
         LogAudioSourceForensics("bundy-loop-near", _movementLoopNearAudioSource);
         LogAudioSourceForensics("bundy-blade-contact", _chainsawContactAudioSource);
     }
 
-    private void AdoptResolvedMixerGroup(AudioSource source)
+    // Every peer, every 2 s until it lands: routed to the diagetic SFX group before any vanilla enemy
+    // existed, he moves every source to a vanilla enemy's voice group once one spawns.
+    private void UpgradeAudioMixerGroupFromTemplate()
     {
-        if (source == null || _resolvedAudioMixerGroup == null || source.outputAudioMixerGroup != null)
+        if (!_audioMixerRoutingApplied || _audioMixerTemplateResolved || Time.time < _nextAudioMixerUpgradeAt)
             return;
-        source.outputAudioMixerGroup = _resolvedAudioMixerGroup;
+
+        _nextAudioMixerUpgradeAt = Time.time + 2f;
+        AudioSource template = FindVanillaEnemyVoiceTemplate();
+        if (template == null)
+            return;
+
+        _audioMixerTemplateResolved = true;
+        UnityEngine.Audio.AudioMixerGroup group = template.outputAudioMixerGroup;
+        if (group == _resolvedAudioMixerGroup)
+            return;
+
+        _resolvedAudioMixerGroup = group;
+        SetMixerGroupOnAllSources(group);
+        LogInfo($"Audio mixer group upgraded: group='{group.name}', template={template.gameObject.name}.");
     }
 
-    private static void CloneVanillaVoiceSpatial(AudioSource target, AudioSource template)
+    // Every source he owns: the five emitters, the door and gore emitters and every layer voice.
+    // Footsteps keep the vanilla player's group.
+    private void SetMixerGroupOnAllSources(UnityEngine.Audio.AudioMixerGroup group)
     {
-        if (target == null || template == null)
+        SetMixerGroup(creatureVoice, group);
+        SetMixerGroup(creatureSFX, group);
+        SetMixerGroup(_movementLoopAudioSource, group);
+        SetMixerGroup(_movementLoopNearAudioSource, group);
+        SetMixerGroup(_chainsawContactAudioSource, group);
+        SetMixerGroup(_doorAudioSource, group);
+        SetMixerGroup(_finisherGoreEmitterSource, group);
+        for (int i = 0; i < _layerVoices.Count; i++)
+            SetMixerGroup(_layerVoices[i].Source, group);
+    }
+
+    private static void SetMixerGroup(AudioSource source, UnityEngine.Audio.AudioMixerGroup group)
+    {
+        if (source != null)
+            source.outputAudioMixerGroup = group;
+    }
+
+    private const string FootstepSourceName = "Footsteps";
+
+    // #1746 SP4: footsteps get their own emitter so the vanilla movementAudio profile is never written to
+    // the voice or the saw source. The loader falls creatureVoice back to the prefab's Footsteps child
+    // when CreatureVoice is missing, so a Footsteps source that IS creatureVoice or creatureSFX does not
+    // count; a dedicated child at the root's origin (ground level) replaces it.
+    private void EnsureFootstepAudioSource()
+    {
+        if (_footstepAudioSource != null)
             return;
 
-        target.spatialBlend = 1f;
-        target.dopplerLevel = 0f;
+        AudioSource source = FindAudioSource(FootstepSourceName);
+        if (source == null || source == creatureVoice || source == creatureSFX)
+        {
+            var sourceObject = new GameObject(FootstepSourceName);
+            sourceObject.transform.SetParent(transform, false);
+            source = sourceObject.AddComponent<AudioSource>();
+            source.playOnAwake = false;
+        }
+
+        _footstepAudioSource = source;
+        _footstepVanillaProfileApplied = false;
+    }
+
+    /// <summary>
+    /// #1746 SP4: make the footstep emitter a copy of a live vanilla player's <c>movementAudio</c> (the
+    /// source PlayerControllerB.PlayFootstepSound plays on): mixer group, level, priority, doppler,
+    /// range and custom rolloff, spatial blend, spread, reverb-zone mix, pan, bypass and spatializer
+    /// flags, plus its OccludeAudio. Copied at runtime rather than hardcoded so an LC update that
+    /// retunes the player carries over. Latched; until a player script exists it retries every frame
+    /// and on every footstep. Local on every client, like the playback.
+    /// </summary>
+    private bool TryApplyVanillaMovementAudioProfile()
+    {
+        if (_footstepVanillaProfileApplied)
+            return true;
+
+        AudioSource target = _footstepAudioSource;
+        AudioSource template = FindVanillaMovementAudioTemplate();
+        if (target == null || template == null)
+            return false;
+
+        target.outputAudioMixerGroup = template.outputAudioMixerGroup;
+        target.volume = template.volume;
+        target.priority = template.priority;
+        target.dopplerLevel = template.dopplerLevel;
         target.minDistance = template.minDistance;
         target.maxDistance = template.maxDistance;
-        target.spread = template.spread;
-        target.priority = template.priority;
         target.rolloffMode = template.rolloffMode;
         if (template.rolloffMode == AudioRolloffMode.Custom)
         {
@@ -435,20 +501,75 @@ public abstract partial class BundyAIBase
             if (curve != null)
                 target.SetCustomCurve(AudioSourceCurveType.CustomRolloff, curve);
         }
+        target.spatialBlend = template.spatialBlend;
+        target.spread = template.spread;
+        target.reverbZoneMix = template.reverbZoneMix;
+        target.panStereo = template.panStereo;
+        target.bypassEffects = template.bypassEffects;
+        target.bypassListenerEffects = template.bypassListenerEffects;
+        target.bypassReverbZones = template.bypassReverbZones;
+        target.spatialize = template.spatialize;
+        target.spatializePostEffects = template.spatializePostEffects;
+        bool occluded = MirrorVanillaOccludeAudio(target, template.GetComponent<OccludeAudio>());
+        _footstepVanillaProfileApplied = true;
+
+        if (_loggedFootstepProfileMatch)
+            return true;
+
+        _loggedFootstepProfileMatch = true;
+        UnityEngine.Audio.AudioMixerGroup group = target.outputAudioMixerGroup;
+        WriteFootstepLine(
+            $"Footsteps matched vanilla movementAudio: mixer='{(group != null ? group.name : "<none>")}' " +
+            $"({(group != null && group.audioMixer != null ? group.audioMixer.name : "<none>")}), volume={target.volume:F3}, " +
+            $"priority={target.priority}, min={target.minDistance:F1}, max={target.maxDistance:F1}, rolloff={target.rolloffMode}, " +
+            $"spatial={target.spatialBlend:F2}, spread={target.spread:F0}, doppler={target.dopplerLevel:F2}, " +
+            $"occlude={(occluded ? "yes" : "no")}");
+        return true;
     }
 
-    private static void AdoptTemplateRolloff(AudioSource target, AudioSource template)
+    private static AudioSource FindVanillaMovementAudioTemplate()
     {
-        if (target == null || template == null || template.rolloffMode != AudioRolloffMode.Custom)
-            return;
+        PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+        if (players == null)
+            return null;
 
-        AnimationCurve curve = template.GetCustomCurve(AudioSourceCurveType.CustomRolloff);
-        if (curve == null)
-            return;
+        for (int i = 0; i < players.Length; i++)
+        {
+            if (players[i] != null && players[i].movementAudio != null)
+                return players[i].movementAudio;
+        }
 
-        target.rolloffMode = AudioRolloffMode.Custom;
-        target.SetCustomCurve(AudioSourceCurveType.CustomRolloff, curve);
+        return null;
     }
+
+    // Vanilla's MovementAudio carries OccludeAudio (useReverb on, overridingLowPass off, lowPassOverride
+    // 20000) beside its AudioLowPassFilter/AudioReverbFilter, and OccludeAudio.Start builds and tunes
+    // both filters itself. useReverb is written only on a component added here, before its Start:
+    // Start creates the reverb filter only when it is on, so turning it on later would leave Update
+    // reading a null filter.
+    private static bool MirrorVanillaOccludeAudio(AudioSource target, OccludeAudio template)
+    {
+        OccludeAudio occlude = target.GetComponent<OccludeAudio>();
+        if (template == null)
+        {
+            if (occlude != null)
+                Destroy(occlude);
+            return false;
+        }
+
+        if (occlude == null)
+        {
+            occlude = target.gameObject.AddComponent<OccludeAudio>();
+            occlude.useReverb = template.useReverb;
+        }
+
+        occlude.overridingLowPass = template.overridingLowPass;
+        occlude.lowPassOverride = template.lowPassOverride;
+        return true;
+    }
+
+    // Room layer (8): the mask vanilla OccludeAudio.Start/Update linecast with (OccludeAudio.cs:46, :102).
+    private const int AudioOcclusionRoomMask = 1 << 8;
 
     // Distance realism beyond volume: in the real world high frequencies die with distance
     // faster than lows (air absorption) — that spectral shift, not loudness, is what tells the
@@ -458,7 +579,7 @@ public abstract partial class BundyAIBase
     // when a wall blocks the path). Runs on ALL clients.
     private void UpdateAudioAirAbsorption()
     {
-        if (!(BundyPlugin.ModConfig?.BundyDistanceAirAbsorption?.Value ?? true))
+        if (!_cachedConfig.DistanceAirAbsorptionEnabled)
             return;
 
         Transform listener = StartOfRound.Instance?.audioListener != null
@@ -480,12 +601,10 @@ public abstract partial class BundyAIBase
                 _nearLoopOcclude = _movementLoopNearAudioSource.GetComponent<OccludeAudio>();
             if (_contactOcclude == null && _chainsawContactAudioSource != null)
                 _contactOcclude = _chainsawContactAudioSource.GetComponent<OccludeAudio>();
-            if (_footstepOcclude == null && _footstepAudioSource != null)
-                _footstepOcclude = _footstepAudioSource.GetComponent<OccludeAudio>();
         }
 
         if (_voiceOcclude == null && _sfxOcclude == null && _loopOcclude == null &&
-            _nearLoopOcclude == null && _contactOcclude == null && _footstepOcclude == null)
+            _nearLoopOcclude == null && _contactOcclude == null)
         {
             return;
         }
@@ -501,7 +620,7 @@ public abstract partial class BundyAIBase
         if (Time.time >= _nextAudioOcclusionCheckAt)
         {
             _nextAudioOcclusionCheckAt = Time.time + 0.25f;
-            _audioPathOccluded = Physics.Linecast(sourcePos, listener.position, 256, QueryTriggerInteraction.Ignore);
+            _audioPathOccluded = Physics.Linecast(sourcePos, listener.position, AudioOcclusionRoomMask, QueryTriggerInteraction.Ignore);
         }
 
         // Job 4: the occluded formula's divisor is maxDistance/2 (vanilla's shape). With the
@@ -558,15 +677,6 @@ public abstract partial class BundyAIBase
         // on this emitter, and they are the sound of the inside of the body — the thing the muffle
         // exists to put the engine behind.
         ApplyAirAbsorption(_contactOcclude, distance, 20000f, 8f, 4500f, GetConfiguredContactMaxDistance() * 0.5f);
-        // #212: footsteps join the model on the same broadband profile the saw uses — they are impacts,
-        // not speech, so they want the saw's gentler 8 m halving onto a 4.5 kHz floor rather than the
-        // voice's steep intelligibility-driven pair. Occluded divisor is their OWN range's half, and it
-        // reads the live maxDistance rather than the configured base so #213's sprint/taunt widening
-        // moves the through-wall behaviour with it instead of leaving it pinned to the walk's domain.
-        float footstepHalfMax = _footstepAudioSource != null && _footstepAudioSource.maxDistance > 0f
-            ? _footstepAudioSource.maxDistance * 0.5f
-            : GetConfiguredFootstepMaxDistance() * 0.5f;
-        ApplyAirAbsorption(_footstepOcclude, distance, 20000f, 8f, 4500f, footstepHalfMax);
     }
 
     // Job 4: the saw's audible range is the escalation clock's first audio expression — 60m at
@@ -696,11 +806,13 @@ public abstract partial class BundyAIBase
     internal void UpdateAudioLate()
     {
         UpdateVoiceDistanceReverb();
+        SyncLayerVoiceFilters();
     }
 
     private void UpdateVoiceDistanceReverb()
     {
-        if (!VoiceDistanceReverbEnabled || creatureVoice == null || isEnemyDead)
+        // A silent voice has nothing for the room to carry: the filter writes wait for a line.
+        if (!VoiceDistanceReverbEnabled || creatureVoice == null || isEnemyDead || !creatureVoice.isPlaying)
             return;
 
         if (_voiceReverb == null)
@@ -859,16 +971,6 @@ public abstract partial class BundyAIBase
         return true;
     }
 
-    // #213 made this a shared answer rather than an inline expression: the spatial profile writes it
-    // once at routing time and UpdateFootstepGaitRange scales it per gait every frame, so the two
-    // must agree about what "the base range" is or the walk quietly inherits the sprint's width.
-    private static float GetConfiguredFootstepMaxDistance()
-    {
-        return RangeExtensionEnabled
-            ? Mathf.Max(20f, BundyPlugin.ModConfig?.BundyFootstepMaxDistance?.Value ?? 35f)
-            : 20f;
-    }
-
     private static void ApplyBundySpatialProfile(AudioSource source, BundyAudioProfile profile)
     {
         source.spatialBlend = 1f;
@@ -935,20 +1037,13 @@ public abstract partial class BundyAIBase
                 source.priority = 105;
                 source.SetCustomCurve(AudioSourceCurveType.CustomRolloff, BuildSawContactFalloffCurve());
                 break;
-            case BundyAudioProfile.Footsteps:
-                source.minDistance = 1.3f;
-                // Job 4: at 20m an unobserved far-sprint was silent to anyone past one room.
-                source.maxDistance = GetConfiguredFootstepMaxDistance();
-                source.spread = 0f;
-                source.priority = 120;
-                break;
         }
     }
 
     // Perceptual ~1/d falloff over each source's maxDistance: real presence dynamics up close,
     // fast early fade, long quiet tail. Replaces the prefab's flat Linear rolloff, which held a
     // voice at ~85% volume from 5m away.
-    private static AnimationCurve BuildFastFalloffCurve()
+    internal static AnimationCurve BuildFastFalloffCurve()
     {
         return new AnimationCurve(
             new Keyframe(0f, 1f, 0f, -4.2f),
@@ -1011,19 +1106,19 @@ public abstract partial class BundyAIBase
         BundyPlugin.ModConfig?.ChainsawContactBladeEmitter?.Value ?? true;
 
     private static float GetConfiguredContactMaxDistance() =>
-        Mathf.Clamp(BundyPlugin.ModConfig?.ChainsawContactMaxDistance?.Value ?? 30f, 12f, 60f);
+        _cachedConfig.ContactMaxDistance;
 
     private static bool RangeExtensionEnabled =>
-        BundyPlugin.ModConfig?.BundyAudioRangeExtension?.Value ?? true;
+        _cachedConfig.RangeExtensionEnabled;
 
     private static float GetConfiguredSawBaseMaxDistance() =>
         Mathf.Max(30f, BundyPlugin.ModConfig?.ChainsawLoopMaxDistance?.Value ?? 60f);
 
     private static float GetConfiguredVoiceMaxDistance() =>
-        Mathf.Clamp(BundyPlugin.ModConfig?.BundyVoiceMaxDistance?.Value ?? 40f, 20f, 60f);
+        _cachedConfig.VoiceMaxDistance;
 
     private static float GetConfiguredNearFieldMaxDistance() =>
-        Mathf.Clamp(BundyPlugin.ModConfig?.ChainsawNearFieldMaxDistance?.Value ?? 7f, 4f, 12f);
+        _cachedConfig.NearFieldMaxDistance;
 
     // Steeper still, for SPOKEN lines (domain = d/20m): conversation collapses with distance in
     // a way roars don't. 2.5m→0.80, 5m→0.38, 10m→0.13, 15m→0.04.
@@ -1082,7 +1177,7 @@ public abstract partial class BundyAIBase
         return null;
     }
 
-    private static UnityEngine.Audio.AudioMixerGroup FindDiageticSfxMixerGroup()
+    internal static UnityEngine.Audio.AudioMixerGroup FindDiageticSfxMixerGroup()
     {
         UnityEngine.Audio.AudioMixer mixer = SoundManager.Instance?.diageticMixer;
         if (mixer == null)
@@ -1107,25 +1202,11 @@ public abstract partial class BundyAIBase
         {
             openerObject = new GameObject("BundyDoorOpener");
             openerObject.transform.SetParent(transform, false);
-            openerObject.transform.localPosition = new Vector3(0f, 1.05f, 1.35f);
         }
         else
         {
             openerObject = existing.gameObject;
         }
-
-        var collider = openerObject.GetComponent<BoxCollider>();
-        if (collider == null)
-            collider = openerObject.AddComponent<BoxCollider>();
-        collider.isTrigger = true;
-        collider.center = Vector3.zero;
-        collider.size = new Vector3(1.35f, 1.65f, 2.1f);
-
-        var rb = openerObject.GetComponent<Rigidbody>();
-        if (rb == null)
-            rb = openerObject.AddComponent<Rigidbody>();
-        rb.isKinematic = true;
-        rb.useGravity = false;
 
         _doorOpener = openerObject.GetComponent<BundyDoorOpener>();
         if (_doorOpener == null)
@@ -1150,9 +1231,9 @@ public abstract partial class BundyAIBase
 
         _proceduralFlinchAttempted = true;
         _proceduralFlinch = BundyProceduralFlinch.EnsureOn(transform, creatureAnimator);
-        // Ungated on purpose (one-shot, same rationale as the bundle-fingerprint line): the 2026-08-05
-        // playtest could not distinguish "flinch too subtle" from "flinch never built" because this
-        // line was verbosity-gated away.
+        // Ungated on purpose (one-shot, same rationale as the "[Bundy] Asset set validated" line):
+        // the 2026-08-05 playtest could not distinguish "flinch too subtle" from "flinch never
+        // built" because this line was verbosity-gated away.
         LogWarning(
             $"[BundyFlinch] procedural hit reactions {(_proceduralFlinch != null ? "attached" : "unavailable (no spine/head bones resolved)")}.");
         return _proceduralFlinch;
@@ -1206,8 +1287,8 @@ public abstract partial class BundyAIBase
         _runtimeBodyHitbox.canCollideWithEnemies = false;
 
         // The capsule is raycastable but has no Rigidbody, so it cannot drive the NavMeshAgent.
-        // Ignore every sibling collider explicitly to keep the door trigger and any authored attack
-        // hitboxes out of this body's contact callbacks. Player collision follows vanilla layer 19.
+        // Ignore every sibling collider explicitly to keep any authored attack hitboxes out of this
+        // body's contact callbacks. Player collision follows vanilla layer 19.
         Collider[] ownedColliders = GetComponentsInChildren<Collider>(true);
         for (int i = 0; i < ownedColliders.Length; i++)
         {
@@ -1254,87 +1335,32 @@ public abstract partial class BundyAIBase
         detectObjects.Append(target.name).Append(':').Append(target.layer);
     }
 
-    private void LogRuntimeDiagnosticsOnce()
-    {
-        if (_loggedRuntimeDiagnostics)
-            return;
+    // #1746 SP8: what BundyStrangerSack.ApplyToInstance left visible in Start. The employee body
+    // hides the original body, head and hair renderers the material pass below targets, so
+    // neither Start nor a debug re-apply instances their materials then.
+    private BundyStrangerPresentation _presentation;
 
-        _loggedRuntimeDiagnostics = true;
+    private bool OriginalBodyVisible => _presentation != BundyStrangerPresentation.EmployeeBody;
 
-        try
-        {
-            Transform meshTransform = FindChildRecursive(transform, "Mesh_0");
-            string meshScale = meshTransform != null
-                ? $"Mesh_0Local={FormatVector(meshTransform.localScale)}, Mesh_0Lossy={FormatVector(meshTransform.lossyScale)}"
-                : "Mesh_0=<missing>";
-
-            LogDiagnostic(
-                $"Runtime diagnostics scale: rootLocal={FormatVector(transform.localScale)}, " +
-                $"rootLossy={FormatVector(transform.lossyScale)}, {meshScale}");
-
-            LogAnimatorDiagnostics();
-            LogSkinnedMeshDiagnostics();
-        }
-        catch (Exception e)
-        {
-            LogDiagnostic($"Runtime diagnostics exception: {e}");
-        }
-    }
-
-    private void RunSkinMaterialDiagnosticsForInstance()
-    {
-        if (!IsRigLabMode)
-            return;
-
-        bool diagnosticsEnabled = BundyPlugin.ModConfig?.ChainsawMaterialDiagnostics?.Value ?? false;
-        bool lowSpecTest = BundyPlugin.ModConfig?.ChainsawMaterialLowSpecTest?.Value ?? false;
-        bool normalOffTest = BundyPlugin.ModConfig?.ChainsawMaterialNormalOffTest?.Value ?? false;
-        bool matteSkinTest = BundyPlugin.ModConfig?.ChainsawMaterialMatteSkinTest?.Value ?? false;
-        bool headMatchTest = BundyPlugin.ModConfig?.ChainsawMaterialHeadMatchTest?.Value ?? false;
-        if (!diagnosticsEnabled && !lowSpecTest && !normalOffTest && !matteSkinTest && !headMatchTest)
-            return;
-
-        Transform visual = FindChildRecursive(transform, "Visual") ?? transform;
-        BundySkinMaterialDiagnostics diagnostics = visual.GetComponent<BundySkinMaterialDiagnostics>();
-        bool existed = diagnostics != null;
-        if (diagnostics == null)
-            diagnostics = visual.gameObject.AddComponent<BundySkinMaterialDiagnostics>();
-
-        diagnostics.diagnosticsEnabled = diagnosticsEnabled;
-        diagnostics.lowSpecTest = lowSpecTest;
-        diagnostics.normalOffTest = normalOffTest;
-        diagnostics.matteSkinTest = matteSkinTest;
-        diagnostics.headMatchTest = headMatchTest;
-        int matchedMaterials = BundySkinMaterialDiagnostics.RunMaterialPass(
-            visual,
-            message => LogDiagnostic(message),
-            diagnosticsEnabled,
-            lowSpecTest,
-            normalOffTest,
-            matteSkinTest,
-            "ai-start",
-            headMatchTest);
-        diagnostics.RunNow("ai-start", force: true);
-
-        LogDiagnostic(
-            $"BundyMaterialDiag runtime trigger visual='{visual.name}', componentExisted={existed}, " +
-            $"matchedMaterials={matchedMaterials}, diagnostics={diagnosticsEnabled}, lowSpecTest={lowSpecTest}, " +
-            $"normalOffTest={normalOffTest}, matteSkinTest={matteSkinTest}, headMatchTest={headMatchTest}");
-    }
-
-    // Re-runs the cosmetic tint pass on this live instance. Called by
-    // BundyDebugApi when the Bundy debug tab changes a tint slider so the
-    // change is visible without respawning.
     // #374 Phase 0: the last decal-reception verdict for this instance's per-instance skin
     // material copies, in the short form the Bundy debug tab shows. Set by
-    // ApplyBodySkinTintForInstance on every spawn and on every re-apply.
+    // ApplyBodySkinTintForInstance on every original-body spawn and re-apply.
     private string _skinDecalVerdict = "not evaluated";
 
     public string SkinDecalVerdict => _skinDecalVerdict;
 
+    // Re-runs the cosmetic tint pass on this live instance. Called by
+    // BundyDebugApi when the Bundy debug tab changes a tint slider so the
+    // change is visible without respawning.
     public void ReapplyCosmeticTints()
     {
-        ApplyBodySkinTintForInstance();
+        if (OriginalBodyVisible)
+            ApplyBodySkinTintForInstance();
+    }
+
+    private void EnsureSharedRendererProbeAnchor()
+    {
+        BundyRealisticSkin.ApplySharedProbeAnchor(gameObject);
     }
 
     // #374 Phase 0 gate. Forces blood decals onto this instance so "can Bundy's skin show an
@@ -1364,8 +1390,8 @@ public abstract partial class BundyAIBase
                 return 0;
             }
 
-            // Same resolution the rest of the rig code uses (BundyChainsawHandIK.ResolveSpineBones,
-            // BundyProceduralFlinch.Build): canonical armature first, animator root as fallback.
+            // Same resolution the rest of the rig code uses (BundyProceduralFlinch.Build):
+            // canonical armature first, animator root as fallback.
             Transform armature = FindChildRecursive(creatureAnimator.transform, "Armature");
             Transform searchRoot = armature != null ? armature : creatureAnimator.transform;
 
@@ -1431,8 +1457,7 @@ public abstract partial class BundyAIBase
     // round-trips already. These config knobs re-apply the tint on the spawned
     // instance's material copies so the tone can be dialed live; with the
     // config values equal to the baked default this is a no-op visually.
-    // #277: no rig-lab gate here — the DebugTools tint sliders must work on normally
-    // spawned Bundys too. Rig-lab-only material DIAGNOSTICS stay gated above.
+    // Applies to every spawned instance, so the DebugTools tint sliders work on any Bundy.
     private void ApplyBodySkinTintForInstance()
     {
         try
@@ -1559,335 +1584,6 @@ public abstract partial class BundyAIBase
         }
     }
 
-    private void LogAnimatorDiagnostics()
-    {
-        if (creatureAnimator == null)
-        {
-            LogDiagnostic("Runtime diagnostics animator: <null>");
-            return;
-        }
-
-        Animator animator = creatureAnimator;
-        RuntimeAnimatorController controller = animator.runtimeAnimatorController;
-        Avatar avatar = animator.avatar;
-        int parameterCount = -1;
-        bool motionStateExists = false;
-        bool motionStateIsInt = false;
-        string motionStateValue = "<unavailable>";
-
-        try
-        {
-            AnimatorControllerParameter[] parameters = animator.parameters;
-            parameterCount = parameters != null ? parameters.Length : 0;
-
-            if (parameters != null)
-            {
-                foreach (AnimatorControllerParameter parameter in parameters)
-                {
-                    if (parameter.name != BundyAnimatorParams.MotionState)
-                        continue;
-
-                    motionStateExists = true;
-                    motionStateIsInt = parameter.type == AnimatorControllerParameterType.Int;
-                    break;
-                }
-            }
-
-            if (motionStateIsInt)
-                motionStateValue = animator.GetInteger(BundyAnimatorParams.MotionState).ToString();
-        }
-        catch (Exception e)
-        {
-            motionStateValue = "<error: " + e.GetType().Name + ">";
-        }
-
-        LogDiagnostic(
-            $"Runtime diagnostics animator: object='{animator.name}', enabled={animator.enabled}, " +
-            $"controller='{ObjectName(controller)}', avatar='{ObjectName(avatar)}', " +
-            $"avatarValid={(avatar != null && avatar.isValid)}, avatarHuman={(avatar != null && avatar.isHuman)}, " +
-            $"parameterCount={parameterCount}, MotionStateExists={motionStateExists}, " +
-            $"MotionStateIsInt={motionStateIsInt}, MotionStateValue={motionStateValue}");
-
-        LogAnimatorStateDiagnostics(animator);
-    }
-
-    private void LogAnimatorStateDiagnostics(Animator animator)
-    {
-        try
-        {
-            if (animator.runtimeAnimatorController == null)
-            {
-                LogDiagnostic("Runtime diagnostics animator state: no runtimeAnimatorController.");
-                return;
-            }
-
-            if (animator.layerCount <= 0)
-            {
-                LogDiagnostic(
-                    $"Runtime diagnostics animator state: layerCount={animator.layerCount}, " +
-                    $"isInitialized={animator.isInitialized}");
-                return;
-            }
-
-            AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
-            LogDiagnostic(
-                $"Runtime diagnostics animator state: layerCount={animator.layerCount}, " +
-                $"isInitialized={animator.isInitialized}, shortHash={state.shortNameHash}, " +
-                $"fullHash={state.fullPathHash}, normalizedTime={state.normalizedTime:F3}");
-        }
-        catch (Exception e)
-        {
-            LogDiagnostic($"Runtime diagnostics animator state exception: {e.GetType().Name}: {e.Message}");
-        }
-    }
-
-    private void LogThrottledAnimatorState()
-    {
-        if (!ShouldLog(BundyLogCategory.Anim, 2) || Time.time < _nextAnimatorStateDiagnosticAt)
-            return;
-
-        _nextAnimatorStateDiagnosticAt = Time.time + AnimatorStateDiagnosticIntervalSeconds;
-        if (creatureAnimator == null || creatureAnimator.runtimeAnimatorController == null || creatureAnimator.layerCount <= 0)
-            return;
-
-        try
-        {
-            AnimatorStateInfo state = creatureAnimator.GetCurrentAnimatorStateInfo(0);
-            LogInfo(
-                BundyLogCategory.Anim,
-                2,
-                $"[BundyAnimState] clips={FormatClipInfo(creatureAnimator.GetCurrentAnimatorClipInfo(0))} " +
-                $"shortNameHash={state.shortNameHash} normalizedTime={state.normalizedTime:F3} " +
-                $"inTransition={creatureAnimator.IsInTransition(0)} actionKind={_actionKind} " +
-                $"agentVelocityMagnitude={(agent != null ? agent.velocity.magnitude : 0f):F3} " +
-                $"MotionState={creatureAnimator.GetInteger(BundyAnimatorParams.MotionState)} " +
-                $"MoveX={creatureAnimator.GetFloat(BundyAnimatorParams.MoveX):F3} " +
-                $"MoveY={creatureAnimator.GetFloat(BundyAnimatorParams.MoveY):F3} " +
-                $"Speed={creatureAnimator.GetFloat(BundyAnimatorParams.Speed):F3} " +
-                FormatSkeletonTruth());
-        }
-        catch (Exception e)
-        {
-            LogInfo($"[BundyAnimState] error={e.GetType().Name}:{e.Message}");
-        }
-    }
-
-    // Skeleton-truth fields for the in-game pose divergence investigation (#87):
-    // world hand positions, hand-to-hand distance (editor Animator repro reads a
-    // constant 0.5201 m on every movement clip), saw prop position relative to
-    // hand_r, and body yaw vs travel yaw. Read in Update, so values are the
-    // previous frame's fully evaluated pose — after the Animator and every
-    // LateUpdate writer, i.e. what was actually rendered.
-    private string FormatSkeletonTruth()
-    {
-        if (_animStateHandL == null || _animStateHandR == null)
-        {
-            Transform armature = creatureAnimator != null
-                ? FindChildRecursive(creatureAnimator.transform, "Armature")
-                : null;
-            if (armature != null)
-            {
-                if (_animStateHandL == null)
-                    _animStateHandL = FindChildRecursive(armature, "hand_l");
-                if (_animStateHandR == null)
-                    _animStateHandR = FindChildRecursive(armature, "hand_r");
-            }
-        }
-
-        if (_animStateSawProp == null)
-            _animStateSawProp = FindChildRecursive(transform, RuntimeChainsawPropName);
-
-        if (_animStateHandL == null || _animStateHandR == null)
-            return "skel=<hands-unresolved>";
-
-        Vector3 handL = _animStateHandL.position;
-        Vector3 handR = _animStateHandR.position;
-        string sawInfo = "saw=<unresolved>";
-        if (_animStateSawProp != null)
-        {
-            if (_animStateSawRenderer == null)
-                _animStateSawRenderer = _animStateSawProp.GetComponentInChildren<Renderer>(true);
-
-            Vector3 saw = _animStateSawProp.position;
-            sawInfo =
-                $"saw={FormatVector(saw)} sawToHandR={Vector3.Distance(saw, handR):F4} " +
-                $"sawToHandL={Vector3.Distance(saw, handL):F4}";
-            // The saw's own Animator (Chainsaw_Anims) writes constant TRS onto
-            // children of BundyProp_Chainsaw every frame, so the prop root can
-            // read correct while the visible mesh sits elsewhere — log the
-            // rendered bounds center too.
-            if (_animStateSawRenderer != null)
-            {
-                Vector3 sawVis = _animStateSawRenderer.bounds.center;
-                sawInfo +=
-                    $" sawVis={FormatVector(sawVis)} sawVisToHandR={Vector3.Distance(sawVis, handR):F4} " +
-                    $"sawVisToHandL={Vector3.Distance(sawVis, handL):F4}";
-            }
-        }
-
-        Vector3 velocity = agent != null ? agent.velocity : Vector3.zero;
-        string travelYaw = velocity.sqrMagnitude > 0.01f
-            ? $"{Mathf.Atan2(velocity.x, velocity.z) * Mathf.Rad2Deg:F1}"
-            : "n/a";
-
-        return
-            $"handL={FormatVector(handL)} handR={FormatVector(handR)} " +
-            $"handDist={Vector3.Distance(handL, handR):F4} {sawInfo} " +
-            $"bodyYaw={transform.eulerAngles.y:F1} travelYaw={travelYaw}";
-    }
-
-    // [BundyAttackSeam] per-frame window: ±0.5 s around the attack exit seam, whichever exit path
-    // runs (DLL visual-exit CrossFade in rig-lab, authored 0.85 -> Idle transition in gameplay).
-    // Expected H1 signature: pelvis-vs-transform yaw delta grows through the swing, then collapses
-    // to ~0 across 2-3 frames at the seam.
-    private void UpdateAttackSeamSampler()
-    {
-        // Gated here as well as in LogAttackSeamEvent so the per-frame animator state reads and clip
-        // lookups below are skipped too, not just the write.
-        if (!ShouldLog(BundyLogCategory.Anim, 2))
-            return;
-
-        bool inTail = Time.time < _attackSeamTailLogUntil;
-        bool preExitWindow = false;
-        if (_actionKind == ActionKind.Attack && _activeAttackIndex >= 0 &&
-            creatureAnimator != null && creatureAnimator.runtimeAnimatorController != null &&
-            creatureAnimator.layerCount > 0)
-        {
-            float threshold = GetBasicAttackVisualExitNormalizedTime(_activeAttackIndex);
-            if (!IsValidBasicAttackVisualExitThreshold(threshold))
-                threshold = 0.85f; // authored controller exit time when no DLL-side exit is configured
-            try
-            {
-                // ~0.5 s of pre-exit frames on the 2.3-3.5 s attack clips ~= 0.22 normalized. The
-                // attack state stays current through the exit transition, so the blend frames land here.
-                float normalizedTime = creatureAnimator.GetCurrentAnimatorStateInfo(0).normalizedTime;
-                AnimatorClipInfo[] clips = creatureAnimator.GetCurrentAnimatorClipInfo(0);
-                preExitWindow = TryGetBasicAttackClip(clips, out _, out _) &&
-                    normalizedTime >= threshold - 0.22f;
-            }
-            catch (Exception)
-            {
-                preExitWindow = false;
-            }
-        }
-
-        if (preExitWindow)
-        {
-            _attackSeamPreExitActiveLastFrame = true;
-        }
-        else if (_attackSeamPreExitActiveLastFrame)
-        {
-            // The attack clip just left layer 0 (CrossFade landed or the authored transition
-            // finished) — keep sampling through the pose that replaced it.
-            _attackSeamPreExitActiveLastFrame = false;
-            _attackSeamTailLogUntil = Mathf.Max(_attackSeamTailLogUntil, Time.time + 0.5f);
-            inTail = true;
-        }
-
-        if (preExitWindow || inTail)
-            LogAttackSeamEvent(preExitWindow ? "pre-exit-frame" : "post-exit-frame");
-    }
-
-    private void LogAttackSeamEvent(string phase)
-    {
-        // Job 1: the single largest source of Bundy log volume — 1,275 lines in run 5, 43% of
-        // everything he printed, because it scales with attacks and run 5 finally had ten of them.
-        // Rig-lab forensics for a finished workstream (#87), so LogAnim / verbosity 2.
-        if (!ShouldLog(BundyLogCategory.Anim, 2))
-            return;
-
-        try
-        {
-            ResolveAttackSeamPelvis();
-            float transformYaw = transform.eulerAngles.y;
-            string pelvisInfo = "pelvis=<unresolved>";
-            if (_attackSeamPelvis != null)
-            {
-                // The rig's bone-forward convention is unproven (R32: the HEAD's look axis was
-                // local -Y), so log both candidate body-forward projections; the seam collapse
-                // shows up in whichever axis is the true forward.
-                float pelvisFwdYaw = ProjectedYawDegrees(_attackSeamPelvis.rotation * Vector3.forward);
-                float pelvisNegYYaw = ProjectedYawDegrees(_attackSeamPelvis.rotation * -Vector3.up);
-                pelvisInfo =
-                    $"pelvisFwdYaw={pelvisFwdYaw:F1} deltaFwd={Mathf.DeltaAngle(transformYaw, pelvisFwdYaw):F1} " +
-                    $"pelvisNegYYaw={pelvisNegYYaw:F1} deltaNegY={Mathf.DeltaAngle(transformYaw, pelvisNegYYaw):F1}";
-            }
-
-            string animatorInfo = "animator=<unavailable>";
-            if (creatureAnimator != null && creatureAnimator.runtimeAnimatorController != null &&
-                creatureAnimator.layerCount > 0)
-            {
-                AnimatorStateInfo state = creatureAnimator.GetCurrentAnimatorStateInfo(0);
-                animatorInfo =
-                    $"clips={FormatClipInfo(creatureAnimator.GetCurrentAnimatorClipInfo(0))} " +
-                    $"normalizedTime={state.normalizedTime:F3} inTransition={creatureAnimator.IsInTransition(0)}";
-            }
-
-            Vector3 velocity = agent != null ? agent.velocity : Vector3.zero;
-            string travelYaw = velocity.sqrMagnitude > 0.01f
-                ? $"{Mathf.Atan2(velocity.x, velocity.z) * Mathf.Rad2Deg:F1}"
-                : "n/a";
-            int writerAge = _attackSeamLastFacingWriterFrame >= 0
-                ? Time.frameCount - _attackSeamLastFacingWriterFrame
-                : -1;
-
-            LogInfo(
-                $"[BundyAttackSeam] phase={phase} frame={Time.frameCount} attackIndex={_activeAttackIndex} " +
-                $"actionKind={_actionKind} attackPhase={_attackPhase} maneuver={_currentCombatBehavior} " +
-                $"transformYaw={transformYaw:F1} {pelvisInfo} {animatorInfo} " +
-                $"agentVel={velocity.magnitude:F3} travelYaw={travelYaw} " +
-                $"facingWriter={_attackSeamLastFacingWriter} writerFrameAge={writerAge}");
-        }
-        catch (Exception e)
-        {
-            LogInfo($"[BundyAttackSeam] phase={phase} error={e.GetType().Name}:{e.Message}");
-        }
-    }
-
-    private void ResolveAttackSeamPelvis()
-    {
-        if (_attackSeamPelvisResolved || creatureAnimator == null)
-            return;
-
-        Transform armature = FindChildRecursive(creatureAnimator.transform, "Armature");
-        if (armature != null)
-            _attackSeamPelvis = FindChildRecursive(armature, "pelvis");
-        _attackSeamPelvisResolved = _attackSeamPelvis != null;
-    }
-
-    private void NoteFacingWriter(string writer)
-    {
-        _attackSeamLastFacingWriter = writer;
-        _attackSeamLastFacingWriterFrame = Time.frameCount;
-    }
-
-    private static float ProjectedYawDegrees(Vector3 direction)
-    {
-        direction.y = 0f;
-        if (direction.sqrMagnitude < 0.0001f)
-            return float.NaN;
-        return Mathf.Atan2(direction.x, direction.z) * Mathf.Rad2Deg;
-    }
-
-    private void LogSkinnedMeshDiagnostics()
-    {
-        SkinnedMeshRenderer[] renderers = GetComponentsInChildren<SkinnedMeshRenderer>(true);
-        LogDiagnostic($"Runtime diagnostics SkinnedMeshRenderer count={renderers.Length}");
-
-        for (int i = 0; i < renderers.Length; i++)
-        {
-            SkinnedMeshRenderer renderer = renderers[i];
-            if (renderer == null)
-                continue;
-
-            LogDiagnostic(
-                $"Runtime diagnostics SkinnedMeshRenderer[{i}] '{renderer.name}': " +
-                $"enabled={renderer.enabled}, activeInHierarchy={renderer.gameObject.activeInHierarchy}, " +
-                $"localBoundsSize={FormatVector(renderer.localBounds.size)}, " +
-                $"worldBoundsSize={FormatVector(renderer.bounds.size)}");
-        }
-    }
-
     // 2026-07-23: a pushed-out Stranger spawn produced "Failed to create agent because it is not
     // close enough to the NavMesh" and Bundy stood frozen at the spawn point for the whole round.
     // Nothing in vanilla recovers from a failed agent placement, so the owner re-seats the agent.
@@ -1901,7 +1597,7 @@ public abstract partial class BundyAIBase
         // #188: this is the 35m warp that teleported a knocked-down Bundy across the room. While the
         // knockdown pin owns the root it also owns re-seating the agent (from a position sampled onto
         // the graph at capture), so this recovery must not race it.
-        if (_knockdownRootPinActive)
+        if (_knockdownRootPinActive || _possessedJumpActive || PortalSequenceActive || _dropJumpActive)
             return;
         if (Time.time < _nextAgentNavMeshRecoveryAt)
             return;
@@ -1915,6 +1611,7 @@ public abstract partial class BundyAIBase
             if (!agent.Warp(hit.position))
                 continue;
 
+            ResetDirectionalLocomotionSmoothing();
             LogWarning(
                 $"Agent was off the NavMesh at {FormatVector(origin)}; warped " +
                 $"{Vector3.Distance(origin, hit.position):F1}m to {FormatVector(hit.position)}.");
@@ -1962,7 +1659,7 @@ public abstract partial class BundyAIBase
             return;
 
         // Only square the locomotion/idle stance. During actions (basic attacks, paired finishers)
-        // the victim proxy and damage-contact checks are anchored to the ROOT, so the body must stay
+        // the paired victim and damage-contact checks are anchored to the ROOT, so the body must stay
         // aligned to root — apply identity there to protect finisher/attack alignment. Run uses its
         // own yaw + roll (the run clip can be bladed/leaned differently from the walk). Run/walk is
         // read from the synced MotionState param so the correction is correct on every client.
@@ -2029,6 +1726,11 @@ public abstract partial class BundyAIBase
         if (agent == null || !agent.enabled)
             return false;
 
+        // A NavMesh-recovery portal that is pending or running is the repair (its entrance warps the agent back
+        // on), so no second search and no second request.
+        if (PortalRecoveryWaits)
+            return false;
+
         if (NavMesh.SamplePosition(transform.position, out NavMeshHit hit, 5f, NavMesh.AllAreas))
         {
             if (TryWarpAgentToNavPosition(hit.position, "nearby navmesh recovery"))
@@ -2038,13 +1740,31 @@ public abstract partial class BundyAIBase
         }
 
         PlayerControllerB target = GetCurrentHuntTarget() ?? _primaryTarget ?? targetPlayer;
-        if (TryFindAINodeRecoveryPosition(target, out Vector3 recoveryPosition, out string recoveryMode) &&
-            TryWarpAgentToNavPosition(recoveryPosition, $"AI-node navmesh recovery/{recoveryMode}"))
+        if (!TryFindAINodeRecoveryPosition(target, out Vector3 recoveryPosition, out string recoveryMode))
+            return false;
+
+        // With portals on, a far node is a long-range relocation through a ring with the node as its landing. This
+        // call fails either way, as a failed recovery does; a refused request is kept and retried by the AI interval.
+        if (BundyPortalPolicy.RecoveryRequestsPortal(PortalsEnabled, Vector3.Distance(transform.position, recoveryPosition)))
         {
-            return true;
+            // The relocation may begin over a sprint, an entrance fallback or an elevator ride, none of which can
+            // end while he stands frozen off the NavMesh, so they end here and none outlives the sequence.
+            const string portalRecoveryReason = "portal NavMesh recovery";
+            AbandonSprint(portalRecoveryReason);
+            ClearBlockedEntranceFallback();
+            if (_smartPathing != null && _smartPathing.ElevatorRideInProgress)
+            {
+                _smartPathing.AbortElevatorRide(this, agent, portalRecoveryReason);
+                // An animated ride's abort puts him at the car's door, often back on the NavMesh: nothing left to repair.
+                if (agent.enabled && agent.isOnNavMesh)
+                    return true;
+            }
+
+            TryBeginPortalRelocation(BundyPortalReason.NavMeshRecovery, recoveryPosition);
+            return false;
         }
 
-        return false;
+        return TryWarpAgentToNavPosition(recoveryPosition, $"AI-node navmesh recovery/{recoveryMode}");
     }
 
 }

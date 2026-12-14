@@ -41,7 +41,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             //   _guardDuty          (#1219 E1) and _patrolSource.
             //   _searchRoutes       the 2 s re-pick, the 30 s goal life and the 90 s node stamps.
             //   _visited            With _insideSearchNodes and _outsideSearchNodes.
-            //   _idleDoorwayVisited the 90 s doorway stamp.
             //   _focusLogged        cleared on release, as ForgetDuty:963 does.
             //   SpendCandidatePath    the ONE 24-per-frame / 4-per-member route budget. A second
             //                         budget doubled the squad's path queries per frame; the
@@ -213,8 +212,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     return;
                 }
 
-                var choice = ChooseIdleGoal(soldier, duty, out var step, out var facing, out string benefit);
+                // #1305 J3 R32 (R2): spent = he already held idle at this place since his last order.
+                Vector3 here = soldier.transform.position;
+                int place = IdlePlaceTile(soldier, here);
+                bool spent = duty.IdleHeld && SameIdlePlace(duty.IdleHeldTile, duty.IdleHeldAt, place, here);
+                var choice = ChooseIdleGoal(soldier, duty, spent, out var step, out var facing, out string benefit);
                 duty.IdleGoal = choice; duty.IdleSince = now;
+                // A hold here (Observe, or a Coverage step landing in this place; a Lane step never) spends the place until an Issue.
+                if (choice == BlacksiteIdleGoal.Observe || (choice == BlacksiteIdleGoal.Coverage
+                        && SameIdlePlace(place, here, IdlePlaceTile(soldier, step), step)))
+                { duty.IdleHeld = true; duty.IdleHeldTile = place; duty.IdleHeldAt = here; }
                 // Deliberate observation is bounded: reviewed again in four seconds, its next deadline.
                 duty.NextPlan = Mathf.Min(duty.NextPlan, now + IdleReviewSeconds);
 
@@ -238,21 +245,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 //    under (fix batch 1, B3): a choice that means "I have nothing here" - Frontier
                 //    or Blocked - AND no committed route, which is exactly
                 //    BlacksiteIdlePolicy.IssuesRoutelessDestination. Calling it unconditionally on
-                //    every review made a ROUTED squad prove (and, before the stamp was split out,
-                //    spend for 90 s) every doorway of the room it was standing in, so when the route
-                //    died there was no frontier left to prove - the #990 S16 D3 regression exactly.
+                //    every review made a ROUTED squad prove every doorway of the room it was standing
+                //    in, so when the route died there was no frontier left to prove - the #990 S16 D3
+                //    regression exactly.
                 //
-                //    Proving is now also separate from STAMPING. The 90 s doorway stamp belongs to
-                //    an ISSUE, not to a prove, so the key travels on the plan state and the idle
-                //    Action spends it through NoteFrontierTaken when it actually issues the
-                //    FrontierTile successor.
+                //    #1305 J3 R32: proving records nothing. The room beyond the proved doorway travels
+                //    on the plan state and joins his swept rooms through NoteFrontierTaken only when
+                //    the idle Action actually takes the FrontierTile successor.
                 string intentSource = BlacksiteDiagnosticFormat.None;
-                long frontierDoorway = 0L;
+                int frontierRoom = -1;
                 if (BlacksiteIdlePolicy.IssuesRoutelessDestination(choice, routed)
-                    && TryIdleIntentDestination(soldier, choice, step, out Vector3 frontier,
-                        out intentSource, out frontierDoorway))
+                    && TryIdleIntentDestination(soldier, duty, choice, step, out Vector3 frontier,
+                        out intentSource, out frontierRoom))
                     set = set.WithFrontier(frontier, frontier, BlacksiteIdleActionPolicy.FrontierSeconds);
-                duty.FrontierDoorway = frontierDoorway;
+                duty.FrontierRoom = frontierRoom;
 
                 // 3. The regroup anchor - only for a member that IS separated (SF12).
                 if (separated && TryRegroupPoint(soldier, now, out Vector3 regroup, out Vector3 regroupFacing))
@@ -373,7 +379,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // the coverage/frontier PREFERENCE and stops being the thing that moves the body (G9).
             // ---------------------------------------------------------------------------------
 
-            private BlacksiteIdleGoal ChooseIdleGoal(BlacksiteSoldierAI soldier, Duty duty,
+            private BlacksiteIdleGoal ChooseIdleGoal(BlacksiteSoldierAI soldier, Duty duty, bool spent,
                 out Vector3 step, out Vector3 facing, out string benefit)
             {
                 step = soldier.transform.position; facing = duty.Order.PreferredFacing; benefit = "none";
@@ -385,7 +391,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     // on its way back, or under another duty - it observes rather than taking a
                     // raider's cover or frontier step.
                     benefit = "ship guard holds its duty";
-                    return BlacksiteIdlePolicy.Choose(true, false, false, false, false, false);
+                    return BlacksiteIdlePolicy.Choose(true, false, false, false, false, false, spent);
                 }
                 var op = ActiveOperator(soldier);
                 OperatorLane(op, out var laneFrom, out var laneTo);
@@ -393,11 +399,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     && LaneDistance(soldier.transform.position, laneFrom, laneTo) < BlacksiteIdlePolicy.LaneClearance;
                 // Already off the lane, in sight of it, and this was a deliberate covering choice:
                 // hold and observe rather than pick another slot around the same actor. The flag,
-                // not the last logged choice, carries that through repeated observation ticks.
-                bool holding = op != null && !onLane && duty.IdleCovering && HasSight(soldier.transform.position, laneFrom);
+                // not the last logged choice, carries that through repeated observation ticks, and a spent
+                // place (#1305 J3 R32) ends it: no cover point in that place is taken either, off the lane.
+                bool holding = !spent && op != null && !onLane && duty.IdleCovering && HasSight(soldier.transform.position, laneFrom);
                 bool cover = false, frontier = false;
                 Vector3 coverPoint = step, frontierPoint = step; string coverBenefit = null;
-                if (!holding && op != null) cover = TryCoveragePoint(soldier, laneFrom, laneTo, out coverPoint, out coverBenefit);
+                if (!holding && op != null) cover = TryCoveragePoint(soldier, laneFrom, laneTo, out coverPoint, out coverBenefit)
+                    && !(spent && !onLane && SameIdlePlace(duty.IdleHeldTile, duty.IdleHeldAt, IdlePlaceTile(soldier, coverPoint), coverPoint));
                 if (!holding && !cover)
                 {
                     frontierPoint = SearchGoal(soldier);
@@ -405,7 +413,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         && !(_manifest._planningBlocked.TryGetValue(id, out var searchCause)
                              && searchCause == BlacksiteBlockedCause.NoReachableCandidate);
                 }
-                var choice = BlacksiteIdlePolicy.Choose(false, false, holding, onLane, cover, frontier);
+                var choice = BlacksiteIdlePolicy.Choose(false, false, holding, onLane, cover, frontier, spent);
                 switch (choice)
                 {
                     case BlacksiteIdleGoal.Lane:
@@ -423,11 +431,11 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                         duty.IdleBlocked = 0; duty.IdleCovering = false; break;
                     case BlacksiteIdleGoal.Blocked:
                         // Bounded: hold and retry a couple of times, then report the blockage rather
-                        // than hop around the same refused geometry forever.
+                        // than hop around the same refused geometry forever. Never a second hold at a spent place.
                         duty.IdleBlocked++;
-                        if (duty.IdleBlocked < BlacksiteIdlePolicy.MaxBlockedChoices)
+                        if (!spent && duty.IdleBlocked < BlacksiteIdlePolicy.MaxBlockedChoices)
                         { benefit = "no usable covering position or frontier; holding and retrying"; choice = BlacksiteIdleGoal.Observe; }
-                        else benefit = "no usable covering position or frontier";
+                        else benefit = spent ? "held here already; no other covering position or frontier" : "no usable covering position or frontier";
                         facing = laneFrom; break;
                     default:
                         benefit = holding ? "holding a covering position with sight of the operator lane" : "observing";
@@ -435,6 +443,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
                 return choice;
             }
+
+            // #1305 J3 R32: the idle place key - the room-graph tile inside, -1 outside the graph, where
+            // the position decides (the same place is within MinDestinationChange).
+            private int IdlePlaceTile(BlacksiteSoldierAI soldier, Vector3 at)
+                => _manifest.RoutePlanner != null && !soldier.isOutside ? _manifest.RoutePlanner.TileOf(at) : -1;
+
+            private static bool SameIdlePlace(int tileA, Vector3 a, int tileB, Vector3 b)
+                => tileA == tileB && (tileA >= 0 || !Moved(a, b));
 
             // ---------------------------------------------------------------------------------
             // The cover step's point source (…Duties.cs:760-818) verbatim.
@@ -627,40 +643,24 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
 
             /// <summary>
-            /// #990 S16 D3: how long a doorway this member has already been sent to stays spent.
-            /// <c>SearchGoal</c>'s own stamp, because this rule is the same kind of rule against the
-            /// same kind of target: "somewhere I have not tried lately", not "somewhere new forever".
-            /// </summary>
-            /// #1018 S4: the planner's own copy of the number, which SHADOWS the manifest's
-            /// identical const inside this type until block 6 deletes the board's rule. It is a
-            /// constant, not per-member state, so the fix batch 1 ownership split does not cover it.
-            internal const float IdleDoorwayVisitedSeconds = 90f;
-
-            /// <summary>
             /// #990 S16 D3: where a routeless idle member walks. Two candidates, in order - the
             /// frontier node the <c>Frontier</c> choice already proved, and otherwise a doorway of
-            /// the room the member is standing in, chosen by the ROOM GRAPH. Verbatim, including the
-            /// entry-doorway refusal and the 90 s visited window.
+            /// the room the member is standing in, chosen by the ROOM GRAPH, never the way in.
             ///
-            /// #1018 S4 (fix batch 1, B3): this method PROVES and no longer STAMPS. In the board it
-            /// was called from the rule that immediately turned its answer into an order, so
-            /// writing <c>_idleDoorwayVisited</c> here and issuing were the same event. Under S4 a
-            /// prove happens every 4 s review and an issue happens when the idle Action takes the
-            /// FrontierTile successor, which may be never - so a prove that spent the 90 s stamp
-            /// retired doorways nobody ever walked to. The chosen doorway's key comes back in
-            /// <paramref name="doorwayKey"/>, travels on the plan state, and is spent by
-            /// <see cref="NoteFrontierTaken"/>. Zero when the answer is the frontier NODE, which has
-            /// no doorway identity and is stamped by <c>SearchGoal</c>'s own <c>_visited</c> map.
-            ///
-            /// The board's "standing on it IS having tried it" stamp goes with the rest: the
-            /// candidate is still skipped by the same distance test, so the CHOICE is unchanged and
-            /// only a stamp nothing issued is no longer spent.
+            /// #1018 S4 (fix batch 1, B3), #1305 J3 R32: this method PROVES and records nothing; an
+            /// issue happens only when the idle Action takes the FrontierTile successor, which may be
+            /// never. The room beyond the chosen doorway comes back in <paramref name="room"/> (-1 for
+            /// the frontier NODE, which <c>SearchGoal</c>'s own <c>_visited</c> map stamps) and
+            /// <see cref="NoteFrontierTaken"/> adds it to his swept rooms. A doorway into a room he
+            /// swept or was sent into is never chosen; an opening the graph cannot match to a room
+            /// (-1) stays eligible, because every listed doorway joins a real tile and it may be the
+            /// only way on.
             /// </summary>
-            private bool TryIdleIntentDestination(BlacksiteSoldierAI soldier, BlacksiteIdleGoal choice,
-                Vector3 frontier, out Vector3 point, out string source, out long doorwayKey)
+            private bool TryIdleIntentDestination(BlacksiteSoldierAI soldier, Duty duty, BlacksiteIdleGoal choice,
+                Vector3 frontier, out Vector3 point, out string source, out int room)
             {
                 point = soldier.transform.position; source = BlacksiteDiagnosticFormat.None;
-                doorwayKey = 0L;
+                room = -1;
                 if (choice == BlacksiteIdleGoal.Frontier
                     && Vector3.ProjectOnPlane(frontier - soldier.transform.position, Vector3.up).magnitude
                         > BlacksiteArrivalPolicy.MinDestinationChange)
@@ -674,59 +674,37 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 // Still honoured when the planner does know the way in: a member with nowhere to be
                 // should not be sent back through the door the squad entered by.
                 bool hasEntry = _manifest.TryEntryDoorway(out Vector3 entry) && IsOwnDoorway(doorways, entry);
-                ulong id = soldier.NetworkObjectId;
                 float best = float.PositiveInfinity;
                 bool bestUnexplored = false;
-                long bestKey = 0;
                 for (int i = 0; i < doorways.Count; i++)
                 {
                     Vector3 candidate = doorways[i];
                     if (hasEntry && NearIdleSweepTarget(candidate, entry)) continue;
-                    long key = DoorwayKey(candidate);
-                    if (_manifest._idleDoorwayVisited.TryGetValue((id, key), out float visited)
-                        && Time.time - visited < IdleDoorwayVisitedSeconds) continue;
+                    int across = planner.TileAcrossDoorway(tile, candidate);
+                    if (across >= 0 && duty.SweptTiles.Contains(across)) continue;
                     float distance = Vector3.ProjectOnPlane(candidate - soldier.transform.position, Vector3.up).magnitude;
                     // Standing on it IS having tried it, so it is skipped - by the same distance
-                    // test the board used. The stamp that went with it is now
-                    // NoteFrontierTaken's (B3), and this candidate is never issued, so nothing
-                    // spends it.
+                    // test the board used.
                     if (distance <= BlacksiteArrivalPolicy.MinDestinationChange) continue;
                     if (!NavMesh.SamplePosition(candidate, out var nav, BlacksiteArrivalPolicy.AgentRadius * 2f, NavMesh.AllAreas)) continue;
-                    int across = planner.TileAcrossDoorway(tile, candidate);
                     bool unexplored = across >= 0 && !planner.IsTileExplored(across);
                     if (bestUnexplored && !unexplored) continue;
                     if (unexplored == bestUnexplored && distance >= best) continue;
-                    best = distance; bestUnexplored = unexplored; bestKey = key;
+                    best = distance; bestUnexplored = unexplored; room = across;
                     point = nav.position; source = unexplored ? "frontierDoorway" : "knownDoorway";
                 }
-                if (best == float.PositiveInfinity) return false;
-                doorwayKey = bestKey;
-                return true;
+                return best < float.PositiveInfinity;
             }
 
             /// <summary>
-            /// #1018 S4 (fix batch 1, B3): the doorway this member's FrontierTile successor would
-            /// walk to, so the idle Action's body can spend its stamp when it actually issues it.
-            /// Zero, and false, when the proved frontier is a node rather than a doorway.
+            /// #1305 J3 R32: the idle Action took this member's FrontierTile successor, so the room
+            /// beyond its doorway joins his swept rooms. Without it a routeless member alternates
+            /// between the two openings of a corridor and calls it progress.
             /// </summary>
-            internal bool TryGetFrontierDoorway(ulong member, out long doorway)
+            internal void NoteFrontierTaken(ulong member)
             {
-                doorway = _duties.TryGetValue(member, out var duty) ? duty.FrontierDoorway : 0L;
-                return doorway != 0L;
-            }
-
-            /// <summary>
-            /// #1018 S4 (fix batch 1, B3): the ISSUE half of #990 S16 D3's doorway memory. Called by
-            /// the idle Action when it commits the FrontierTile successor, never by a prove, so a
-            /// doorway is spent for <see cref="IdleDoorwayVisitedSeconds"/> only once a member has
-            /// actually been sent to it. Without it a routeless member alternates between the two
-            /// openings of a corridor and calls it progress; with it spent on a prove instead, a
-            /// routed squad retired every doorway of the room it was standing in.
-            /// </summary>
-            internal void NoteFrontierTaken(ulong member, long doorway)
-            {
-                if (doorway == 0L) return;
-                _manifest._idleDoorwayVisited[(member, doorway)] = Time.time;
+                if (_duties.TryGetValue(member, out var duty) && duty.FrontierRoom >= 0)
+                    duty.SweptTiles.Add(duty.FrontierRoom);
             }
 
             /// <summary>The doorway the committed route leaves this member's own room by.</summary>
@@ -1157,9 +1135,21 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 float step = 360f / BlacksitePatrolPolicy.CandidateBearings;
                 var radii = BlacksitePatrolPolicy.CandidateRadii;
                 int rejected = 0;
-                for (int ring = 0; ring < radii.Length; ring++)
+                // NEW-15: cap single-frame TryPatrolLoop NavMesh paths and wall-clock time so
+                // building a 4-point patrol loop cannot stall 1 frame on 36 synchronous paths + 72 linecasts.
+                int pathChecks = 0;
+                long patrolStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                long patrolBudgetTicks = (long)(System.Diagnostics.Stopwatch.Frequency * 0.0025);
+                bool patrolBudgetHit = false;
+                for (int ring = 0; ring < radii.Length && !patrolBudgetHit; ring++)
                     for (int b = 0; b < BlacksitePatrolPolicy.CandidateBearings; b++)
                     {
+                        if (_patrolCandidates.Count >= 12 || pathChecks >= 16
+                            || (_patrolCandidates.Count >= 4 && System.Diagnostics.Stopwatch.GetTimestamp() - patrolStartTicks >= patrolBudgetTicks))
+                        {
+                            patrolBudgetHit = true;
+                            break;
+                        }
                         // Alternate rings are staggered half a bearing so the rings do not line up
                         // into spokes, which is where the spacing test would refuse them all.
                         float angle = b * step + (ring % 2) * step * .5f;
@@ -1171,7 +1161,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                             || BlacksiteHullBlockers.InsideGroundFootprint(ship.LandingPosition, ship.LandingRotation,
                                 nav.position, BlacksiteHullBlockers.GuardClearance)
                             || !BlacksitePhysicalStep.CanOccupy(soldier.transform, nav.position, mask)
-                            || !BlacksiteReachability.Walk(BlacksiteTraveller.Soldier(soldier), anchorNav, nav.position, _patrolPath).Reachable)
+                            // #1305 J3 (R32): a post whose outward look (PatrolOutward's bearing) is not clear (the hold look rule).
+                            || Physics.Raycast(nav.position + Vector3.up * BlacksiteIdlePolicy.EyeMetres, Vector3.ProjectOnPlane(nav.position - anchor,
+                                Vector3.up).normalized, BlacksiteIdlePolicy.ClearLookMetres, mask, QueryTriggerInteraction.Ignore))
+                        { rejected++; continue; }
+                        pathChecks++;
+                        if (!BlacksiteReachability.Walk(BlacksiteTraveller.Soldier(soldier), anchorNav, nav.position, _patrolPath).Reachable)
                         { rejected++; continue; }
                         int cornerCount = PatrolPathCorners();
                         float route = 0f; bool crossesHull = false;
@@ -1444,25 +1439,33 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 if (tile >= 0)
                 {
                     var doorways = planner.DoorwayTargets(tile);
+                    var corners = planner.CornerTargets(tile);
+                    // #1305 J3 R32: a room he swept in an earlier sweep is watched through its doorways only
+                    // while the raid lasts; every look is taken from the room-centre side (the corners' mean).
+                    bool swept = !duty.SweptTiles.Add(tile) && !soldier.IsFacingSweeping
+                        && !_manifest.Returning && !soldier.IsRaidWithdrawing;
+                    Vector3 sum = Vector3.zero;
+                    for (int i = 0; i < corners.Count; i++) sum += corners[i];
+                    Vector3? centre = corners.Count > 0 ? sum / corners.Count : (Vector3?)null;
                     Vector3 hop = Vector3.zero;
                     bool hasHop = planner.NextRoom >= 0
                         && TryHopDoorway(planner, tile, planner.LeadWaypoint, out hop);
                     // The way in only counts when it is a doorway of THIS room.
                     bool hasEntry = _manifest.TryEntryDoorway(out Vector3 entry) && IsOwnDoorway(doorways, entry);
-                    if (hasHop) AddIdleSweepTarget(hop, BlacksiteSoldierAI.FacingSweepDoorwayKind);
+                    if (hasHop) AddIdleSweepTarget(RoomSide(hop, centre), BlacksiteSoldierAI.FacingSweepDoorwayKind);
                     for (int i = 0; i < doorways.Count; i++)
                     {
                         if (hasHop && NearIdleSweepTarget(doorways[i], hop)) continue;
                         if (hasEntry && NearIdleSweepTarget(doorways[i], entry)) continue;
-                        AddIdleSweepTarget(doorways[i], BlacksiteSoldierAI.FacingSweepDoorwayKind);
+                        AddIdleSweepTarget(RoomSide(doorways[i], centre), BlacksiteSoldierAI.FacingSweepDoorwayKind);
                     }
                     // Last, and only when it is not also the way on: a room with one doorway is a
                     // dead end, and the way in is the only thing there is to watch.
                     if (hasEntry && !(hasHop && NearIdleSweepTarget(entry, hop)))
-                        AddIdleSweepTarget(entry, BlacksiteSoldierAI.FacingSweepDoorwayKind);
-                    var corners = planner.CornerTargets(tile);
-                    for (int i = 0; i < corners.Count; i++)
-                        AddIdleSweepTarget(corners[i], BlacksiteSoldierAI.FacingSweepCornerKind);
+                        AddIdleSweepTarget(RoomSide(entry, centre), BlacksiteSoldierAI.FacingSweepDoorwayKind);
+                    if (!swept)
+                        for (int i = 0; i < corners.Count; i++)
+                            AddIdleSweepTarget(RoomSide(corners[i], centre), BlacksiteSoldierAI.FacingSweepCornerKind);
                 }
                 else
                 {
@@ -1502,6 +1505,17 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             // this is an identity test, not a tolerance to tune.
             private static bool NearIdleSweepTarget(Vector3 a, Vector3 b)
                 => Vector3.SqrMagnitude(a - b) <= 0.0025f;
+
+            // #1305 J3 R32: a look point pulled CornerInsetMetres toward the room centre, never past it,
+            // so no idle look is aimed into a wall; with no centre known it stays where it is.
+            private static Vector3 RoomSide(Vector3 point, Vector3? centre)
+            {
+                if (!centre.HasValue) return point;
+                Vector3 inward = centre.Value - point; inward.y = 0f;
+                float metres = inward.magnitude;
+                return metres <= BlacksiteSquadRoutePlanner.CornerInsetMetres
+                    ? point + inward : point + inward * (BlacksiteSquadRoutePlanner.CornerInsetMetres / metres);
+            }
 
             /// <summary>This member's place in the squad's formation, by the same rule #955 uses.</summary>
             private BlacksiteSoldierTacticalRole RouteRole(BlacksiteSoldierAI soldier)

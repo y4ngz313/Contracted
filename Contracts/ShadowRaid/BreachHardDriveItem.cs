@@ -13,6 +13,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             new NetworkVariable<int>((int)MoonContractType.None);
         private readonly NetworkVariable<ulong> _missionNetworkId =
             new NetworkVariable<ulong>(0UL);
+        // Unused, but kept: removing it would change this behaviour's NetworkVariable list on the wire.
         private readonly NetworkVariable<bool> _eventCreated =
             new NetworkVariable<bool>(false);
         private readonly NetworkVariable<bool> _found =
@@ -28,10 +29,11 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         private ulong _lastAppliedSoldierCarrierId;
         private bool _lastAppliedExtracted;
         private bool _everSoldierCarriedServer;
+        private int _spawnedRoundToken = -1;
 
         internal MoonContractType OriginContract => (MoonContractType)_originContract.Value;
+        internal bool BelongsToCurrentRound => _spawnedRoundToken == ShadowRaidRoundRegistry.CurrentRound;
         internal ulong MissionNetworkId => _missionNetworkId.Value;
-        internal bool EventCreated => _eventCreated.Value;
         internal bool Found => _found.Value;
         internal ulong SoldierCarrierNetworkId => _soldierCarrierId.Value;
         internal bool Extracted => _extracted.Value;
@@ -83,6 +85,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
         public override void OnNetworkSpawn()
         {
             base.OnNetworkSpawn();
+            _spawnedRoundToken = ShadowRaidRoundRegistry.CurrentRound;
             _found.OnValueChanged += OnFoundChanged;
             _soldierCarrierId.OnValueChanged += OnSoldierCarrierChanged;
             _extracted.OnValueChanged += OnExtractedChanged;
@@ -106,47 +109,19 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             EnsureRuntimeParts();
             EnsureScrapValue();
             ApplyReplicatedPhysicalState(force: false);
-            TrackHeldFrameDiagnostic();
             if (IsServer && !_found.Value && HasPlayerTouched)
                 ReportFoundServer("server item state");
         }
 
-        // #789 diagnostic: one hand-frame measurement half a second after each pickup, once vanilla
-        // has parented the drive to the holder's item anchor. Bounded per item.
-        private float _heldFrameLogAt;
-        private int _heldFrameLogsEmitted;
-        private bool _wasPlayerHeldLastFrame;
-        private const int MaxHeldFrameLogs = 3;
-
-        private void TrackHeldFrameDiagnostic()
-        {
-            bool held = _prop != null && _prop.playerHeldBy != null && (_prop.isHeld || _prop.parentObject != null);
-            if (held && !_wasPlayerHeldLastFrame)
-                _heldFrameLogAt = Time.time + 0.5f;
-            else if (!held)
-                _heldFrameLogAt = 0f;
-            _wasPlayerHeldLastFrame = held;
-
-            if (!held || _heldFrameLogAt <= 0f || Time.time < _heldFrameLogAt || _heldFrameLogsEmitted >= MaxHeldFrameLogs)
-                return;
-
-            _heldFrameLogAt = 0f;
-            _heldFrameLogsEmitted++;
-            Transform visual = transform.Find("BreachHardDriveVisual");
-            HeldItemFrameDiagnostics.Log("[MoonContracts.Blacksite] Hard drive", _prop, visual, "hard drive");
-        }
-
         internal void ConfigureObjectiveServer(
             MoonContractType originContract,
-            ulong missionNetworkId,
-            bool eventCreated)
+            ulong missionNetworkId)
         {
             if (!IsServer)
                 return;
 
             _originContract.Value = (int)originContract;
             _missionNetworkId.Value = missionNetworkId;
-            _eventCreated.Value = eventCreated;
             _extracted.Value = false;
             if (_found.Value)
                 ApplyFoundLocal("objective configured");
@@ -157,7 +132,6 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             if (!IsServer)
                 return;
             _missionNetworkId.Value = 0UL;
-            _eventCreated.Value = false;
         }
 
         internal bool SetSoldierCarrierServer(
@@ -184,7 +158,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             _everSoldierCarriedServer = true;
             _extracted.Value = false;
             ApplyReplicatedPhysicalState(force: true);
-            // #1219 B3: while the Blacksite manifest holds this drive, its ShadowDrive record is the
+            // While the Blacksite manifest holds this drive, its ShadowDrive record is the
             // custody truth and ReconcileDriveCarriers is the one writer of the mission's
             // (SoldierHeld, carrier) pair; only a drive outside the manifest reports it here.
             if (TryGetMission(out BlacksiteRetrievalMissionController mission) && !mission.Objectives.ContainsObject(NetworkObjectId))
@@ -211,41 +185,12 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             _extracted.Value = false;
             BlacksiteDriveCarrier.ApplyLooseVisual(this, worldPosition);
             ApplyDriveDropClientRpc(worldPosition);
-            // #1219 B3: the manifest's record says Loose for a drive it holds (ReconcileDriveCarriers).
+            // The manifest's record says Loose for a drive it holds (ReconcileDriveCarriers).
             if (TryGetMission(out BlacksiteRetrievalMissionController mission) && !mission.Objectives.ContainsObject(NetworkObjectId))
                 mission.SetDriveStateServer(BlacksiteHardDriveState.Loose, 0UL);
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts.Blacksite] Carrier dropped hard drive at reachable point {worldPosition}. reason={reason}.");
             return true;
-        }
-
-        internal bool MarkExtractedServer(Transform extractionAnchor)
-        {
-            if (!IsServer || extractionAnchor == null || _soldierCarrierId.Value == 0UL)
-                return false;
-
-            _soldierCarrierId.Value = 0UL;
-            _extracted.Value = true;
-            BlacksiteDriveCarrier.ApplyExtractedVisual(this, extractionAnchor);
-            ApplyExtractedClientRpc();
-            if (TryGetMission(out BlacksiteRetrievalMissionController mission))
-                mission.SetDriveStateServer(BlacksiteHardDriveState.Extracted, 0UL);
-            return true;
-        }
-
-        internal bool ShouldCleanupUntouchedEventDrive()
-        {
-            EnsureRuntimeParts();
-            return _prop != null
-                   && BlacksiteRetrievalRules.ShouldCleanupUntouchedEventDrive(
-                       _eventCreated.Value,
-                       _prop.isHeld,
-                       _prop.isPocketed,
-                       _prop.hasBeenHeld,
-                       _prop.heldByPlayerOnServer,
-                       _prop.isInShipRoom,
-                       _prop.isInElevator,
-                       _soldierCarrierId.Value != 0UL || _extracted.Value);
         }
 
         internal BlacksiteHardDriveState GetPhysicalState(out ulong carrierNetworkId)
@@ -405,7 +350,7 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
             if (!IsServer || _found.Value)
                 return;
             _found.Value = true;
-            // #406: "Recover the hard drive" is a named objective and paid nothing. The finder is
+            // "Recover the hard drive" is a named objective. The finder is
             // whoever is holding it at the moment the server calls it recovered; a drive reported
             // found with no carrier (already in the ship, or soldier-carried) pays crew-wide.
             // Only the ShadowRaid drive publishes: a Blacksite Retrieval drive is a different
@@ -427,8 +372,13 @@ namespace Y4NGZCompany.Contracts.ShadowRaid
 
         private void OnFoundChanged(bool _, bool found)
         {
-            if (found)
-                ApplyFoundLocal("replicated state change");
+            if (!found) return;
+            // OnNetworkSpawn restores existing progress silently. Only this live
+            // transition plays the short confirmation at the drive itself.
+            if (!_reportedLocal && OriginContract == MoonContractType.ShadowRaid
+                && HUDManager.Instance?.scanSFX is AudioClip clip)
+                GetComponent<AudioSource>()?.PlayOneShot(clip, 0.22f);
+            ApplyFoundLocal("replicated state change");
         }
 
         private void ApplyFoundLocal(string source)

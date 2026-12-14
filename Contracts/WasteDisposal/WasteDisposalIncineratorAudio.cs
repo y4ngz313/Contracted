@@ -1,11 +1,13 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using BepInEx;
 using UnityEngine;
 using UnityEngine.Networking;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Assets;
+using Y4NGZCompany.Contracts._Shared;
 
 namespace Y4NGZCompany.Contracts.WasteDisposal
 {
@@ -41,16 +43,17 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         private AudioClip _itemPlace2;
         private AudioClip _ember1;
         private AudioClip _ember2;
-        private WasteDisposalIncineratorController.IncineratorState _state;
+        private IncineratorState _state;
         private bool _hasState;
-        private bool _doorIsOpen;
-        private bool _hasDoorState;
+        private IncineratorDoorTransition _feedDoor;
+        private IncineratorDoorTransition _ashDoor;
+        private static readonly HashSet<string> MissingClips = new HashSet<string>();
 
         internal void Initialize(Transform socket)
         {
             transform.position = socket != null ? socket.position : transform.position;
             _idleVolume = 0.20f;
-            _burnVolume = 0.58f;
+            _burnVolume = 0.43f;
             _idle = CreateSource("IdleLoop", loop: true, volume: _idleVolume, maxDistance: 26f);
             _burn = CreateSource("BurnLoop", loop: true, volume: _burnVolume, maxDistance: 42f);
             _oneShot = CreateSource("IncineratorCues", loop: false, volume: 0.78f, maxDistance: 40f);
@@ -62,50 +65,76 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             StartCoroutine(LoadAll());
         }
 
-        internal void SetState(WasteDisposalIncineratorController.IncineratorState state)
+        internal void SetState(IncineratorState state)
         {
-            bool transition = _hasState && _state != state;
+            // Multiple replicated fields refresh the rig for a single transition.
+            // Do not restart a scheduled loop or cancel its fade on duplicate refresh.
+            if (_hasState && _state == state) return;
+            bool transition = _hasState;
+            bool repaired = transition && _state == IncineratorState.Malfunctioned;
             _state = state;
             _hasState = true;
 
             switch (state)
             {
-                case WasteDisposalIncineratorController.IncineratorState.Loading:
-                case WasteDisposalIncineratorController.IncineratorState.Paused:
+                case IncineratorState.Loading:
+                case IncineratorState.Paused:
                     StopBurn();
                     PlayIdle();
                     break;
-                case WasteDisposalIncineratorController.IncineratorState.Malfunctioned:
+                case IncineratorState.Malfunctioned:
                     StopBurn();
                     PlayIdle();
                     // Driven by the replicated state, so every peer hears the fault once.
                     if (transition) PlayMalfunctionCue();
                     break;
-                case WasteDisposalIncineratorController.IncineratorState.Burning:
+                case IncineratorState.Burning:
                     StopIdle();
-                    if (transition)
+                    // The repair button pulse already supplies the confirmation
+                    // click. Resume the loop without replaying the ignition.
+                    if (transition && !repaired)
                         StartBurnTransition();
                     else
                         PlayBurnLoopNow();
                     break;
-                case WasteDisposalIncineratorController.IncineratorState.Complete:
+                case IncineratorState.Complete:
                     StopIdle();
                     StopBurn();
-                    if (transition && _complete != null)
-                        _oneShot.PlayOneShot(_complete, 0.9f);
+                    if (transition)
+                    {
+                        if (_complete != null) _oneShot.PlayOneShot(_complete, 3.5f);
+                        if (_itemPlace1 != null) _oneShot.PlayOneShot(_itemPlace1, 1.8f);
+                    }
                     break;
             }
         }
 
         internal void SetDoorOpen(bool open)
         {
-            bool changed = _hasDoorState && _doorIsOpen != open;
-            _doorIsOpen = open;
-            _hasDoorState = true;
-            if (!changed || _oneShot == null)
-                return;
+            if (_feedDoor.ChangeTo(open))
+                PlayDoorCue(open);
+        }
+
+        internal void SetAshDoorOpen(bool open)
+        {
+            if (_ashDoor.ChangeTo(open))
+                PlayDoorCue(open);
+        }
+
+        private void PlayDoorCue(bool open)
+        {
             AudioClip clip = open ? _doorOpenClip : _doorClose;
-            if (clip != null) _oneShot.PlayOneShot(clip, 0.72f);
+            if (clip != null && _oneShot != null)
+                // Source peaks are -23 dBFS open and 0 dBFS closed.
+                _oneShot.PlayOneShot(clip, open ? 5f : 0.34f);
+            else
+                WarnMissingClip(open ? "door_open.wav" : "door_close.wav");
+        }
+
+        private static void WarnMissingClip(string fileName)
+        {
+            if (MissingClips.Add(fileName))
+                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.WasteDisposal] Required audio unavailable: {fileName}");
         }
 
         internal void PlayStartButton()
@@ -127,7 +156,17 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
         internal void PlayEmber(int index)
         {
             AudioClip clip = index % 2 == 0 ? _ember1 : _ember2;
-            if (clip != null) _oneShot.PlayOneShot(clip, 0.68f);
+            if (clip != null) _oneShot.PlayOneShot(clip, 0.4f);
+        }
+
+        // A3-F8: short low clunk/buzz when START is refused.
+        internal void PlayRefusedStartCue()
+        {
+            if (_fault != null && _buttonStop != null)
+            {
+                _fault.pitch = 0.68f;
+                _fault.PlayOneShot(_buttonStop, 0.72f);
+            }
         }
 
         private AudioSource CreateSource(string name, bool loop, float volume, float maxDistance)
@@ -147,7 +186,28 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
 
         private void PlayMalfunctionCue()
         {
-            if (_fault != null && _buttonStop != null) _fault.PlayOneShot(_buttonStop, 0.95f);
+            if (_fault == null)
+                return;
+
+            // B6-F14: play a distinct fault warning alarm rather than only reusing the pitched-down stop button.
+            HUDManager hud = HUDManager.Instance;
+            AudioClip warning = hud != null && hud.warningSFX != null && hud.warningSFX.Length > 0
+                ? hud.warningSFX[0]
+                : null;
+            if (warning != null)
+            {
+                _fault.pitch = 0.85f;
+                _fault.PlayOneShot(warning, 0.9f);
+                if (_buttonStop != null)
+                    _fault.PlayOneShot(_buttonStop, 0.45f);
+                return;
+            }
+
+            if (_buttonStop != null)
+            {
+                _fault.pitch = 0.72f;
+                _fault.PlayOneShot(_buttonStop, 0.95f);
+            }
         }
 
         private void PlayIdle()
@@ -173,7 +233,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             CancelFade(ref _burnFade, _burn, _burnVolume);
             if (_burn != null) _burn.Stop();
             if (_burnStart != null)
-                _oneShot.PlayOneShot(_burnStart, 0.92f);
+                _oneShot.PlayOneShot(_burnStart, 0.46f);
             if (_burnLoop == null)
                 return;
             _burn.clip = _burnLoop;
@@ -248,7 +308,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             yield return LoadClip("bake_complete.ogg", value => _complete = value);
             yield return LoadClip("button_start.ogg", value => _buttonStart = value);
             yield return LoadClip("button_stop.ogg", value => _buttonStop = value);
-            yield return LoadClip("door_open.ogg", value => _doorOpenClip = value);
+            yield return LoadClip("door_open.wav", value => _doorOpenClip = value, "door_open.ogg");
             yield return LoadClip("door_close.wav", value => _doorClose = value);
             yield return LoadClip("item_place_01.ogg", value => _itemPlace1 = value);
             yield return LoadClip("item_place_02.wav", value => _itemPlace2 = value);
@@ -257,15 +317,15 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
 
             if (!_hasState)
                 yield break;
-            if (_state == WasteDisposalIncineratorController.IncineratorState.Burning)
+            if (_state == IncineratorState.Burning)
                 PlayBurnLoopNow();
-            else if (_state == WasteDisposalIncineratorController.IncineratorState.Loading
-                     || _state == WasteDisposalIncineratorController.IncineratorState.Paused
-                     || _state == WasteDisposalIncineratorController.IncineratorState.Malfunctioned)
+            else if (_state == IncineratorState.Loading
+                     || _state == IncineratorState.Paused
+                     || _state == IncineratorState.Malfunctioned)
                 PlayIdle();
         }
 
-        private IEnumerator LoadClip(string fileName, Action<AudioClip> assign)
+        private IEnumerator LoadClip(string fileName, Action<AudioClip> assign, string looseFallback = null)
         {
             AudioClip bundled = CompressedContractAudio.Load("contracts/" + AudioFolder + "/" + fileName);
             if (bundled != null)
@@ -274,54 +334,19 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 yield break;
             }
 
-            string path = ResolveAudioPath(fileName);
+            string path = ContractAudioLoader.ResolveContractAudioPath(AudioFolder, fileName)
+                ?? (looseFallback != null ? ContractAudioLoader.ResolveContractAudioPath(AudioFolder, looseFallback) : null);
             if (string.IsNullOrEmpty(path))
             {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.WasteDisposal] Audio file missing: {fileName}");
+                WarnMissingClip(fileName);
                 yield break;
             }
 
-            using (UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, GetAudioType(path)))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts.WasteDisposal] Failed loading '{fileName}': {request.error}");
-                    yield break;
-                }
-
-                AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
-                if (clip == null)
-                    yield break;
-                clip.name = "LGU_Incinerator_" + Path.GetFileNameWithoutExtension(fileName);
-                assign?.Invoke(clip);
-            }
-        }
-
-        private static AudioType GetAudioType(string path)
-        {
-            string extension = Path.GetExtension(path)?.ToLowerInvariant();
-            if (extension == ".ogg") return AudioType.OGGVORBIS;
-            if (extension == ".mp3") return AudioType.MPEG;
-            return AudioType.WAV;
-        }
-
-        private static string ResolveAudioPath(string fileName)
-        {
-            string assemblyDir = Path.GetDirectoryName(typeof(ContractsBootstrap).Assembly.Location) ?? string.Empty;
-            string[] candidates =
-            {
-                Path.Combine(assemblyDir, "ContractAudio", AudioFolder, fileName),
-                Path.Combine(Paths.PluginPath, "Y4NGZCompany", "ContractAudio", AudioFolder, fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", "ContractAudio", AudioFolder, fileName),
-                Path.Combine(Paths.PluginPath, "ContractAudio", AudioFolder, fileName),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ContractAudio", AudioFolder, fileName),
-            };
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                if (File.Exists(candidates[i])) return candidates[i];
-            }
-            return null;
+            yield return ContractAudioLoader.LoadClipCoroutine(
+                path,
+                assign,
+                _ => WarnMissingClip(fileName),
+                clipName: "LGU_Incinerator_" + Path.GetFileNameWithoutExtension(fileName));
         }
     }
 }

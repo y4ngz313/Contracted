@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
 
-using Y4NGZCompany.Contracts.Defuse;
 using Y4NGZCompany.Contracts.PestControl;
 using Y4NGZCompany.Contracts.ShadowRaid;
 using Y4NGZCompany.Contracts.WasteDisposal;
@@ -95,8 +94,6 @@ namespace Y4NGZCompany.Facility.Interior.Placement.Authored
             string kind = AuthoredInteriorPlacementKinds.Normalize(objectKind);
             switch (kind)
             {
-                case AuthoredInteriorPlacementKinds.DeadDropBomb:
-                    return DefuseContract.CreatePlacementPreview();
                 case AuthoredInteriorPlacementKinds.Mainframe:
                 case AuthoredInteriorPlacementKinds.Vault:
                     // Both fixtures moved to LethalCCTV in #393; it registers the factory.
@@ -217,14 +214,18 @@ namespace Y4NGZCompany.Facility.Interior.Placement.Authored
         /// </summary>
         private static GameObject CreatePestTrapPreview()
         {
+            float footprint = PestControlTrapPlacer.MinFootprintMeters;
+            EditGhostLeverPose(footprint, out Vector3 leverPosition, out float leverYaw);
             PestControlTrapPreview preview = PestControlTrapAssembler.Build(
                 null,
                 "Y4NGZDebug_PestTrapPreview",
                 Vector3.zero,
                 0f,
-                PestControlTrapPlacer.MinFootprintMeters,
+                footprint,
                 PestControlTrapAssembler.RequiredCeilingMeters,
-                interactive: false);
+                interactive: false,
+                leverPosition: leverPosition,
+                leverYaw: leverYaw);
             if (preview == null)
                 return null;
 
@@ -236,6 +237,19 @@ namespace Y4NGZCompany.Facility.Interior.Placement.Authored
             ConvertLineRenderersToLocalSpace(root);
             StripPlacementPreview(root);
             return root;
+        }
+
+        /// <summary>
+        /// DISPLAY ONLY, for the edit-session ghost: a nominal lever straight out of the cage's local
+        /// +Z at the largest outset, at floor height, for a ghost built at the origin with yaw 0. The
+        /// ghost has no world to solve against, so this only shows the lever's scale beside the
+        /// cage. It is not a placement and must never feed gameplay: a live trap's lever stands at
+        /// the pose the host validated (<see cref="PestControlCageSite.TrySelectLeverYaw"/>).
+        /// </summary>
+        private static void EditGhostLeverPose(float footprintMeters, out Vector3 leverPosition, out float leverYaw)
+        {
+            leverPosition = new Vector3(0f, 0f, footprintMeters * 0.5f + PestControlCageSite.LeverOutsetMeters);
+            leverYaw = 0f;
         }
 
         /// <summary>Rewrites every rope into its renderer's local space so the whole assembly

@@ -1,15 +1,25 @@
 using System;
 using System.Collections.Generic;
+using Y4NGZCore.Modules.Quota;
 
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>#1203: which bottom row the debug report preview renders.</summary>
     internal enum PerformanceReportPreviewVariant
     {
-        /// <summary>SCRAP, CONTRACT, HAZARD PAY, CASUALTIES, REVISED QUOTA, GRADE.</summary>
+        /// <summary>
+        /// A hazard-pay round: SCRAP, CONTRACT, DEATHS, QUOTA, GRADE, the quota lowered. The name is #1203's; the
+        /// row has had five cells since #1684 S5 dropped the HAZARD PAY cell.
+        /// </summary>
         SixCells,
-        /// <summary>The same row without HAZARD PAY.</summary>
+        /// <summary>The same row on a round without hazard pay, the quota raised.</summary>
         FiveCells,
+        /// <summary>
+        /// The <see cref="FiveCells"/> round with up to eight crew rows (MoreCompany): the four rows the other
+        /// variants show, then a German Coroner cause, a Coroner joke kept under one act line, a joke left out under
+        /// three XP lines and an act line alone.
+        /// </summary>
+        EightRows,
     }
 
     /// <summary>The vanilla crew-state icon a preview row shows.</summary>
@@ -29,7 +39,11 @@ namespace Y4NGZCompany.Contracts._Shared
         internal string VanillaNotes;
         /// <summary>The note block Company composes for the slot (the report's PlayerNotes entry).</summary>
         internal string CompanyNote;
-        /// <summary>Stands in for Company's round-stat XP note candidates on a slot with a ledger.</summary>
+        /// <summary>
+        /// Stands in for Company's round-stat note candidates for the slot
+        /// (<c>MoonContractRoundStats.BuildXpNoteCandidates</c>): a dead crew member's death line,
+        /// and the ledger slot's act lines.
+        /// </summary>
         internal IReadOnlyList<PerformanceReportNoteEntry> XpNoteCandidates = Array.Empty<PerformanceReportNoteEntry>();
         /// <summary>A protocol-1 ledger snapshot, or null keys when the slot has none.</summary>
         internal string[] SourceKeys;
@@ -47,17 +61,36 @@ namespace Y4NGZCompany.Contracts._Shared
     /// in-game half lives in <c>PerformanceReportPreview</c>.
     ///
     /// The sample exercises what layout work on the report needs: a contract title, four
-    /// named crew rows, Notes with XP amounts, a Coroner-style cause of death on a dead crew
-    /// member, one slot (the local player's, as in a real round) whose XP ledger fills the
-    /// #1200 Your XP panel - ten entries with long labels, a hidden crew award and an Other
-    /// work remainder - and a bottom row with or without HAZARD PAY. The
-    /// revised quota rises in one variant and falls in the other, so both arrows are seen.
+    /// named crew rows whose Notes take every Upgrades#671 case - the local slot's three largest
+    /// XP sources from its ledger, a slot without a ledger showing Company's top act line without
+    /// its amount, a dead crew member's death line over an act line, and a Coroner cause of death
+    /// that wraps onto three lines, first and as its bare sentence (no heading, no leading
+    /// marker, no tags) - and a hazard-pay round or one without. The local player's ledger (as
+    /// in a real round) holds ten entries: labels past the 19-character budget, a crew award the
+    /// Notes never list and a total above what they list. The revised quota rises in one variant
+    /// and falls in the other, so both arrows are seen. #1702 S2b: under the cells, the objective
+    /// line and the contract's reward receipts: three, one a line, in one variant, and the most a
+    /// plan holds, two to a line, in the other.
+    /// The eight-row variant adds four more crew rows past vanilla's four
+    /// (<see cref="PerformanceReportPreviewVariant.EightRows"/>), as many as the HUD has slots.
     /// </summary>
     internal sealed class PerformanceReportPreviewSample
     {
+        /// <summary>The most rows <see cref="PerformanceReportPreviewVariant.SixCells"/> and FiveCells show.</summary>
         internal const int MaxRows = 4;
-        internal const string CoronerNotes = "Notes: \nCause of Death:\n* Mauled by a Bracken.";
+        /// <summary>The most rows <see cref="PerformanceReportPreviewVariant.EightRows"/> shows: MoreCompany's on-screen slots.</summary>
+        internal const int MaxEightRows = 8;
+        // Coroner's cause, long enough to wrap onto three lines of the vanilla Notes slot.
+        internal const string CoronerNotes =
+            "Notes: \nCause of Death:\n* Dragged off into the dark by a Bracken while carrying the apparatus back out.";
+        // Coroner's German cause, as Strings_de.xml writes a dead player's slot.
+        internal const string GermanCoronerNotes = "Todesursache: \n* Hat die Landmine für einen Teller gehalten.\n";
+        // Coroner's jokes for living players, under vanilla's heading; both invented.
+        internal const string KeptJokeNotes = "Notes: \n* Waved at the turret.\n";
+        internal const string DroppedJokeNotes = "Notes: \n* Hid in the ship all day.\n";
         private const string VanillaNotesHeader = "Notes: \n";
+        private const int SampleSideObjectivesAvailable = 2;
+        private const int SampleSideObjectivesCompleted = 1;
 
         internal PerformanceReportPreviewVariant Variant;
         internal string ContractName;
@@ -72,6 +105,14 @@ namespace Y4NGZCompany.Contracts._Shared
         internal int ScrapCollected;
         internal int ScrapInLevel;
         internal string Grade;
+        /// <summary>#1684: optional objectives presented and completed (the footer line), 1 of 2.</summary>
+        internal int SideObjectivesAvailable;
+        internal int SideObjectivesCompleted;
+        /// <summary>
+        /// #1702 S2b: what the sample contract's reward effects did, as the footer prints them
+        /// (<c>ContractEffectText.Format</c>).
+        /// </summary>
+        internal IReadOnlyList<string> FooterReceiptLines;
         /// <summary>The slot carrying the ledger; the local player's slot when it fits.</summary>
         internal int XpSlot;
         internal IReadOnlyList<PerformanceReportPreviewRow> Rows;
@@ -87,7 +128,8 @@ namespace Y4NGZCompany.Contracts._Shared
             int localSlot,
             string localName)
         {
-            int rowCount = Math.Max(0, Math.Min(MaxRows, slotCount));
+            int rowCount = Math.Max(0, Math.Min(
+                variant == PerformanceReportPreviewVariant.EightRows ? MaxEightRows : MaxRows, slotCount));
             int xpSlot = localSlot >= 0 && localSlot < rowCount ? localSlot : 0;
             bool hazardPay = variant == PerformanceReportPreviewVariant.SixCells;
             const int directivePercent = 20;
@@ -102,6 +144,13 @@ namespace Y4NGZCompany.Contracts._Shared
                 BuildNotesRow(),
                 BuildMissingRow(),
             };
+            if (variant == PerformanceReportPreviewVariant.EightRows)
+            {
+                templates.Add(BuildGermanCoronerRow());
+                templates.Add(BuildKeptJokeRow());
+                templates.Add(BuildDroppedJokeRow());
+                templates.Add(BuildActLineRow());
+            }
 
             var rows = new List<PerformanceReportPreviewRow>(rowCount);
             int nextTemplate = 1;
@@ -121,7 +170,9 @@ namespace Y4NGZCompany.Contracts._Shared
 
             // Directive and hazard pay lower the quota, casualties raise it. With the full four
             // rows (two dead) that is 1200 * 0.94 with hazard pay and 1200 * 1.04 without, so
-            // the two variants' revised-quota arrows point opposite ways.
+            // the two four-row variants' QUOTA arrows point opposite ways; the eight-row sample
+            // (three dead, no hazard pay) rises to 1200 * 1.16. Hazard pay has no cell; it
+            // shows only in where QUOTA lands.
             float crewLossPenaltyFraction = playersDead * crewLossPenaltyPerPlayer;
             float factor = 1f - directivePercent / 100f - (hazardPay ? hazardPayPercent / 100f : 0f) + crewLossPenaltyFraction;
 
@@ -139,7 +190,14 @@ namespace Y4NGZCompany.Contracts._Shared
                 RevisedQuota = (int)Math.Round(quotaBefore * factor),
                 ScrapCollected = 1284,
                 ScrapInLevel = 1690,
-                Grade = hazardPay ? "A" : "B",
+                SideObjectivesAvailable = SampleSideObjectivesAvailable,
+                SideObjectivesCompleted = SampleSideObjectivesCompleted,
+                FooterReceiptLines = BuildReceiptLines(fewReceipts: hazardPay),
+                // #1684: graded by the host's own rule from the sample's inputs.
+                Grade = PerformanceReportGrade.Compute(
+                    1284, 1690f, rows.Count, playersDead, rows.Count > 0 && playersDead >= rows.Count,
+                    PerformanceReportContractResult.Success,
+                    SampleSideObjectivesAvailable, SampleSideObjectivesCompleted).ToString(),
                 XpSlot = xpSlot,
                 Rows = rows,
             };
@@ -158,11 +216,46 @@ namespace Y4NGZCompany.Contracts._Shared
             return notes;
         }
 
+        // The hazard-pay variant's three receipts stack one a line under the objective line. The other's
+        // eight - the most a plan holds, every kind among them, with an owed item and credits, a refused upgrade, long
+        // labels and a percentage the quota floor cut short - pack two to a line, the stack's tallest and widest case.
+        private static string[] BuildReceiptLines(bool fewReceipts)
+        {
+            const ContractEffectDirection reward = ContractEffectDirection.Reward;
+            ContractEffectReceipt[] receipts = fewReceipts
+                ? new[]
+                {
+                    ContractEffectReceipt.Applied(new ContractEffect(ContractEffectKind.QuotaPercent, 20d), reward, 20d),
+                    ContractEffectReceipt.Applied(new ContractEffect(ContractEffectKind.Credits, 150d), reward, 150d),
+                    ContractEffectReceipt.Owed(
+                        new ContractEffect(ContractEffectKind.NextLandingItem, 2d, "Walkie-talkie", "Walkie-talkie"), reward),
+                }
+                : new[]
+                {
+                    ContractEffectReceipt.Applied(new ContractEffect(ContractEffectKind.Xp, 250d), reward, 250d),
+                    ContractEffectReceipt.Applied(new ContractEffect(ContractEffectKind.QuotaPercent, 10d), reward, 7.5d),
+                    ContractEffectReceipt.Applied(new ContractEffect(ContractEffectKind.QuotaFlat, 100d), reward, 100d),
+                    ContractEffectReceipt.Applied(new ContractEffect(ContractEffectKind.Credits, 250d), reward, 250d),
+                    ContractEffectReceipt.Owed(
+                        new ContractEffect(ContractEffectKind.NextLandingItem, 2d, "Extension ladder", "Extension ladder"), reward),
+                    ContractEffectReceipt.Applied(
+                        new ContractEffect(ContractEffectKind.ShipUpgrade, 1d, "WiderShip", "Wider Ship"), reward, 1d),
+                    ContractEffectReceipt.Rejected(
+                        new ContractEffect(ContractEffectKind.ShipUpgrade, 1d, "TwoStoryShip", "Two Story Ship"), reward),
+                    ContractEffectReceipt.Owed(new ContractEffect(ContractEffectKind.Credits, 100d), reward),
+                };
+
+            var lines = new string[receipts.Length];
+            for (int i = 0; i < receipts.Length; i++)
+                lines[i] = ContractEffectText.Format(receipts[i]);
+            return lines;
+        }
+
         // The local player's slot, as a real round leaves it: Upgrades' snapshot with nine
-        // visible sources, one crew award it hides (#1201) and an unlisted remainder, plus a
-        // paid Company act line. The #1200 Your XP panel then has ten entries, an "Other work"
-        // line and a Shift total above what it lists; the Notes row keeps its top line. Three
-        // labels are long enough to wrap, and one to need the "..." on its second line.
+        // visible sources and one crew award the Notes never list (#1201), plus a paid Company
+        // act line. The ledger then holds ten entries, labels past the 19-character budget (the
+        // longest would wrap onto three lines or more, so their lines shorten at word boundaries)
+        // and a total above what they list; the Notes show the three largest sources.
         private static PerformanceReportPreviewRow BuildLedgerRow(string name)
         {
             string[] keys =
@@ -204,8 +297,8 @@ namespace Y4NGZCompany.Contracts._Shared
                 Name = name,
                 State = PerformanceReportPreviewPlayerState.Alive,
                 VanillaNotes = VanillaNotesHeader,
-                // Replaced by the composed XP notes once the ledger is applied; it is also what
-                // captures the slot so the report can restore it.
+                // Replaced by the composed Notes; it is also what captures the slot so the
+                // report can restore it.
                 CompanyNote = NoteLine("$1,284 scrap delivered.", 80),
                 XpNoteCandidates = new[] { cracked, hardDrive },
                 SourceKeys = keys,
@@ -215,8 +308,10 @@ namespace Y4NGZCompany.Contracts._Shared
             };
         }
 
-        // A remote crew member killed with Coroner installed: Company's own note first, then
-        // Coroner's heading and cause, under one "Notes:" header.
+        // A remote crew member killed with Coroner installed and no ledger: Coroner's cause stands
+        // first, as its bare sentence (the 'Cause of Death:' heading and leading '* ' dropped, tags
+        // stripped), in place of Company's death line, and Company's act line
+        // follows when it fits under the wrapped cause.
         private static PerformanceReportPreviewRow BuildCoronerRow()
         {
             return new PerformanceReportPreviewRow
@@ -224,11 +319,14 @@ namespace Y4NGZCompany.Contracts._Shared
                 Name = "Mira Castellanos-Whitfield",
                 State = PerformanceReportPreviewPlayerState.Dead,
                 VanillaNotes = CoronerNotes,
-                CompanyNote = NoteLine("Died to Bracken inside.", 0),
+                CompanyNote = string.Join("\n",
+                    NoteLine("Died to Bracken inside.", 0),
+                    NoteLine("$120 scrap delivered.", 0)),
+                XpNoteCandidates = new[] { DeathLine("Died to Bracken inside.") },
             };
         }
 
-        // A remote crew member with a full three-line block of decorated notes.
+        // A remote crew member with a full three-line block of decorated notes and no ledger.
         private static PerformanceReportPreviewRow BuildNotesRow()
         {
             return new PerformanceReportPreviewRow
@@ -243,7 +341,8 @@ namespace Y4NGZCompany.Contracts._Shared
             };
         }
 
-        // A crew member left behind: vanilla's missing icon and an undecorated survival line.
+        // A crew member left behind: vanilla's missing icon, Company's death line as the
+        // survival fact and the act line under it.
         private static PerformanceReportPreviewRow BuildMissingRow()
         {
             return new PerformanceReportPreviewRow
@@ -251,8 +350,77 @@ namespace Y4NGZCompany.Contracts._Shared
                 Name = "xX_NightShiftJanitor_Xx",
                 State = PerformanceReportPreviewPlayerState.Missing,
                 VanillaNotes = VanillaNotesHeader,
-                CompanyNote = NoteLine("Died outside; cause unknown.", 0),
+                CompanyNote = string.Join("\n",
+                    NoteLine("Died outside; cause unknown.", 0),
+                    NoteLine("1m 12s inside the facility.", 0)),
+                XpNoteCandidates = new[] { DeathLine("Died outside; cause unknown.") },
             };
+        }
+
+        // A remote crew member killed with Coroner in German: the cause stands first, as for the English row, and
+        // Company's act line follows.
+        private static PerformanceReportPreviewRow BuildGermanCoronerRow()
+        {
+            return new PerformanceReportPreviewRow
+            {
+                Name = "Jürgen",
+                State = PerformanceReportPreviewPlayerState.Dead,
+                VanillaNotes = GermanCoronerNotes,
+                CompanyNote = string.Join("\n",
+                    NoteLine("Died to a landmine inside.", 0),
+                    NoteLine("$64 scrap delivered.", 0)),
+                XpNoteCandidates = new[] { DeathLine("Died to a landmine inside.") },
+            };
+        }
+
+        // A living crew member with Coroner's joke and no ledger: one act line, then the joke as the last line.
+        private static PerformanceReportPreviewRow BuildKeptJokeRow()
+        {
+            return new PerformanceReportPreviewRow
+            {
+                Name = "Pip",
+                State = PerformanceReportPreviewPlayerState.Alive,
+                VanillaNotes = KeptJokeNotes,
+                CompanyNote = NoteLine("$58 scrap delivered.", 0),
+            };
+        }
+
+        // A living crew member with Coroner's joke and a ledger of three sources: three XP lines leave no room for
+        // the joke.
+        private static PerformanceReportPreviewRow BuildDroppedJokeRow()
+        {
+            string[] keys = { "scrap.delivered", "combat.kills", "presence.interior" };
+            string[] labels = { "$312 scrap found", "2 hostiles killed", "6m 40s inside" };
+            int[] amounts = { 60, 24, 12 };
+            return new PerformanceReportPreviewRow
+            {
+                Name = "Okonkwo-Lindqvist",
+                State = PerformanceReportPreviewPlayerState.Alive,
+                VanillaNotes = DroppedJokeNotes,
+                CompanyNote = NoteLine("$312 scrap delivered.", 60),
+                SourceKeys = keys,
+                SourceLabels = labels,
+                SourceAmounts = amounts,
+                SourceTotal = 96,
+            };
+        }
+
+        // A living crew member with nothing but Company's act line under vanilla's heading.
+        private static PerformanceReportPreviewRow BuildActLineRow()
+        {
+            return new PerformanceReportPreviewRow
+            {
+                Name = "Sal",
+                State = PerformanceReportPreviewPlayerState.Alive,
+                VanillaNotes = VanillaNotesHeader,
+                CompanyNote = NoteLine("Opened 4 locked doors.", 0),
+            };
+        }
+
+        // Company's death line as BuildXpNoteCandidates hands it over: a survival fact.
+        private static PerformanceReportNoteEntry DeathLine(string text)
+        {
+            return new PerformanceReportNoteEntry(NoteLine(text, 0), 0, PerformanceReportNoteEntry.SurvivalFactPriority);
         }
 
         // One line as MoonContractRoundStats authors it: bullet, catalog stem, and the XP

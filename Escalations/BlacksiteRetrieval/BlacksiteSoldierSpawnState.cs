@@ -24,11 +24,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal Vector3 FormationOffset;
         internal int AnimationSeed;
         internal NetworkObjectReference MissionReference;
-        internal byte RoleValue;
         internal byte TacticalRoleValue;
         internal byte Equipment; // 0 legacy/fixture, 1 baton raider, 2 rifle guard; stable for the entire life.
         internal int Health;
         internal bool IsDead;
+        // A Masked turned him in place (MaskedVsSoldiers.TryConvert); ConvertedIntoId is the
+        // NetworkObjectId of that Masked, 0 when not converted. IsConverted implies IsDead and Health 0, and
+        // nothing clears either on a converted soldier: every later writer copies the state it changes.
+        internal bool IsConverted;
+        internal ulong ConvertedIntoId;
         internal bool IsStunned;
         internal double StunEndServerTime;
         internal byte ReactionValue;
@@ -36,14 +40,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal Vector3 StimulusPosition;
         internal ulong LastAttackerClientId;
 
-        internal BlacksiteSoldierRole Role => (BlacksiteSoldierRole)RoleValue;
         internal BlacksiteSoldierTacticalRole TacticalRole => (BlacksiteSoldierTacticalRole)TacticalRoleValue;
         internal BlacksiteSoldierReactionKind Reaction => (BlacksiteSoldierReactionKind)ReactionValue;
 
         internal static BlacksiteSoldierSpawnState Create(
             ulong squadId,
             int memberIndex,
-            BlacksiteSoldierRole role,
             BlacksiteSoldierTacticalRole tacticalRole,
             int formationSlot,
             Vector3 formationOffset,
@@ -60,11 +62,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 FormationOffset = formationOffset,
                 AnimationSeed = animationSeed,
                 MissionReference = missionReference,
-                RoleValue = (byte)role,
                 TacticalRoleValue = (byte)tacticalRole,
                 Equipment = equipment,
                 Health = Mathf.Max(0, health),
                 IsDead = false,
+                IsConverted = false,
+                ConvertedIntoId = 0UL,
                 IsStunned = false,
                 StunEndServerTime = 0d,
                 ReactionValue = (byte)BlacksiteSoldierReactionKind.None,
@@ -83,11 +86,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             serializer.SerializeValue(ref FormationOffset);
             serializer.SerializeValue(ref AnimationSeed);
             serializer.SerializeValue(ref MissionReference);
-            serializer.SerializeValue(ref RoleValue);
+            byte role = 0; // Always 0; the byte keeps the layout older builds read.
+            serializer.SerializeValue(ref role);
             serializer.SerializeValue(ref TacticalRoleValue);
             serializer.SerializeValue(ref Equipment);
             serializer.SerializeValue(ref Health);
             serializer.SerializeValue(ref IsDead);
+            serializer.SerializeValue(ref IsConverted);
+            serializer.SerializeValue(ref ConvertedIntoId);
             serializer.SerializeValue(ref IsStunned);
             serializer.SerializeValue(ref StunEndServerTime);
             serializer.SerializeValue(ref ReactionValue);
@@ -105,11 +111,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 && FormationOffset.Equals(other.FormationOffset)
                 && AnimationSeed == other.AnimationSeed
                 && MissionReference.Equals(other.MissionReference)
-                && RoleValue == other.RoleValue
                 && TacticalRoleValue == other.TacticalRoleValue
                 && Equipment == other.Equipment
                 && Health == other.Health
                 && IsDead == other.IsDead
+                && IsConverted == other.IsConverted
+                && ConvertedIntoId == other.ConvertedIntoId
                 && IsStunned == other.IsStunned
                 && StunEndServerTime.Equals(other.StunEndServerTime)
                 && ReactionValue == other.ReactionValue

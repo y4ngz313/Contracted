@@ -4,6 +4,8 @@ using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Experience.Scan;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Contracts.WasteDisposal
 {
@@ -14,7 +16,6 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
     internal static class WasteDisposalIncineratorVisualAdapter
     {
         private const int InteractLayerFallback = 9;
-        private const int ScanNodeLayerFallback = 22;
         private const float DoorInteractionFrontOffsetMeters = 0.28f;
         private const float DoorInteractionMinimumDepthMeters = 0.65f;
         private static readonly string[] FeedDoorAliases = { "INC_FeedDoor", "FeedDoor", "HopperDoor" };
@@ -59,9 +60,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
                 ? authored.GetComponentInChildren<WasteDisposalIncineratorBindings>(true)
                 : null;
 
-            // #716 A4: the alias fallbacks used to run one recursive whole-hierarchy walk each
-            // (up to 48 on a prefab with no bindings component), all on the spawn frame. One
-            // walk now builds a name map and every alias lookup is a dictionary hit.
+            // One walk builds a name map and every alias lookup is a dictionary hit.
             Dictionary<string, Transform> authoredNodes = BuildNodeMap(authored);
             Transform feedDoor = bindings?.FeedDoor ?? FindAny(authoredNodes, FeedDoorAliases);
             Transform burnLever = bindings?.BurnLever ?? FindAny(authoredNodes, BurnLeverAliases);
@@ -109,7 +108,7 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             InteractTrigger stopTrigger = BuildInteraction(networkRoot, "StopInteraction", stopButton, new Vector3(0.24f, 0.24f, 0.32f), "Pause incinerator");
             InteractTrigger doorTrigger = BuildDoorInteraction(networkRoot, feedDoor, captureCenter, captureSize);
             Transform repairAnchor = screenRenderer != null ? screenRenderer.transform : burnLever;
-            InteractTrigger repairTrigger = BuildInteraction(networkRoot, "RepairInteraction", repairAnchor, new Vector3(0.58f, 0.52f, 0.42f), "Repair incinerator : Hold [LMB]");
+            InteractTrigger repairTrigger = BuildInteraction(networkRoot, "RepairInteraction", repairAnchor, new Vector3(0.58f, 0.52f, 0.42f), string.Empty);
             Vector3 placePoint = captureCenter + new Vector3(0f, 0f, depth * 0.46f);
             InteractTrigger placeTrigger = BuildInteraction(networkRoot, "PlaceScrapInteraction", placePoint, new Vector3(captureSize.x * 0.82f, captureSize.y * 0.75f, 0.42f), "Place item");
             BuildScanNode(networkRoot, markerSocket);
@@ -428,21 +427,12 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             collider.size = size;
             collider.isTrigger = true;
             InteractTrigger trigger = obj.AddComponent<InteractTrigger>();
+            // NEW-25: apply standard vanilla hand hover icons across all 5 incinerator triggers.
+            InteractTriggerSetup.ConfigureCommonTrigger(trigger, holdInteraction: false, InteractTriggerSetup.VanillaHoldSeconds, applyHoverIcons: true);
             trigger.interactable = false;
-            trigger.oneHandedItemAllowed = true;
-            trigger.twoHandedItemAllowed = true;
-            trigger.holdInteraction = false;
-            trigger.interactCooldown = true;
             trigger.cooldownTime = 0.2f;
             trigger.hoverTip = tip;
             trigger.disabledHoverTip = tip;
-            trigger.disableTriggerMesh = true;
-            trigger.onInteract = new InteractEvent();
-            trigger.onInteractEarly = new InteractEvent();
-            trigger.onInteractEarlyOtherClients = new InteractEvent();
-            trigger.onStopInteract = new InteractEvent();
-            trigger.onCancelAnimation = new InteractEvent();
-            trigger.holdingInteractEvent = new InteractEventFloat();
             return trigger;
         }
 
@@ -451,23 +441,16 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
             GameObject obj = new GameObject("WasteDisposalScanNode");
             obj.transform.SetParent(parent, false);
             obj.transform.localPosition = markerSocket != null ? parent.InverseTransformPoint(markerSocket.position) : Vector3.up * 1.5f;
-            obj.layer = ResolveLayer("ScanNode", ScanNodeLayerFallback);
             SphereCollider collider = obj.AddComponent<SphereCollider>();
             collider.radius = 0.7f;
             collider.isTrigger = true;
             ScanNodeProperties node = obj.AddComponent<ScanNodeProperties>();
-            node.headerText = "WASTE INCINERATOR";
-            node.subText = "Company disposal unit";
-            node.maxRange = 28;
-            node.minRange = 1;
-            node.requiresLineOfSight = false;
-            node.nodeType = 0;
+            ScanNodePolicy.Apply(node, ScanNodeRole.Objective, ScanNodePolicy.PointOfInterest, "WASTE INCINERATOR", "Company disposal unit");
         }
 
         /// <summary>
         /// One depth-first walk of the authored hierarchy, keyed by node name. Pre-order
-        /// insertion with first-writer-wins preserves the shallowest-then-first-child result
-        /// the previous per-alias recursive search returned.
+        /// insertion with first-writer-wins gives the shallowest-then-first-child match.
         /// </summary>
         private static Dictionary<string, Transform> BuildNodeMap(GameObject root)
         {
@@ -557,7 +540,15 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
 
         private static void SetTagSafe(GameObject obj, string tag)
         {
-            try { obj.tag = tag; } catch { }
+            try
+            {
+                obj.tag = tag;
+            }
+            catch (UnityException e)
+            {
+                if (LogGate.Once("Contracted.WasteDisposal.interactionTag." + tag))
+                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts.WasteDisposal] Tag '{tag}' is not defined, so the incinerator interaction volume keeps its default tag and may not take interaction: {e.Message}; check that the tag exists in the game's tag manager.");
+            }
         }
     }
 }

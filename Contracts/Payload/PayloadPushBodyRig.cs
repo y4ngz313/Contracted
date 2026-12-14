@@ -201,7 +201,14 @@ namespace Y4NGZCompany.Contracts.Payload
     internal sealed class PayloadPushBodyRig
     {
         private const float PushLeanDegrees = 8f;
-        private const float MaxReachShift = .40f; // the reach closure's cap: pelvis drop or view-arms shift
+        private const float MaxReachShift = .40f; // the reach closure's cap: pelvis drop
+        // First-person view arms (ScavengerModelArmsOnly) have uncapped shoulder sleeve openings;
+        // pulling localArmsTransform forward toward the cart handle brings those open cuffs into
+        // the camera frustum when looking down. Restrict view-arms reach shift to stay behind the
+        // camera near plane while still lowering slightly toward the grip bar.
+        private const float MaxViewReachShift = .12f;
+        private const float MaxViewForwardShift = .02f;
+        private const float MaxViewDownPitchRetract = .10f;
         private readonly PlayerControllerB _player;
         private readonly ArmRig _leftArm;
         private readonly ArmRig _rightArm;
@@ -279,9 +286,9 @@ namespace Y4NGZCompany.Contracts.Payload
 
         /// <summary>
         /// Resolve the two-arm IK chains + spine lean bones for ANY player's third-person body.
-        /// <paramref name="verboseLog"/> gates the one-shot hierarchy/bone dumps: the local attach keeps
-        /// them, the observer-side remote presentation (#441) only logs the summary line so a lobby of
-        /// observers does not each dump 512 transforms per grab.
+        /// <paramref name="verboseLog"/> gates the one-shot hierarchy/bone dumps: the local cart attach
+        /// passes <c>BlacksiteDiagnostics.Enabled</c> (#1405), the observer-side remote presentation (#441)
+        /// only logs the summary line so a lobby of observers does not each dump 512 transforms per grab.
         /// </summary>
         internal static PayloadPushBodyRig Resolve(PlayerControllerB player, float leanDegrees, bool verboseLog = true)
         {
@@ -379,13 +386,32 @@ namespace Y4NGZCompany.Contracts.Payload
             ReleaseReachShift();
             if (_reachRoot == null) return;
             bool body = _legs != null;
+            float maxShift = body ? MaxReachShift : MaxViewReachShift;
             Vector3 shift = Vector3.zero;
             for (int pass = body ? 1 : 0; pass < 2; pass++)
             {
                 Vector3 l = ReachShift(_leftArm, left, shift, body), r = ReachShift(_rightArm, right, shift, body);
                 Vector3 step = l.sqrMagnitude >= r.sqrMagnitude ? l : r;
                 if (step == Vector3.zero) break;
-                shift = Vector3.ClampMagnitude(shift + step, MaxReachShift);
+                shift = Vector3.ClampMagnitude(shift + step, maxShift);
+            }
+            if (!body && actor != null)
+            {
+                Vector3 horizForward = Vector3.ProjectOnPlane(actor.forward, Vector3.up);
+                if (horizForward.sqrMagnitude > 1e-4f)
+                {
+                    horizForward.Normalize();
+                    float fwd = Vector3.Dot(shift, horizForward);
+                    float maxFwd = MaxViewForwardShift;
+                    Camera cam = _player != null ? _player.gameplayCamera : null;
+                    if (cam != null && cam.transform.forward.y < -0.10f)
+                    {
+                        float downT = Mathf.Clamp01((-cam.transform.forward.y - 0.10f) / 0.55f);
+                        maxFwd = Mathf.Lerp(MaxViewForwardShift, -MaxViewDownPitchRetract, downT);
+                    }
+                    if (fwd > maxFwd)
+                        shift -= horizForward * (fwd - maxFwd);
+                }
             }
             _reachShift = shift.magnitude;
             if (shift == Vector3.zero) return;

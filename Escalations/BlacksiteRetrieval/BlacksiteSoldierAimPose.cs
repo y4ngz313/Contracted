@@ -158,11 +158,14 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         }
 
         /// <summary>
-        /// One call per rendered frame. <paramref name="engaged"/> is the replicated aiming flag
+        /// One call per presented frame. <paramref name="engaged"/> is the replicated aiming flag
         /// with death already folded in; <paramref name="aimPoint"/> is the replicated target
-        /// point (or the live one on the server).
+        /// point (or the live one on the server). <paramref name="deltaSeconds"/> is the time since the
+        /// last call. #1433 S4: <paramref name="snap"/> (the frame a soldier changes presentation tier)
+        /// sets the layer weights and the pitch to their targets instead of blending from stale ones.
         /// </summary>
-        internal void Drive(bool engaged, bool hasAimPoint, Vector3 aimPoint, float deltaSeconds, bool releaseSupport = false)
+        internal void Drive(bool engaged, bool hasAimPoint, Vector3 aimPoint, float deltaSeconds, bool releaseSupport = false,
+            bool snap = false)
         {
             if (!_configured || _animator == null)
                 return;
@@ -174,8 +177,9 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             _engaged = engaged && hasAimPoint;
 
             bool inOverlayState = IsInOverlayState();
-            _layerWeight = BlacksiteAimPosePolicy.StepWeight(_layerWeight, _engaged && inOverlayState, deltaSeconds);
-            _poseWeight = BlacksiteAimPosePolicy.StepWeight(_poseWeight, _engaged, deltaSeconds);
+            bool layerOn = _engaged && inOverlayState;
+            _layerWeight = snap ? (layerOn ? 1f : 0f) : BlacksiteAimPosePolicy.StepWeight(_layerWeight, layerOn, deltaSeconds);
+            _poseWeight = snap ? (_engaged ? 1f : 0f) : BlacksiteAimPosePolicy.StepWeight(_poseWeight, _engaged, deltaSeconds);
 
             float targetPitch = 0f;
             if (_engaged)
@@ -185,14 +189,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 float horizontal = new Vector2(offset.x, offset.z).magnitude;
                 targetPitch = BlacksiteAimPosePolicy.ComputePitchDegrees(offset.y, horizontal);
             }
-            _pitch = BlacksiteAimPosePolicy.SmoothPitch(_pitch, targetPitch, deltaSeconds);
+            _pitch = snap ? targetPitch : BlacksiteAimPosePolicy.SmoothPitch(_pitch, targetPitch, deltaSeconds);
 
             if (_aimLayer >= 0 && _aimLayer < _animator.layerCount)
                 _animator.SetLayerWeight(_aimLayer, _layerWeight);
 
             // The carry layer is only wanted while the hands actually hold cargo. Everywhere else
             // it has to be off, or the arms, wrists and fingers it masks never reach the skeleton.
-            _carryLayerWeight = BlacksiteAimPosePolicy.StepCarryWeight(_carryLayerWeight, _carryingCargo, deltaSeconds);
+            _carryLayerWeight = snap ? (_carryingCargo ? 1f : 0f)
+                : BlacksiteAimPosePolicy.StepCarryWeight(_carryLayerWeight, _carryingCargo, deltaSeconds);
             if (_carryLayer >= 0 && _carryLayer < _animator.layerCount)
                 _animator.SetLayerWeight(_carryLayer, _carryLayerWeight);
         }

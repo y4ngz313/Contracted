@@ -26,10 +26,8 @@ namespace Y4NGZCompany.Contracts._Shared
         /// <summary>
         /// Adds one candidate note line for the given player slot. Higher
         /// <paramref name="priority"/> wins; only the best contribution per player is
-        /// ever shown. Text should read as a sentence and start with "&gt; ", matching
-        /// the built-in note catalog - the bullet was "* " before #555. The report
-        /// re-bullets the leading glyph either way so one slot never mixes two bullets;
-        /// the rest of the line is rendered verbatim.
+        /// ever shown. Text should read as a sentence. A leading bullet ("&gt; " or "* ")
+        /// is optional: the Notes slot shows a contributed line without one (Upgrades#671).
         /// </summary>
         internal static void Contribute(int playerIndex, int priority, string text)
         {

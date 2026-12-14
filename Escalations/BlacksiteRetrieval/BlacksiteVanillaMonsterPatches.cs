@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
 using UnityEngine;
+using Y4NGZCompany.Bootstrap;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -35,7 +36,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 if (!row.LeasedMotor) continue;
                 var type = row.Type;
                 yield return AccessTools.Method(type, "DoAIInterval");
-                if (type != typeof(ButlerEnemyAI) && type != typeof(ClaySurgeonAI) && type != typeof(SpringManAI) && type != typeof(JesterAI) && type != typeof(CadaverBloomAI)) yield return AccessTools.Method(type, "Update");
+                // #1702 S9: Masked Update is its visibility, animation velocity, stop-and-stare and speed; state 0, where Acquire parks it, writes no destination.
+                if (type != typeof(ButlerEnemyAI) && type != typeof(ClaySurgeonAI) && type != typeof(SpringManAI) && type != typeof(JesterAI) && type != typeof(CadaverBloomAI) && type != typeof(MaskedPlayerEnemy)) yield return AccessTools.Method(type, "Update");
             }
         }
         private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator, MethodBase __originalMethod)
@@ -60,7 +62,15 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     && (code[i + 2].IsStloc() || code[i + 2].opcode == OpCodes.Switch)) { boundary = i; break; }
                 if (!switchBoundary && code[i].Calls(baseMethod)) { boundary = i + 1; break; }
             }
-            if (boundary < 0 || boundary >= code.Count) throw new InvalidOperationException($"Blacksite native strategy boundary missing: {type.Name}.{__originalMethod.Name}");
+            if (boundary < 0 || boundary >= code.Count)
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    $"[Blacksite] Native strategy boundary missing in {type?.Name}.{__originalMethod?.Name}; "
+                    + "backing off and leaving the method unmodified so other mods and Contracted continue loading.");
+                for (int i = 0; i < code.Count; i++)
+                    yield return code[i];
+                yield break;
+            }
             var normal = generator.DefineLabel();
             for (int i = 0; i < code.Count; i++)
             {
@@ -98,6 +108,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             var stopping = AccessTools.Field(typeof(SpringManAI), "stoppingMovement");
             var combine = AccessTools.Method(typeof(BlacksiteVanillaMonsters), nameof(BlacksiteVanillaMonsters.AddSoldierObservers));
             bool patched = false;
+            var output = new List<CodeInstruction>(code.Count + 4);
             for (int i = 0; i < code.Count; i++)
             {
                 // The observation result is compared with stoppingMovement, then stored back
@@ -108,14 +119,21 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                     patched = true;
                     var load = new CodeInstruction(code[i]); load.labels.Clear();
                     load.labels.AddRange(code[i].labels); code[i].labels.Clear();
-                    yield return load;
-                    yield return new CodeInstruction(OpCodes.Ldarg_0);
-                    yield return new CodeInstruction(OpCodes.Call, combine);
-                    yield return StoreLocal(code[i]);
+                    output.Add(load);
+                    output.Add(new CodeInstruction(OpCodes.Ldarg_0));
+                    output.Add(new CodeInstruction(OpCodes.Call, combine));
+                    output.Add(StoreLocal(code[i]));
                 }
-                yield return code[i];
+                output.Add(code[i]);
             }
-            if (!patched) throw new InvalidOperationException("Blacksite Coil-Head observer boundary missing.");
+            if (!patched)
+            {
+                ContractsBootstrap.Log?.LogWarning(
+                    "[Blacksite] Coil-Head observer boundary missing in SpringManAI.Update; "
+                    + "backing off and leaving the method unmodified so other mods and Contracted continue loading.");
+                return code;
+            }
+            return output;
         }
         private static CodeInstruction StoreLocal(CodeInstruction load)
         {

@@ -1,4 +1,4 @@
-using Y4NGZCompany.Bootstrap;
+using System;
 using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using GameNetcodeStuff;
@@ -20,7 +20,6 @@ public sealed class BundyChainsawBladeHitbox : MonoBehaviour
     private Vector3 _lastCenter;
     private bool _hasLastCenter;
     private float _nextLogAt;
-    private float _nextAimLogAt;
     private float _nextMissingGeometryLogAt;
     private Renderer[] _renderers;
 
@@ -82,9 +81,6 @@ public sealed class BundyChainsawBladeHitbox : MonoBehaviour
         _hasLastCenter = true;
 
         float contactRadius = Mathf.Max(0.01f, radius + padding);
-        PlayerControllerB closestPlayer = null;
-        Vector3 closestPlayerCenter = Vector3.zero;
-        Vector3 closestBladePoint = Vector3.zero;
         for (int i = 0; i < players.Length; i++)
         {
             PlayerControllerB player = players[i];
@@ -101,25 +97,15 @@ public sealed class BundyChainsawBladeHitbox : MonoBehaviour
 
             if (candidateDistance < distance)
             {
+                // A11-F1: reject hits separated by a wall or closed door (layer 9 InteractableObject).
+                if (candidateDistance <= contactRadius && IsBlockedByWallOrDoor(owner, sweepStart, playerCenter, player))
+                    continue;
+
                 distance = candidateDistance;
                 hitPoint = candidatePoint;
                 hit = candidateDistance <= contactRadius ? player : null;
-                closestPlayer = player;
-                closestPlayerCenter = playerCenter;
-                closestBladePoint = candidatePoint;
             }
         }
-
-        MaybeLogBladeAim(
-            closestPlayer,
-            hit,
-            closestPlayerCenter,
-            closestBladePoint,
-            distance,
-            contactRadius,
-            bladeStart,
-            bladeEnd,
-            bladeBounds);
 
         if (BundyLogGate.Allows(BundyLogCategory.Combat, 2) && Time.time >= _nextLogAt)
         {
@@ -133,67 +119,28 @@ public sealed class BundyChainsawBladeHitbox : MonoBehaviour
         return true;
     }
 
-    private void MaybeLogBladeAim(
-        PlayerControllerB closestPlayer,
-        PlayerControllerB hit,
-        Vector3 closestPlayerCenter,
-        Vector3 closestBladePoint,
-        float closestDistance,
-        float contactRadius,
-        Vector3 bladeStart,
-        Vector3 bladeEnd,
-        Bounds bladeBounds)
+    private static bool IsBlockedByWallOrDoor(BundyAIBase attacker, Vector3 fallbackOrigin, Vector3 playerCenter, PlayerControllerB player)
     {
-        if (!BundyLogGate.Allows(BundyLogCategory.Combat, 2) || Time.time < _nextAimLogAt)
-            return;
+        Vector3 origin = attacker != null
+            ? attacker.transform.position + Vector3.up * 1.15f
+            : fallbackOrigin;
+        int mask = StartOfRound.Instance != null
+            ? StartOfRound.Instance.collidersAndRoomMaskAndDefault | (1 << 9)
+            : ~0;
+        if (!Physics.Linecast(origin, playerCenter, out RaycastHit obstacleHit, mask, QueryTriggerInteraction.Ignore))
+            return false;
 
-        _nextAimLogAt = Time.time + 0.15f;
-
-        Vector3 targetPoint = closestPlayerCenter;
-        Vector3 ownerAimPoint = Vector3.zero;
-        bool hasOwnerAimPoint = owner != null && owner.TryGetBasicAttackPropAimPoint(out ownerAimPoint);
-        if (hasOwnerAimPoint)
-            targetPoint = ownerAimPoint;
-        else if (closestPlayer == null)
-            targetPoint = bladeBounds.center;
-
-        Vector3 segment = bladeEnd - bladeStart;
-        float bladeLength = segment.magnitude;
-        Vector3 bladeMid = (bladeStart + bladeEnd) * 0.5f;
-        Vector3 toTarget = targetPoint - bladeMid;
-        float signedAimDot = 0f;
-        float bestAimDot = 0f;
-        float aimAngle = 180f;
-        float closestT = 0f;
-        if (bladeLength > 0.0001f && toTarget.sqrMagnitude > 0.0004f)
-        {
-            Vector3 segmentDir = segment / bladeLength;
-            Vector3 targetDir = toTarget.normalized;
-            signedAimDot = Mathf.Clamp(Vector3.Dot(segmentDir, targetDir), -1f, 1f);
-            bestAimDot = Mathf.Abs(signedAimDot);
-            aimAngle = Mathf.Acos(bestAimDot) * Mathf.Rad2Deg;
-            closestT = Mathf.Clamp01(Vector3.Dot(targetPoint - bladeStart, segment) / Mathf.Max(0.0001f, segment.sqrMagnitude));
-        }
-
-        float rootDistance = owner != null && closestPlayer != null
-            ? Vector3.Distance(owner.transform.position, closestPlayer.transform.position)
-            : -1f;
-
-        // Job 1: matches the (Combat, 2) tier the Log helper below already uses. This site had no gate at
-        // all — it printed on every aim evaluation regardless of LogVerbosity.
-        if (!BundyLogGate.Allows(BundyLogCategory.Combat, 2))
-            return;
-
-        Debug.Log(
-            $"[BundyBladeAim] attackIndex={_attackIndex}, target={(closestPlayer != null ? closestPlayer.playerUsername : "<none>")}, " +
-            $"hit={(hit != null ? hit.playerUsername : "<none>")}, rootDistance={(rootDistance >= 0f ? rootDistance.ToString("F2") : "<n/a>")}m, " +
-            $"bladeDistance={closestDistance:F2}m, contactRadius={contactRadius:F2}, signedAimDot={signedAimDot:F3}, " +
-            $"bestAimDot={bestAimDot:F3}, aimAngle={aimAngle:F1}, closestT={closestT:F2}, " +
-            $"start={Format(bladeStart)}, end={Format(bladeEnd)}, closestPoint={Format(closestBladePoint)}, " +
-            $"targetPoint={Format(targetPoint)}, boundsSize={Format(bladeBounds.size)}");
+        Transform hitTransform = obstacleHit.transform;
+        if (hitTransform == null)
+            return false;
+        if (player != null && hitTransform.IsChildOf(player.transform))
+            return false;
+        if (attacker != null && hitTransform.IsChildOf(attacker.transform))
+            return false;
+        return true;
     }
 
-    private bool TryGetBladeSegment(out Vector3 start, out Vector3 end, out Bounds bounds)
+    internal bool TryGetBladeSegment(out Vector3 start, out Vector3 end, out Bounds bounds)
     {
         start = Vector3.zero;
         end = Vector3.zero;
@@ -281,8 +228,11 @@ public sealed class BundyChainsawBladeHitbox : MonoBehaviour
 
     private Renderer[] GetBladeRenderers()
     {
+        // The saw effects' particle renderers are not the blade.
         if (_renderers == null || _renderers.Length == 0)
-            _renderers = bladeRoot != null ? bladeRoot.GetComponentsInChildren<Renderer>(true) : null;
+            _renderers = bladeRoot != null
+                ? Array.FindAll(bladeRoot.GetComponentsInChildren<Renderer>(true), renderer => !(renderer is ParticleSystemRenderer))
+                : null;
         return _renderers;
     }
 

@@ -340,7 +340,9 @@ namespace Y4NGZCompany.Contracts.BlackoutAudit
             AudioClip humClip = breaker != null && breaker.breakerBoxHum != null
                 ? breaker.breakerBoxHum.clip
                 : null;
-            _crackleClip = breaker != null ? breaker.switchPowerSFX : null;
+            // B6-F19: prefer a real electrical spark/zap clip over the mechanical switch lever clack.
+            _crackleClip = ResolveElectricalSparkClip()
+                ?? (breaker != null ? breaker.switchPowerSFX : null);
 
             // Route through the same mixer group as the breaker's own audio so the
             // distress sounds sit in the game's diegetic mix (and respect the
@@ -388,6 +390,26 @@ namespace Y4NGZCompany.Contracts.BlackoutAudit
                 _crackle.maxDistance = CrackleMaxDistance;
                 _crackle.dopplerLevel = 0f;
             }
+        }
+
+        private static AudioClip _cachedSparkClip;
+        private static bool _sparkClipLookedUp;
+
+        internal static AudioClip ResolveElectricalSparkClip()
+        {
+            if (_sparkClipLookedUp)
+                return _cachedSparkClip;
+            _sparkClipLookedUp = true;
+
+            _cachedSparkClip = Y4NGZCompany.Contracts.PestControl.PestControlTrapAudio.ZapClip
+                ?? Y4NGZCompany.Assets.CompressedContractAudio.Load(Y4NGZCompany.Contracts.PestControl.PestControlTrapAudio.ZapAddress);
+            return _cachedSparkClip;
+        }
+
+        internal static void Prewarm()
+        {
+            ResolveElectricalSparkClip();
+            GetOrCreateSparkMaterial();
         }
 
         private static Material GetOrCreateSparkMaterial()

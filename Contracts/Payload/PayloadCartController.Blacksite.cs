@@ -66,27 +66,29 @@ namespace Y4NGZCompany.Contracts.Payload
         // interned literals so a refused sub-step allocates nothing; the collider that did it is
         // _motionBlocker, whose name is resolved only when a diagnostic line is actually built.
         private string _npcPoseRefusal;
-        // #1219 D3: the cart's one "stuck" verdict (PayloadCartStuckVerdict). Two `blocked`
-        // releases from the same pose, half a chassis at most apart, with no cart route proved
-        // from that pose (PayloadCartRoute.Prove) latch it for the cart's life. It is scoped to
-        // the CART rather than to the member because a fresh operator walked onto the same handle
-        // repeats the same refused step exactly - the cycle the 2026-09-16 run repeated seventeen
-        // times and 2026-09-26 round 1 ran 19 attempts of. It replaces the 20 s released-pose
-        // back-off, which only paced that cycle: two tries, then the mission answers
-        // (BlacksiteObjectivePolicy.CartStuckAnswer). Host-only; the record phase the manifest
-        // writes from it is what replicates.
-        private readonly PayloadCartStuckVerdict _npcStuckVerdict = new PayloadCartStuckVerdict();
-        // The route query's caller-owned scratch for that verdict. Its own, not the planner's: a
-        // blocked release and a plan search can run on the same fixed step.
+        // #1305 J2: the route query's caller-owned scratch for ProveNpcExitServer. Its own, not the planner's: a
+        // release and a plan search can run on the same fixed step.
         private readonly PayloadCartRouteScratch _npcStuckRouteScratch = new PayloadCartRouteScratch();
-        /// <summary>#1219 D3: the cart's stuck verdict is latched; see <see cref="PayloadCartStuckVerdict"/>.</summary>
-        internal bool HasNpcStuckVerdict => _npcStuckVerdict.Latched;
+        /// <summary>#1305 J2 / K2: the cause of the last NPC release, its cart-route proof (null: none computed) and what refused it, for the manifest's poll.</summary>
+        internal BlacksiteReleaseCause LastNpcReleaseCause { get; private set; }
+        internal bool? LastNpcReleaseProven { get; private set; }
+        internal PayloadCartBlocker LastNpcReleaseBlocker { get; private set; }
         /// <summary>#1305 R23: why the cart has no plan while it reports none (Blocked); null while it has or seeks one.</summary>
         internal string NpcPlanRefusal => _npcHaulState == NpcHaulState.Blocked ? _npcPlanRefusal ?? "none" : null;
+        // #1305 K1 (R30): the haul's one leg, the destination it serves and the cart position it was chosen from. Written
+        // by PublishNpcLegServer (CommitPortalCrossingServer republishes it), cleared by the release (ReleaseNpcPusherServer:
+        // a leg lives for one hold) and the round reset (ConfigureServer); host only.
+        private PayloadCartLeg _npcLeg;
+        private Vector3 _npcLegDestination, _npcLegFrom;
+        private bool _npcLegDestinationOutside, _npcLegPublished;
+        internal PayloadCartLeg NpcLeg => _npcLeg;
+        /// <summary>#1305 K2 (R31): <paramref name="actor"/> stands within the motor's arrival band (NpcPlanArriveMetres) of the leg's goal.</summary>
+        internal bool NpcAtLegGoal(BlacksiteSoldierAI actor)
+            => _npcLeg.Exists && actor != null && Vector3.ProjectOnPlane(_npcLeg.Goal - actor.transform.position, Vector3.up).magnitude < NpcPlanArriveMetres;
         // #874 (2026-09-22): THE PLAN. A retained sequence of cart poses the pair has proved it
         // can reach, each one a handle-anchored swing onto a yaw followed by a signed straight run
         // at that yaw (PayloadCartMotionMath.ResolveCoupledManoeuvre). It is the only thing that
-        // steers: the navigator supplies the destination and the world route, and nothing else
+        // steers: the cart's leg (NpcLeg, or its operator's hazard detour of it) supplies the destination and the cart route the way, and nothing else
         // sends the cart a heading.
         //
         // The retired design took the first corner of the OPERATOR's NavMesh plan the pair could
@@ -106,7 +108,7 @@ namespace Y4NGZCompany.Contracts.Payload
         private readonly float[] _npcPlanRuns = new float[NpcPlanCapacity];
         private int _npcPlanCount, _npcPlanAt;
         private bool _npcHasPlan;
-        // The operator goal this plan serves, the point it actually drives to (a horizon point on
+        // The leg goal this plan serves, the point it actually drives to (a horizon point on
         // the world route, or an alternative corridor's waypoint), and which of the two that is.
         private Vector3 _npcPlanGoal, _npcPlanTarget;
         private bool _npcPlanCorridor;
@@ -134,33 +136,33 @@ namespace Y4NGZCompany.Contracts.Payload
         private float _npcSearchRootEstimate, _npcPlanSearchedAt = -10f;
         // The probe the search hands PayloadCartMotionMath, cached so a search allocates no
         // delegate, plus the scratch it needs: how many pose tests are left this fixed step, the
-        // expansion's base pose and its wheel mask, and the last sub-pose a probe accepted. The two
-        // cached masks are what keep a chained manoeuvre to ONE ground sample per sub-step instead
-        // of two.
+        // expansion's base pose and its wheel contacts, and the last sub-pose a probe accepted. The
+        // two cached contact sets are what keep a chained manoeuvre to ONE ground sample per
+        // sub-step instead of two.
         private PayloadCartMotionMath.CoupledPoseProbe _npcPlanProbe;
         private PayloadCartMotionMath.CoupledPoseProbe NpcPlanProbe
             => _npcPlanProbe ?? (_npcPlanProbe = NpcPlanProbeServer);
         private int _npcSearchBudget;
         private Vector3 _npcProbeBase, _npcProbeChain;
         private float _npcProbeBaseYaw, _npcProbeChainYaw;
-        private int _npcProbeBaseMask, _npcProbeChainMask;
+        private PayloadCartMotionMath.WheelContacts _npcProbeBaseWheels, _npcProbeChainWheels;
         private bool _npcProbeHasChain;
-        // The wheel mask and the seated height the last CartPoseClear resolved for the pose it
+        // The wheel contacts and the seated height the last CartPoseClear resolved for the pose it
         // accepted. Read by the next chained planner probe, so a manoeuvre walking up a ramp asks
         // about each sub-pose from the height the one before it actually settled at.
-        private int _npcPoseResultMask = PayloadCartMotionMath.AllWheelsMask;
+        private PayloadCartMotionMath.WheelContacts _npcPoseResultWheels = PayloadCartMotionMath.WheelContacts.Unread;
         private float _npcPoseResultY;
-        // The pose the next CartPoseClear sweeps FROM, and the wheel mask its ledge test compares
-        // against. Unset while the motor asks about its own next step - the live pose - and set by
-        // the planner while it asks about a step from a pose the cart has not reached yet. Fields
-        // rather than parameters for the same reason _npcPoseRefusal and _motionBlocker are: the
-        // signature is reflected on by BlacksiteLandingCombatChecks and by the Unity physics
-        // fixture, and every probe has to go through the one production predicate.
+        // The pose the next CartPoseClear sweeps FROM, and the wheel contacts its ledge test
+        // compares against. Unset while the motor asks about its own next step - the live pose -
+        // and set by the planner while it asks about a step from a pose the cart has not reached
+        // yet. Fields rather than parameters for the same reason _npcPoseRefusal and _motionBlocker
+        // are: the signature is reflected on by BlacksiteLandingCombatChecks and by the Unity
+        // physics fixture, and every probe has to go through the one production predicate.
         private bool _npcHasPoseOrigin;
         private Vector3 _npcPoseOrigin;
-        private int _npcPoseOriginMask;
+        private PayloadCartMotionMath.WheelContacts _npcPoseOriginWheels;
         // #1219 D1: the planner's own route-proof memory - the cart's route, not the pusher's.
-        // Its own instance, never the stuck verdict's: both may ask in one frame.
+        // Its own instance, never the release proof's: both may ask in one frame.
         private readonly PayloadCartRouteScratch _npcCartRouteScratch = new PayloadCartRouteScratch();
         // #874/#1054, migrated here from the navigator: the ground the PAIR proved it cannot take,
         // the side of it this episode is working along, and the alternative waypoints it has
@@ -201,12 +203,17 @@ namespace Y4NGZCompany.Contracts.Payload
         internal float NpcSlopeSpeedScale { get; private set; } = 1f;
         private int _npcElevatorFrame = -10;
         internal bool IsNpcAttached => _npcPusher.Value != ulong.MaxValue;
-        internal static float NpcPushSpeed => 4.6f * RiskSettings.PushSpeedMultiplier.Value;
-        // #874 (2026-09-22): the haul run backwards, on the SAME authored share a player's reverse
-        // input gets (PayloadCartController.Motion.cs). A planned reverse is a manoeuvre the pose
-        // search proved, not a recovery nudge, so it travels at the cart's own reverse speed rather
-        // than at a constant chosen for backing out of a jam.
-        internal static float NpcReverseSpeed => NpcPushSpeed * Mathf.Max(.1f, RiskSettings.ReverseInputMultiplier.Value);
+        // Blacksite soldiers haul at their own fixed shares of the walking reference: forward, reverse
+        // and the share left on the steepest climb (their pace cap and the motor's uphill scale).
+        // [Payload]'s speed settings tune player hauls only.
+        private const float NpcPushSpeedMultiplier = .45f;
+        private const float NpcReverseSpeedMultiplier = .6f;
+        internal const float NpcUphillMinimumSpeedMultiplier = .55f;
+        internal static float NpcPushSpeed => PayloadCartMotionMath.WalkReferenceSpeed * NpcPushSpeedMultiplier;
+        // The haul run backwards. A planned reverse is a manoeuvre the pose search proved, not a
+        // recovery nudge, so it travels at the haul's own reverse speed rather than at a constant
+        // chosen for backing out of a jam.
+        internal static float NpcReverseSpeed => NpcPushSpeed * NpcReverseSpeedMultiplier;
         internal Vector3 NpcHandlePosition => transform.position - Quaternion.Euler(0, transform.eulerAngles.y - FollowYawOffset, 0) * Vector3.forward * FollowDistance - Vector3.up * FollowHeight;
         internal bool IsPushedBy(BlacksiteSoldierAI actor) => actor != null && _npcPusher.Value == actor.NetworkObjectId;
         // #874 S1.2: the attach gate is one production value that the approach planner budgets
@@ -253,10 +260,10 @@ namespace Y4NGZCompany.Contracts.Payload
         // because a counter fired; the search's own reverse primitive is what the retired
         // NpcRecoverReverseMetres ladder was guessing at.
         private const float NpcPlanStallSeconds = 1f;
-        // #1219 D3: how close two blocked releases have to be to be "the same pose" for the stuck
-        // verdict. Half a chassis length: a cart that moved farther than that - a player pushing
+        // #1219 D3 / #1305 J2: how close two blocked releases have to be to be "the same pose" for the
+        // manifest's stuck memory. Half a chassis length: a cart that moved farther than that - a player pushing
         // it, a haul, a magnet - is standing somewhere its step has not been refused yet.
-        private static float NpcStuckSamePoseMetres => MotionHalfExtents.z;
+        internal static float NpcStuckSamePoseMetres => MotionHalfExtents.z;
         // #874: how far the operator may be from the handle and still be holding it - the attach
         // reach, reused. A pair whose operator has fallen outside the gate that let him take the
         // handle does not advance until he is back on it, which bounds any divergence the world can
@@ -353,28 +360,6 @@ namespace Y4NGZCompany.Contracts.Payload
         // round. Five centimetres of lateral offset over the whole distance to the goal is
         // arithmetic noise, and a fan that reads a side out of it flips with the rounding.
         private const float NpcCorridorSideBias = .05f;
-        /// <summary>
-        /// #874/#1054: the cart's read-only admission - "would this cart refuse this member the
-        /// handle for something it has already MEASURED?".
-        ///
-        /// The board asks it before it spends an operator on the walk over (SelectOperator), and
-        /// <see cref="TryAttachNpcServer"/> asks it again at the handle, so the two can never
-        /// disagree. Deliberately NOT a full attach gate: distance, motion state, delivery and the
-        /// magnet are all the acquisition's business and several of them cost physics, while this
-        /// is asked once per candidate per board tick and is answered out of fields. It is
-        /// cart-scoped rather than member-scoped, because a fresh operator walking onto the same
-        /// handle repeats the same refused step exactly.
-        ///
-        /// #1219 D3: the one refusal is the latched stuck verdict. The 20 s released-pose back-off
-        /// it replaces only paced the reacquisition cycle; the verdict ends it after two tries.
-        /// Soldiers only: a player's push never asks this.
-        /// </summary>
-        internal bool CanReserveNpc(BlacksiteSoldierAI actor)
-        {
-            if (actor == null || actor.isEnemyDead || actor.IsShipGuard) return false;
-            if (IsPushedBy(actor)) return true;
-            return !_npcStuckVerdict.Latched;
-        }
         internal bool IsWithinNpcAttachDistance(Vector3 position) => Vector3.Distance(position, NpcHandlePosition) <= NpcAttachDistance;
         internal bool TryAttachNpcServer(BlacksiteSoldierAI actor)
         {
@@ -384,12 +369,6 @@ namespace Y4NGZCompany.Contracts.Payload
             // leave the record Carried with nothing moving either body.
             if (_blacksiteMagnetOwner.Value != ulong.MaxValue || _magnetAttachHost != null) return false;
             if (!IsWithinNpcAttachDistance(actor.transform.position) || !CanGrabMotionServer()) return false;
-            // #874/#1054: the cart's own admission, RE-CHECKED here rather than re-stated. The
-            // board asks the same question before it spends an operator on the walk over
-            // (BlacksiteObjectiveManifestController.Jobs.cs, SelectOperator); this is the same
-            // predicate at the moment of acquisition, so the two can never drift apart and no
-            // second clock exists to disagree with.
-            if (!CanReserveNpc(actor)) return false;
             _npcPusher.Value = actor.NetworkObjectId;
             _npcPusherMember = actor.MemberIndex;
             ResetNpcCouplingState();
@@ -405,7 +384,7 @@ namespace Y4NGZCompany.Contracts.Payload
             // its own rate. The attach gate requires him to face the cart within 45 degrees, so his
             // body yaw is by construction the yaw of the PARKED cart, and the manifest re-targets
             // him on the same tick - on the 2026-09-16 map that was 143 degrees away.
-            PreAimNpcCartServer(ResolveNpcAttachYaw(actor));
+            PreAimNpcCartServer(ResolveNpcAttachYaw());
             return true;
         }
         /// <summary>
@@ -435,51 +414,52 @@ namespace Y4NGZCompany.Contracts.Payload
             transform.SetPositionAndRotation(position, rotation);
             ResetCartMotion();
         }
-        // #940 S11 U1: the mission's own release entry, kept for the call sites that take the cart
-        // away rather than lose it (Drop, the contract failure, the delivery, the staging hand-off,
-        // the despawn, and the motor's support and runaway exits). It cannot be told a cause it did
-        // not measure, so it reads one off the pusher it is about to let go of.
-        internal void ReleaseNpcPusherServer() => ReleaseNpcPusherServer(ResolveNpcReleaseReason());
-        private string ResolveNpcReleaseReason()
-        {
-            var actor = IsNpcAttached ? BlacksiteObjectiveManifestController.Resolve(_npcPusher.Value)?.GetComponent<BlacksiteSoldierAI>() : null;
-            if (actor == null || actor.isEnemyDead) return "dead";
-            if (actor.ReplicatedStunned) return "stunned";
-            if (actor.HasImmediateCargoThreat) return "cargoThreat";
-            // Every remaining caller is the cart being taken away from a pusher who was holding it
-            // correctly. `blocked` is the ledger's or the plan verdict's answer and is never inferred here.
-            return "unsupported";
-        }
         /// <summary>
-        /// #940 S11 U1 / #874: the one release. Every exit that lets go of the cart states why, in
-        /// the closed vocabulary dead|stunned|cargoThreat|separated|blocked|portal|unsupported.
-        ///
-        /// #874 retires poseBlocked, misaligned and jammed with the machinery that produced them:
-        /// there is no alignment gate to brake on, no per-step pose gate that releases on its own
-        /// refusal and no unstick ladder to exhaust. #1293 R2 / #1305 R23: a pair with no plan (the
-        /// manifest) or whose plan does not progress (the ledger's AnswerStalledRecord) is let go as
-        /// `blocked`, once, and #1219 D3 counts that release into the cart's stuck verdict
-        /// (<see cref="NoteBlockedReleaseServer"/>). #1233 S1: a paired
-        /// entrance that refuses the arrived pair says `portal`, with the verdict already latched
-        /// (<see cref="TryCrossPortalServer"/>). The release also hands
-        /// the pusher's BODY back with the handle - his agent follows his transform again and his
-        /// goal is re-requested (BlacksiteNavigator.EndPayloadCoupling) - so there is no state in
-        /// which the coupling has let go of the cart and kept the man.
+        /// #940 S11 U1 / #874 / #1305 J2: the one release. Every exit that lets go of the cart names its
+        /// <see cref="BlacksiteReleaseCause"/>, recorded with its proof and blocker for the manifest's poll
+        /// (<see cref="LastNpcReleaseCause"/>, <see cref="LastNpcReleaseProven"/>, <see cref="LastNpcReleaseBlocker"/>); the
+        /// manifest's Release decides what the record does with it. A plan refusal or a miss (PlanRefused, NoProgress) with a
+        /// published leg proves the cart's own route to the leg's goal from where it is let go (<see cref="ProveNpcExitServer"/>)
+        /// and returns that proof; #1305 K2 (R30): a leg published in the other world than the cart now stands in is no proof but
+        /// a WrongLeg refusal, and (R31) a pusher at his crossing leg's approach (<see cref="NpcAtLegGoal"/>) runs none
+        /// (cartRoute=atApproach). Any other release returns null and records <paramref name="portal"/>, the caller's
+        /// blocker (a PortalRefused caller's Door, or the manifest's own Release forwarding its blocker).
+        /// Every release ends the leg (#1305 K1: it lives for one hold). The release also hands the pusher's BODY back
+        /// with the handle - his agent follows his transform again and his goal is re-requested
+        /// (BlacksiteNavigator.EndPayloadCoupling) - so there is no state in which the coupling has let go of the cart and kept the man.
         /// </summary>
-        internal void ReleaseNpcPusherServer(string reason)
+        internal bool? ReleaseNpcPusherServer(BlacksiteReleaseCause cause, PayloadCartBlocker portal = default)
         {
-            if (!IsServer) return;
+            if (!IsServer) return null;
+            bool? proven = null;
             if (IsNpcAttached)
             {
                 var actor = BlacksiteObjectiveManifestController.Resolve(_npcPusher.Value)?.GetComponent<BlacksiteSoldierAI>();
                 float leash = actor != null ? Vector3.Distance(actor.transform.position, NpcHandlePosition) : -1f;
                 float reach = actor != null ? NpcOperatorReach(actor) : -1f;
-                // #1219 D3: the goal the haul was serving, read before the coupling hands the
-                // body back and re-requests it. No goal has no route to prove (#1305 R2).
-                Vector3? exit = reason == "blocked" && actor != null && actor.Navigator != null ? actor.Navigator.IntendedGoal : null;
+                // #1219 D3 / #1305 K1: the leg the haul was serving (R30). No leg has no route to prove (#1305 R2).
+                // #1305 K2 (R31): nor has a pair at its crossing leg's approach: its leg is done; the doorway is the portal transaction's, never the motor's.
+                bool atApproach = _npcLeg.Crosses && NpcAtLegGoal(actor);
+                Vector3? exit = (cause == BlacksiteReleaseCause.PlanRefused || cause == BlacksiteReleaseCause.NoProgress)
+                    && _npcLeg.Exists && !atApproach ? _npcLeg.Goal : (Vector3?)null;
+                // #1305 K2 (R30): a leg published in the other world than the cart now stands in is no proof.
+                bool wrongLeg = exit.HasValue && _npcLeg.Outside != IsOutside;
                 EndNpcCouplingServer(actor);
-                string cartRoute = exit.HasValue ? NoteBlockedReleaseServer(exit.Value) : "none";
-                BlacksiteDiagnostics.Log("Cargo", $"member={_npcPusherMember}, cart released, reason={reason}"
+                string cartRoute = atApproach ? "atApproach" : "none";
+                var blocker = portal;
+                if (wrongLeg)
+                {
+                    proven = false;
+                    blocker = new PayloadCartBlocker(PayloadCartBlockerKind.WrongLeg, null, exit.Value);
+                    string goal = $"{exit.Value.x:0.0},{exit.Value.y:0.0},{exit.Value.z:0.0}";
+                    cartRoute = $"wrongLeg goal={goal} cartWorld={(IsOutside ? "outside" : "inside")}";
+                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts.Blacksite] PAYLOAD_WRONG_LEG cart={NetworkObjectId} holder={_npcPusherMember}"
+                        + $" cartWorld={(IsOutside ? "outside" : "inside")} legWorld={(_npcLeg.Outside ? "outside" : "inside")} goal={goal}"
+                        + " (#1305 R30: a cart proof was asked for a leg published in another world)");
+                }
+                else if (exit.HasValue) proven = ProveNpcExitServer(exit.Value, out blocker, out cartRoute);
+                LastNpcReleaseCause = cause; LastNpcReleaseProven = proven; LastNpcReleaseBlocker = blocker;
+                BlacksiteDiagnostics.Log("Cargo", $"member={_npcPusherMember}, cart released, reason={cause}"
                     + $", leash={leash:0.00}, reach={reach:0.00}, grace={_npcLostHandleFor:0.00}"
                     + $", waitedFor={_npcWaitingFor:0.00}"
                     + $", state={_npcHaulState}, operatorRefused={_npcOperatorRefusal != NpcOperatorRefusal.None}"
@@ -487,29 +467,69 @@ namespace Y4NGZCompany.Contracts.Payload
                     + $", planAt={_npcPlanAt}, planRefusal={_npcPlanRefusal ?? "none"}"
                     + $", corridor={(_npcPlanCorridor && _npcHasPlan ? _npcPlanTarget.ToString() : "none")}"
                     + $", refusedGround={(Time.time < _npcRefusedUntil ? _npcRefusedGround.ToString() : "none")}"
-                    + $", refusedBy={NpcPoseRefusalDetail}, cartRoute={cartRoute}, stuckVerdict={_npcStuckVerdict.Token}");
+                    + $", refusedBy={NpcPoseRefusalDetail}, cartRoute={cartRoute}, blocker={blocker}");
             }
             _npcPusher.Value = ulong.MaxValue;
             _npcPusherMember = -1;
             ResetNpcCouplingState();
+            _npcLeg = default; _npcLegPublished = false; // #1305 K1: after the proof; the next Acquire's publish chooses afresh
+            return proven;
         }
         /// <summary>
-        /// #1219 D3: count one `blocked` release into the stuck verdict. The route is the CART's
-        /// (<see cref="PayloadCartRoute.Prove"/>: link-free, cart-width, step and ledge rules) from
-        /// the pose it was let go in to the goal the haul was serving - the inside main entrance,
-        /// or the delivery point outside - not the pusher's walking route. One query per blocked
-        /// release. #1305 G4: also the manifest's lease end, from the
-        /// same pose toward the same goal, for a holder who made no progress to the handle. Returns the
-        /// release line's cartRoute= value: <c>proven</c>, or the refusal as <see cref="PayloadCartRoute.Describe"/> words it.
+        /// #1219 D3 / #1305 J2: whether the CART has a route (<see cref="PayloadCartRoute.Prove"/>: link-free,
+        /// cart-width, step and ledge rules) from the pose it stands in to <paramref name="exit"/>, not the pusher's walking
+        /// route: the release passes its leg's goal (#1305 K1). One query per release that asks; the manifest's stuck memory
+        /// reads the answer. <paramref name="blocker"/> is what refused it (<see cref="PayloadCartRoute.BlockerOf"/>, #1305 K2);
+        /// <paramref name="cartRoute"/> is the release line's cartRoute= value: <c>proven</c>, or the refusal as
+        /// <see cref="PayloadCartRoute.Describe"/> words it.
         /// </summary>
-        internal string NoteBlockedReleaseServer(Vector3 exit)
+        internal bool ProveNpcExitServer(Vector3 exit, out PayloadCartBlocker blocker, out string cartRoute)
         {
-            if (_npcStuckVerdict.Latched) return "none";
             Vector3 pose = transform.position;
             bool proven = PayloadCartRoute.Prove(pose, transform.rotation, exit, NavMesh.AllAreas,
                 _npcStuckRouteScratch, transform, out string refusal);
-            _npcStuckVerdict.NoteBlockedRelease(pose.x, pose.y, pose.z, NpcStuckSamePoseMetres, proven);
-            return proven ? "proven" : PayloadCartRoute.Describe(refusal, _npcStuckRouteScratch);
+            blocker = PayloadCartRoute.BlockerOf(refusal, _npcStuckRouteScratch);
+            cartRoute = proven ? "proven" : PayloadCartRoute.Describe(refusal, _npcStuckRouteScratch);
+            return proven;
+        }
+        /// <summary>
+        /// #1305 K1 (R30): publish and return the haul's leg toward <paramref name="destination"/>. The current leg stands in the cart's
+        /// world: one crossing toward the destination (R1) only while the cart is within MinDestinationChange of where it was chosen and
+        /// its entrance is active (isActiveAndEnabled, BlacksiteEntranceInteraction.TryGetRoutePair's own active test), so it is chosen
+        /// again with every MinDestinationChange of travel as the soldier's own route re-asks with his (S1); one ending within
+        /// MinDestinationChange of the destination while held (its hold) or unmoved; no entrance while the cart and the destination stay
+        /// within MinDestinationChange of the choice. Else: the destination in the cart's world, or the approach of the door the soldier's
+        /// own route takes to the far side <see cref="BlacksiteReachability.TryChooseEntrance"/> picks (none: no leg). The cart leg line is
+        /// the hold's first leg and each change of it (existence, entrance, or a goal moved past MinDestinationChange).
+        /// </summary>
+        internal PayloadCartLeg PublishNpcLegServer(Vector3 destination, bool destinationOutside)
+        {
+            if (!IsServer) return _npcLeg;
+            bool outside = IsOutside;
+            // A crossing moves the cart far past MinDestinationChange (the facility is far below) and republishes: no world field.
+            bool unmoved = _npcLegPublished && Vector3.Distance(transform.position, _npcLegFrom) <= BlacksiteArrivalPolicy.MinDestinationChange;
+            bool keep = _npcLeg.Exists
+                ? _npcLeg.Outside == outside && (_npcLeg.Crosses
+                    ? unmoved && destinationOutside != outside && _npcLeg.Entrance != null && _npcLeg.Entrance.isActiveAndEnabled
+                    : (IsNpcAttached || unmoved) && Vector3.Distance(_npcLeg.Goal, destination) <= BlacksiteArrivalPolicy.MinDestinationChange)
+                : unmoved && Vector3.Distance(destination, _npcLegDestination) <= BlacksiteArrivalPolicy.MinDestinationChange;
+            if (keep) return _npcLeg;
+            PayloadCartLeg previous = _npcLeg;
+            bool first = !_npcLegPublished;
+            _npcLegDestination = destination; _npcLegDestinationOutside = destinationOutside; _npcLegPublished = true;
+            _npcLegFrom = transform.position;
+            var soldier = BlacksiteTraveller.Soldier(outside);
+            // His own route to the order (the first far side) takes that door or an earlier one: its tail there is empty.
+            _npcLeg = destinationOutside == outside ? new PayloadCartLeg(outside, null, destination, destination)
+                : BlacksiteReachability.TryChooseEntrance(soldier, _npcLegFrom, destination, out _, out _, out Vector3 exit)
+                    && BlacksiteReachability.TryChooseEntrance(soldier, _npcLegFrom, exit, out EntranceTeleport entrance, out Vector3 approach, out _)
+                ? new PayloadCartLeg(outside, entrance, approach, exit) : default;
+            if (BlacksiteDiagnostics.Enabled && (first || previous.Exists != _npcLeg.Exists || (_npcLeg.Exists && (previous.EntranceId != _npcLeg.EntranceId
+                    || Vector3.Distance(previous.Goal, _npcLeg.Goal) > BlacksiteArrivalPolicy.MinDestinationChange))))
+                BlacksiteDiagnostics.Log("Cargo", $"object={NetworkObjectId}, cart leg, outside={outside}, destination={BlacksiteDiagnosticFormat.V(destination)}"
+                    + (!_npcLeg.Exists ? ", goal=none, entrance=none, order=none" : $", goal={BlacksiteDiagnosticFormat.V(_npcLeg.Goal)}"
+                        + $", entrance={(_npcLeg.Crosses ? _npcLeg.EntranceId.ToString() : BlacksiteDiagnosticFormat.None)}, order={BlacksiteDiagnosticFormat.V(_npcLeg.OrderGoal)}"));
+            return _npcLeg;
         }
         // 2026-09-16 (WP2 step 4) / #874: the refusal, composed only where a diagnostic line is
         // built. _npcPoseRefusal is an interned literal written by the cart's own pose sweep and
@@ -590,7 +610,7 @@ namespace Y4NGZCompany.Contracts.Payload
         /// #874 (2026-09-22): one coupled hauling action, steered by ONE retained plan of cart
         /// poses the pair has proved it can reach.
         ///
-        /// The navigator supplies the destination and the world route to it, and nothing else. The
+        /// The cart's leg (#1305 K1; or its operator's hazard detour of it) supplies the destination and the cart route the way to it, and nothing else. The
         /// cart cuts a short horizon off that route and searches its own poses to it
         /// (<see cref="TickNpcPlanSearchServer"/>): handle-anchored swings, straight runs and the
         /// reverse manoeuvres a tight opening needs, every primitive proved against the SAME
@@ -621,9 +641,9 @@ namespace Y4NGZCompany.Contracts.Payload
             var actor = BlacksiteObjectiveManifestController.Resolve(_npcPusher.Value)?.GetComponent<BlacksiteSoldierAI>();
             // #940 S11 U1: one exit per cause, so the release line names the cause instead of a
             // single silent guard covering four different ones.
-            if (actor == null || actor.isEnemyDead) { ReleaseNpcPusherServer("dead"); return; }
-            if (actor.ReplicatedStunned) { ReleaseNpcPusherServer("stunned"); return; }
-            if (actor.HasImmediateCargoThreat) { ReleaseNpcPusherServer("cargoThreat"); return; }
+            if (actor == null || actor.isEnemyDead) { ReleaseNpcPusherServer(BlacksiteReleaseCause.HolderLost); return; }
+            if (actor.ReplicatedStunned) { ReleaseNpcPusherServer(BlacksiteReleaseCause.Stunned); return; }
+            if (actor.HasImmediateCargoThreat) { ReleaseNpcPusherServer(BlacksiteReleaseCause.Threat); return; }
             if (Time.frameCount - _npcElevatorFrame <= 1) return;
             // #940 S11 U1: the leash is physical, measured from his body to the cart's own handle
             // point, which is the distance a player watching the two bodies would call a
@@ -632,7 +652,7 @@ namespace Y4NGZCompany.Contracts.Payload
             if (Vector3.Distance(actor.transform.position, NpcHandlePosition) > NpcLeashBreakMetres)
             {
                 _npcLostHandleFor += Time.fixedDeltaTime;
-                if (_npcLostHandleFor > LostHandleGraceSeconds) { ReleaseNpcPusherServer("separated"); return; }
+                if (_npcLostHandleFor > LostHandleGraceSeconds) { ReleaseNpcPusherServer(BlacksiteReleaseCause.Separated); return; }
             }
             else _npcLostHandleFor = 0f;
             var navigator = actor.Navigator;
@@ -652,12 +672,19 @@ namespace Y4NGZCompany.Contracts.Payload
             float cartYaw = transform.eulerAngles.y;
             // A cart something ELSE moved is not standing where the plan's poses were proved from:
             // a player pushing it, a magnet, a warp, a squadmate's shove. Half a chassis is the
-            // same measure the stuck verdict's same-pose test uses.
+            // same measure the stuck memory's same-pose test uses.
             if (_npcHasExecutedPose
                 && Vector3.ProjectOnPlane(cart - _npcExecutedPose, Vector3.up).magnitude > NpcPlanDisplacedMetres)
                 DropNpcPlan("displaced");
-            Vector3? goal = navigator.IntendedGoal;
-            // The goal is the OPERATOR's, always, and nothing here ever changes it. None is no plan (#1305 R2).
+            // #1305 K1 (R30): the goal is the cart's leg, in its own world - the approach of the entrance the paired
+            // crossing takes, or the destination. A leg in the cart's world steers to the hazard detour (#1305 H, C3) its
+            // operator's ladder issued for its order, a waypoint of THIS leg; reaching it re-asks his goal (WaypointLegReached)
+            // and the cart follows the next point he is issued. None is no plan (#1305 R2).
+            Vector3? detour = navigator.HazardDetour;
+            Vector3? goal = !_npcLeg.Exists ? (Vector3?)null
+                : !_npcLeg.Crosses && detour.HasValue
+                    && Vector3.Distance(navigator.IssuedGoal, _npcLeg.OrderGoal) <= BlacksiteArrivalPolicy.MinDestinationChange
+                    ? detour : _npcLeg.Goal;
             bool arrived = goal.HasValue && Vector3.ProjectOnPlane(goal.Value - actor.transform.position, Vector3.up).magnitude
                 < NpcPlanArriveMetres;
             if ((_npcHasPlan || _npcSearching) && (!goal.HasValue
@@ -711,7 +738,7 @@ namespace Y4NGZCompany.Contracts.Payload
             {
                 float grade = ground.VerticalGradeAlong(travel);
                 if (grade > .02f)
-                    NpcSlopeSpeedScale = Mathf.Lerp(1f, RiskSettings.UphillMinimumSpeedMultiplier.Value, Mathf.Clamp01(grade / .7f));
+                    NpcSlopeSpeedScale = Mathf.Lerp(1f, NpcUphillMinimumSpeedMultiplier, Mathf.Clamp01(grade / .7f));
             }
             if (BlacksiteDiagnostics.Enabled && seeking && !closing)
                 BlacksiteDiagnostics.LogRateLimited(NpcBlockedLogKey, 1f, "Cargo",
@@ -835,7 +862,7 @@ namespace Y4NGZCompany.Contracts.Payload
         }
         /// <summary>
         /// Cut a horizon off the world route and start a search to it. The navigator supplies its
-        /// half of this: its agent's area mask and its goal, no second destination.
+        /// agent's area mask; the goal is the cart's leg (#1305 K1), no second destination.
         /// </summary>
         /// <remarks>
         /// #1219 D1: the world route is the CART's, proved by <see cref="PayloadCartRoute"/> from the
@@ -945,7 +972,7 @@ namespace Y4NGZCompany.Contracts.Payload
             float baseYaw = _npcSearchNodes[index].Yaw;
             float baseCost = _npcSearchNodes[index].Cost;
             _npcProbeBase = basePosition; _npcProbeBaseYaw = baseYaw;
-            _npcProbeBaseMask = SampleNpcWheelMask(basePosition, baseYaw);
+            _npcProbeBaseWheels = SampleNpcWheels(basePosition, baseYaw);
             PayloadCartMotionMath.CartHandlePoint(basePosition.x, basePosition.z, baseYaw, FollowDistance,
                 out float handleX, out float handleZ);
             Vector3 lead = Vector3.ProjectOnPlane(
@@ -1047,30 +1074,31 @@ namespace Y4NGZCompany.Contracts.Payload
             // actually roll up.
             float reference = _npcProbeHasChain ? _npcProbeChain.y : _npcProbeBase.y;
             Vector3 origin = new Vector3(fromX, reference, fromZ);
-            int mask = _npcProbeHasChain && Vector3.ProjectOnPlane(origin - _npcProbeChain, Vector3.up).sqrMagnitude < .0001f
+            PayloadCartMotionMath.WheelContacts wheels = _npcProbeHasChain
+                    && Vector3.ProjectOnPlane(origin - _npcProbeChain, Vector3.up).sqrMagnitude < .0001f
                     && Mathf.Abs(Mathf.DeltaAngle(fromYaw, _npcProbeChainYaw)) < .01f
-                ? _npcProbeChainMask
+                ? _npcProbeChainWheels
                 : Vector3.ProjectOnPlane(origin - _npcProbeBase, Vector3.up).sqrMagnitude < .0001f
                     && Mathf.Abs(Mathf.DeltaAngle(fromYaw, _npcProbeBaseYaw)) < .01f
-                    ? _npcProbeBaseMask
-                    : SampleNpcWheelMask(origin, fromYaw);
+                    ? _npcProbeBaseWheels
+                    : SampleNpcWheels(origin, fromYaw);
             Vector3 candidate = new Vector3(toX, reference, toZ);
-            _npcHasPoseOrigin = true; _npcPoseOrigin = origin; _npcPoseOriginMask = mask;
+            _npcHasPoseOrigin = true; _npcPoseOrigin = origin; _npcPoseOriginWheels = wheels;
             bool clear;
             try { clear = CartPoseClear(candidate, Quaternion.Euler(0f, toYaw, 0f), _npcCoupledActor); }
             finally { _npcHasPoseOrigin = false; }
             if (clear)
             {
-                _npcProbeHasChain = true; _npcProbeChainYaw = toYaw; _npcProbeChainMask = _npcPoseResultMask;
+                _npcProbeHasChain = true; _npcProbeChainYaw = toYaw; _npcProbeChainWheels = _npcPoseResultWheels;
                 _npcProbeChain = new Vector3(toX, _npcPoseResultY, toZ);
             }
             else _npcProbeHasChain = false;
             return clear;
         }
-        private int SampleNpcWheelMask(Vector3 position, float yaw)
+        private PayloadCartMotionMath.WheelContacts SampleNpcWheels(Vector3 position, float yaw)
             => PayloadCartGroundSampler.TrySampleCartGround(transform, position,
                 Quaternion.Euler(0f, yaw, 0f), _groundSampleState, out var ground)
-                ? ground.FreshMask : PayloadCartMotionMath.AllWheelsMask;
+                ? ground.Wheels : PayloadCartMotionMath.WheelContacts.Unread;
         /// <summary>
         /// #874 (2026-09-22): the search is over. Either it reached what it was steering at, or it
         /// bought enough of the way there to be worth walking, or the pair has nowhere to go and
@@ -1458,17 +1486,17 @@ namespace Y4NGZCompany.Contracts.Payload
         }
         /// <summary>
         /// #874 (2026-09-22): the yaw the parked cart is pre-aimed onto at the attach - square on
-        /// the line from the handle the operator has just taken to his own goal.
+        /// the line from the handle the operator has just taken to the cart's leg goal (#1305 K1).
         ///
         /// Deliberately not a plan: the plan is searched on the first fixed step of the haul, from
         /// whatever pose this swing could actually reach, and every intermediate pose of the swing
         /// is run through the cart's own sweep. This only saves the first plan from starting a
         /// third of a turn out.
         /// </summary>
-        private float ResolveNpcAttachYaw(BlacksiteSoldierAI actor)
+        private float ResolveNpcAttachYaw()
         {
-            if (!(actor.Navigator?.IntendedGoal is Vector3 goal)) return transform.eulerAngles.y;
-            Vector3 lead = Vector3.ProjectOnPlane(goal - NpcHandlePosition, Vector3.up);
+            if (!_npcLeg.Exists) return transform.eulerAngles.y;
+            Vector3 lead = Vector3.ProjectOnPlane(_npcLeg.Goal - NpcHandlePosition, Vector3.up);
             return lead.sqrMagnitude > .0001f
                 ? Quaternion.LookRotation(lead, Vector3.up).eulerAngles.y + FollowYawOffset
                 : transform.eulerAngles.y;
@@ -1478,7 +1506,7 @@ namespace Y4NGZCompany.Contracts.Payload
         // deliberate and logged. Releasing rather than refusing the warp: the recovery ladder only
         // runs when navigation is already broken, and refusing there leaves the member off the mesh
         // AND holding a cart, with no clock to escape either - while a logged release lets the
-        // manifest drop the record immediately (it is "no longer pushed", not "path blocked") and
+        // manifest release the record immediately (it is "no longer pushed", not "path blocked": Separated) and
         // the member re-acquire the handle once he is back on the mesh. #1233 S1: a paired entrance
         // never comes here - the coupling carries its own body across (TryCrossPortalServer).
         //
@@ -1489,7 +1517,7 @@ namespace Y4NGZCompany.Contracts.Payload
         internal static void ReleaseForWarpServer(BlacksiteSoldierAI actor)
         {
             var cart = PayloadContract.ActiveCart;
-            if (cart != null && cart.IsPushedBy(actor)) cart.ReleaseNpcPusherServer("unsupported");
+            if (cart != null && cart.IsPushedBy(actor)) cart.ReleaseNpcPusherServer(BlacksiteReleaseCause.Separated);
         }
         // Full authored cart dimensions, with only floor-contact clearance removed. Check intermediate
         // poses as well as the endpoint so a low frame rate cannot skip a thin wall or closed door.
@@ -1511,15 +1539,19 @@ namespace Y4NGZCompany.Contracts.Payload
             // operator walking past one used to push the cart straight off the walkway. The gate is
             // the wheels the cart has now, so a cart already parked at a lip can still be walked
             // back from it; an unreadable current pose demands all four, which is the strict case.
-            int currentMask = _npcHasPoseOrigin ? _npcPoseOriginMask
+            PayloadCartMotionMath.WheelContacts currentWheels = _npcHasPoseOrigin ? _npcPoseOriginWheels
                 : PayloadCartGroundSampler.TrySampleCartGround(transform, _groundSampleState, out var current)
-                    ? current.FreshMask : PayloadCartMotionMath.AllWheelsMask;
+                    ? current.Wheels : PayloadCartMotionMath.WheelContacts.Unread;
             // v2: the tokens are interned literals and the collider stays a reference, so a refused
             // sub-step allocates nothing and Collider.name is marshalled only by a diagnostic line.
             // _motionBlocker is stale for the two ground tests, which name no collider, so it is
             // cleared for them rather than left to attribute a wall to a ledge.
             if (!sampled) { _npcPoseRefusal = "unsampled"; _motionBlocker = null; return false; }
-            if (PayloadCartMotionMath.IsLedgeAhead(currentMask, sampled, ground.FreshMask))
+            // #1422: over the flat run from the pose swept FROM - a planner run sub-step of up to
+            // NpcPlanRunMetres, a planner swing's chord, or the motor's own step - the drop rule
+            // allows that run the fall of the steepest slope.
+            if (PayloadCartMotionMath.IsLedgeAhead(currentWheels, sampled, ground.Wheels,
+                    Vector3.ProjectOnPlane(position - start, Vector3.up).magnitude))
             { _npcPoseRefusal = "ledge"; _motionBlocker = null; return false; }
             if (PayloadCartMotionMath.CanGround(ground.FreshMask, position.y, ground.SupportY + FollowHeight, true))
             {
@@ -1533,9 +1565,9 @@ namespace Y4NGZCompany.Contracts.Payload
             { _npcPoseRefusal = "sweep"; return false; }
             // A pose that passes clears the record, so no later line can name a collider that
             // refused an earlier candidate. Every reader of _npcPoseRefusal is downstream of this.
-            // The wheel mask it resolved is kept so a chained planner probe can use it as the next
+            // The wheel contacts it resolved are kept so a chained planner probe can use them as the next
             // sub-step's "wheels I have now" rather than sampling the same pose twice.
-            _npcPoseResultMask = ground.FreshMask; _npcPoseResultY = position.y;
+            _npcPoseResultWheels = ground.Wheels; _npcPoseResultY = position.y;
             _npcPoseRefusal = null; return true;
         }
         /// <summary>
@@ -1547,9 +1579,9 @@ namespace Y4NGZCompany.Contracts.Payload
         ///
         /// Two kinds of false. A PRECONDITION refusal - this member does not hold the handle, is out
         /// of its reach, or another owner has his body - is a pair still approaching, and nothing is
-        /// judged. A far endpoint that cannot bind his agent is answered once: the stuck verdict
-        /// latches and the pusher is released `portal`, so the manifest's Drop applies the D3 answer
-        /// on this first refusal. The cart's own geometry never refuses (#1305 C2).
+        /// judged. A far endpoint that cannot bind his agent is answered once: the pusher is released
+        /// PortalRefused - at a Door while a lockdown seals the doorway, else None - which the record waits out
+        /// (#1305 K2). A blocked landing leaves both bodies on the source side with the handle held.
         /// </summary>
         internal bool TryCrossPortalServer(BlacksiteSoldierAI actor, int entranceId, bool outsideAfter,
             Vector3 exitActor, Quaternion facing, out string refusal)
@@ -1558,15 +1590,10 @@ namespace Y4NGZCompany.Contracts.Payload
             if (!IsServer || navigator == null || !IsPushedBy(actor)) { refusal = "the cart is not held by this member"; return false; }
             Vector3 from = actor.transform.position;
             if (Vector3.Distance(from, NpcHandlePosition) > 2f) { refusal = "the pair is still approaching the cart's handle"; return false; }
-            float advance = ChoosePortalPose(exitActor, facing, out Vector3 exitPose, out Quaternion exitRotation);
-            // The body stands on the handle of the pose the cart takes, so the pair stays coupled. Past
-            // the nominal pose that is the chosen pose's stand point behind the handle, snapped to the
-            // navmesh, rather than the endpoint's height carried along the lane.
-            Vector3 exitBody = exitActor;
-            if (advance > 0f)
+            if (!TryChoosePortalPose(exitActor, facing, null, out Vector3 exitPose, out Quaternion exitRotation, out Vector3 exitBody))
             {
-                exitBody = exitPose + Quaternion.Euler(0f, exitRotation.eulerAngles.y, 0f) * Vector3.forward * FollowDistance;
-                if (NavMesh.SamplePosition(exitBody, out NavMeshHit stand, 1f, NavMesh.AllAreas)) exitBody = stand.position;
+                refusal = "no supported, clear exit for the cart and operator";
+                return false;
             }
             if (!navigator.TryHoldForPayloadCoupling(atPortal: true)) { refusal = "another owner holds the operator's body"; return false; }
             _npcCoupledActor = actor; _npcCoupled = true;
@@ -1574,8 +1601,8 @@ namespace Y4NGZCompany.Contracts.Payload
             {
                 _npcPoseRefusal = "navmesh"; _motionBlocker = null;
                 refusal = $"the operator cannot bind at the exit endpoint {exitBody:F2} ({NpcPoseRefusalDetail})";
-                _npcStuckVerdict.NotePortalRefusal();
-                ReleaseNpcPusherServer("portal");
+                ReleaseNpcPusherServer(BlacksiteReleaseCause.PortalRefused, BlacksiteEntranceInteraction.SealedByLockdown
+                    ? new PayloadCartBlocker(PayloadCartBlockerKind.Door, null, exitBody) : default);
                 return false;
             }
             // #1054 / #874: both bodies cross a world boundary. Drop the coupling's retained
@@ -1613,57 +1640,65 @@ namespace Y4NGZCompany.Contracts.Payload
                 Vector3.ProjectOnPlane(BlacksiteEntranceInteraction.ExitForward(exit), Vector3.up).normalized);
             // Vanilla has already moved him, so the line's from= is the cart's own near-side pose.
             Vector3 from = transform.position, to = player.transform.position;
-            ChoosePortalPose(to, facing, out Vector3 pose, out Quaternion rotation);
+            if (!TryChoosePortalPose(to, facing, player, out Vector3 pose, out Quaternion rotation, out _))
+            {
+                // Vanilla has already moved the driver. Leave the cart at the source,
+                // release the handle, and let the crew clear the exit before retrying.
+                DetachServer("blocked exit");
+                ShowPayloadTipClientRpc("Exit blocked", "Cart left on the other side. Clear this exit or try another.", true);
+                return;
+            }
             CommitPortalCrossingServer(pose, rotation, entrance.entranceId, BlacksiteWorld.AfterUsing(entrance),
                 "player=" + player.actualClientId, from, to);
         }
         // #1305 C2: how far past the nominal far-side pose the cart may stand, and in what steps.
-        private const float PortalLaneStepMetres = .25f;
-        private const float PortalLaneReachMetres = 1.5f;
-        /// <summary>
-        /// #1305 C2: the cart's far-side pose for a pusher at <paramref name="exitPusher"/> facing
-        /// along the exit lane: its handle at his feet, else the nearest clear pose further along
-        /// the lane, else the nominal pose anyway - the cart is never left behind for geometry.
-        /// Returns how far past nominal the pose stands. A pure query of the far side only (ground
-        /// sample, snap, overlap): nothing is swept from the side the cart is leaving.
-        /// </summary>
-        private float ChoosePortalPose(Vector3 exitPusher, Quaternion facing, out Vector3 pose, out Quaternion rotation)
+        // Clear a 1.2 m crate beside the landing with the cage and a 5 cm margin.
+        private static readonly float[] PortalLaneOffsets = { 0f, .45f, -.45f, .9f, -.9f, 1.06f, -1.06f };
+
+        private bool TryChoosePortalPose(Vector3 exitPusher, Quaternion facing, PlayerControllerB driver,
+            out Vector3 pose, out Quaternion rotation, out Vector3 body)
         {
+            pose = body = default;
+            rotation = Quaternion.identity;
             Vector3 lane = facing * Vector3.forward;
+            Vector3 side = facing * Vector3.right;
             Quaternion yaw = facing * Quaternion.Euler(0f, FollowYawOffset, 0f);
-            pose = exitPusher + lane * FollowDistance + Vector3.up * FollowHeight;
-            rotation = yaw;
-            float chosen = 0f;
-            int steps = Mathf.RoundToInt(PortalLaneReachMetres / PortalLaneStepMetres);
-            for (int step = 0; step <= steps; step++)
+            Physics.SyncTransforms();
+            // A vanilla entrance point can be below the receiving floor. Start the handle sweep
+            // at foot height or it collides with the ramp itself. Never move it across a wall.
+            Vector3 sweepStart = exitPusher;
+            if (NavMesh.SamplePosition(exitPusher, out NavMeshHit landing, .4f, NavMesh.AllAreas))
+                sweepStart.y = Mathf.Max(sweepStart.y, landing.position.y);
+            foreach (float offset in PortalLaneOffsets)
             {
-                float advance = step * PortalLaneStepMetres;
-                Vector3 candidate = exitPusher + lane * (FollowDistance + advance) + Vector3.up * FollowHeight;
-                Quaternion candidateRotation = yaw;
-                if (PortalPoseClear(ref candidate, ref candidateRotation))
-                { pose = candidate; rotation = candidateRotation; chosen = advance; break; }
+                for (int step = 0; step <= 6; step++)
+                {
+                    Vector3 stand = exitPusher + lane * (step * .25f) + side * offset;
+                    Vector3 candidate = stand + lane * FollowDistance + Vector3.up * FollowHeight;
+                    if (!PayloadCartGroundSampler.TrySampleCartGround(transform, candidate, yaw, _groundSampleState, out var ground)
+                        || !ground.HasStableSupport || Mathf.Abs(ground.SupportY - stand.y) > .45f)
+                        continue;
+                    candidate.y = ground.SupportY + FollowHeight;
+                    Quaternion seated = GroundRotation(yaw, ground);
+                    if (!MotionPoseClear(candidate, seated)
+                        || !IsPusherStandClear(candidate, seated, out _, transform)
+                        || !NavMesh.SamplePosition(stand, out NavMeshHit floor, .4f, NavMesh.AllAreas)
+                        || !CrewClearOfCart(candidate, seated, driver)
+                        || !HandlePathClear(sweepStart, floor.position))
+                        continue;
+                    // A clear landing behind a closed wall is not a valid exit lane.
+                    if (Physics.Linecast(floor.position + Vector3.up * .75f, candidate + Vector3.up * .65f,
+                        MotionMask, QueryTriggerInteraction.Ignore)) continue;
+                    pose = candidate;
+                    rotation = seated;
+                    body = floor.position;
+                    _motionBlocker = null;
+                    return true;
+                }
             }
-            // A refused candidate's collider is not what any later release line should blame.
-            _motionBlocker = null;
-            return chosen;
+            return false;
         }
-        // Clear means the wheels have stable floor within the sampler's reach, the pose is seated on
-        // it (a door's exit point need not sit on the floor), and the motion box overlaps nothing there.
-        private bool PortalPoseClear(ref Vector3 position, ref Quaternion rotation)
-        {
-            if (!PayloadCartGroundSampler.TrySampleCartGround(transform, position, rotation, _groundSampleState, out var ground)
-                || !ground.HasStableSupport)
-                return false;
-            position.y = ground.SupportY + FollowHeight;
-            rotation = GroundRotation(rotation, ground);
-            return MotionPoseClear(position, rotation);
-        }
-        /// <summary>
-        /// #1305 C2: the commit every pusher shares. One server write of the pose - a NetworkTransform
-        /// teleport where this peer commits the transform, so clients snap instead of interpolating
-        /// across the map - then the cart's own replicated side, which nothing but this and the round
-        /// reset (<see cref="ConfigureServer"/>) writes.
-        /// </summary>
+
         private void CommitPortalCrossingServer(Vector3 pose, Quaternion rotation, int entranceId, bool outsideAfter,
             string pusher, Vector3 from, Vector3 to)
         {
@@ -1680,6 +1715,7 @@ namespace Y4NGZCompany.Contracts.Payload
             ResetCartMotion();
             bool armed = outsideAfter && !_outside.Value;
             _outside.Value = outsideAfter;
+            if (_npcLegPublished) PublishNpcLegServer(_npcLegDestination, _npcLegDestinationOutside);
             if (armed) ContractsBootstrap.Log?.LogInfo("[MoonContracts.Payload] Cart hauled outside; delivery armed.");
             BlacksiteDiagnostics.Log("Cargo", $"{pusher}, pair crossed, entrance={entranceId}, outside={outsideAfter}"
                 + $", from={BlacksiteDiagnosticFormat.V(from)}, to={BlacksiteDiagnosticFormat.V(to)}");
@@ -1779,7 +1815,7 @@ namespace Y4NGZCompany.Contracts.Payload
             if (!IsServer || ship == null || IsAttached || _deliveryStarted || _magnetAttachHost != null || IsDelivered || IsFailed) return false;
             if (_blacksiteMagnetOwner.Value != ulong.MaxValue && _blacksiteMagnetOwner.Value != ship.NetworkObjectId) return false;
             if (_blacksiteCableHeld) return true;
-            if (IsNpcAttached) ReleaseNpcPusherServer("blacksiteCable");
+            if (IsNpcAttached) ReleaseNpcPusherServer(BlacksiteReleaseCause.Delivered);
             _blacksiteMagnetOwner.Value = ship.NetworkObjectId;
             _blacksiteMagnetSeated = false; _blacksiteCableHeld = true; ResetCartMotion();
             return true;
@@ -1807,20 +1843,21 @@ namespace Y4NGZCompany.Contracts.Payload
             _blacksiteMagnetLocalPosition = ship.transform.InverseTransformPoint(transform.position);
             _blacksiteMagnetLocalRotation = Quaternion.Inverse(ship.transform.rotation) * transform.rotation;
         }
-        // #1305 H1 D25: one-way; the cart is despawned at extraction or round end.
+        // NEW-14b: bidirectional so a cart released from a Blacksite deck (e.g. ship abort without
+        // extraction) becomes visible and solid again instead of remaining permanently ghosted.
         private void OnStowedOnBlacksiteDeckChanged(bool previous, bool current)
         {
-            if (!current) return;
-            foreach (Renderer part in GetComponentsInChildren<Renderer>(true)) part.enabled = false;
-            foreach (Collider part in GetComponentsInChildren<Collider>(true)) part.enabled = false;
-            foreach (Light part in GetComponentsInChildren<Light>(true)) part.enabled = false;
+            bool visible = !current;
+            foreach (Renderer part in GetComponentsInChildren<Renderer>(true)) part.enabled = visible;
+            foreach (Collider part in GetComponentsInChildren<Collider>(true)) part.enabled = visible;
+            foreach (Light part in GetComponentsInChildren<Light>(true)) part.enabled = visible;
         }
         // #874 Q4: server-only. The replicated half of the claim is _blacksiteMagnetOwner.
         private bool _blacksiteCableHeld;
         internal bool IsOnBlacksiteCable => _blacksiteCableHeld;
         /// <summary>
         /// The Blacksite claim's step, ahead of the haul: true while the cable or the docked magnet
-        /// owns the cart's pose. A cart rising onto the magnet is moved by RiseOntoMagnetServer. The
+        /// owns the cart's pose. A cart docking onto the magnet is moved by DockOntoMagnetServer. The
         /// claim is let go when the hull is gone, a player takes the handle, or the cart is resolved.
         /// </summary>
         private bool TickBlacksiteMagnet()
@@ -1839,6 +1876,7 @@ namespace Y4NGZCompany.Contracts.Payload
         {
             if (!IsServer) return;
             _blacksiteMagnetOwner.Value = ulong.MaxValue; _blacksiteMagnetSeated = false; _blacksiteCableHeld = false;
+            if (_stowedOnBlacksiteDeck.Value) _stowedOnBlacksiteDeck.Value = false;
             _magnetAttachHost = null; ResetCartMotion();
         }
         internal bool MarkBlacksiteExtractedServer()

@@ -4,25 +4,21 @@ using UnityEngine;
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
     /// <summary>
-    /// #1016 S2: one per mission, host-side, hung off the mission controller exactly as
+    /// One per mission, host-side, hung off the mission controller exactly as
     /// <c>RoutePlanner</c> is (<c>BlacksiteRetrievalMissionController.cs:22-23</c>).
     ///
-    /// Design note A.4's finding shapes this type: of the eight squad-level concerns, only the
-    /// claims are unowned. Everything else already has exactly one owner,
-    /// and for the objective record that owner is a <c>NetworkList</c> - moving it would take
-    /// replicated state off the wire, which the stage's hard constraints forbid. So this is NOT a
-    /// data migration. It is:
+    /// Of the eight squad-level concerns, only the claims are unowned. Everything else already
+    /// has exactly one owner, and for the objective record that owner is a <c>NetworkList</c> -
+    /// moving it would take replicated state off the wire. So this is NOT a data migration. It is:
     /// <list type="number">
     /// <item>the <see cref="Broker"/>, which gives the nine claim stores one lifetime model;</item>
-    /// <item>a typed READ facade over the current owners, so S3's <c>Sense()</c> and S4's planner
-    /// have one address to read from while the storage stays where it is until S6;</item>
-    /// <item>the emitters for the two new diagnostic tags, because the broker must not know what a
+    /// <item>a typed READ facade over the current owners, so the planner has one address to read
+    /// from while the storage stays where it is;</item>
+    /// <item>the emitters for the two diagnostic tags, because the broker must not know what a
     /// logger is.</item>
     /// </list>
     ///
-    /// The blackboard publishes no assignment and writes no <c>duty.Order</c>. #1293 R3: the squad
-    /// storey goal (design note C.4) and the support anchor are deleted; R4 deleted their elevator
-    /// readers.
+    /// The blackboard publishes no assignment and writes no <c>duty.Order</c>.
     /// </summary>
     internal sealed class BlacksiteSquadBlackboard
     {
@@ -37,35 +33,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal BlacksiteResourceBroker Broker => _broker;
 
         // -----------------------------------------------------------------------------------
-        // Read facade over the CURRENT owners. No storage moves in S2 (design note A.4).
+        // Read facade over the CURRENT owners. No storage lives here.
         // -----------------------------------------------------------------------------------
-
-        /// <summary>
-        /// One manifest record by object id. Read straight off
-        /// <c>BlacksiteRetrievalMissionController.ObjectiveSnapshots</c>, the replicated list that
-        /// IS the claim (design note C.5): the record stays authoritative and on the wire, and the
-        /// broker's <c>Objective:&lt;id&gt;</c> lease is a host-side shadow granted and released in
-        /// the same statements.
-        /// </summary>
-        internal bool TryGetObjectiveRecord(ulong objectId, out BlacksiteObjectiveSnapshot record)
-        {
-            record = default;
-            var snapshots = _mission != null ? _mission.ObjectiveSnapshots : null;
-            if (snapshots == null) return false;
-            for (int i = 0; i < snapshots.Count; i++)
-            {
-                BlacksiteObjectiveSnapshot candidate = snapshots[i];
-                if (candidate.ObjectId != objectId) continue;
-                record = candidate;
-                return true;
-            }
-            return false;
-        }
 
         /// <summary>
         /// The non-Loot record in play, which is the subject of the global capacity-of-one gate at
         /// <c>BlacksiteObjectiveManifestController.cs:531</c> - an unnamed resource with no expiry,
-        /// no holder identity and no waiting list until S2 names it <c>ObjectiveBoard</c>. A claimed
+        /// no holder identity and no waiting list. A claimed
         /// record wins over an unclaimed one, so the answer is the record the board is closed FOR.
         /// </summary>
         internal bool TryGetPrimaryObjective(out BlacksiteObjectiveSnapshot record)
@@ -142,33 +116,12 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             }
         }
 
-        internal bool IsTileExplored(int tile)
-        {
-            BlacksiteSquadRoutePlanner planner = Planner;
-            return planner != null && planner.IsTileExplored(tile);
-        }
-
-        /// <summary>How many tiles the squad has opened. <c>BlacksiteSquadRoutePlanner.ExploredCount</c>.</summary>
-        internal int ExploredCount
-        {
-            get
-            {
-                BlacksiteSquadRoutePlanner planner = Planner;
-                return planner != null ? planner.ExploredCount : 0;
-            }
-        }
-
-        // #1293 R1: the threat facts (contacts, sightings, search points) are not folded here any
-        // more; every reader asks the squad's one world model, BlacksiteSquadDirector.World.
-
-        // #1016 S2 review batch 2, F15: TryGetCapturedAlly is deleted. It had no callers, and it was
-        // a linear walk of RoundManager.SpawnedEnemies calling into the capture registry for each
-        // one - a per-call cost on the read facade with nothing reading it. S3's Sense() adds the
-        // rescue fact in the shape S3 actually needs it in, against the memory model it owns.
+        // The threat facts (contacts, sightings, search points) are not folded here; every reader
+        // asks the squad's one world model, BlacksiteSquadDirector.World.
 
         // -----------------------------------------------------------------------------------
         // Diagnostics. Both tags are change-gated plus a five-second window, exactly like
-        // [UAT][MotionRequest] (#944 S11 U6, #1015 S1).
+        // [UAT][MotionRequest].
         // -----------------------------------------------------------------------------------
 
         private const float BrokerRepeatSeconds = 5f;
@@ -179,7 +132,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         private readonly BlacksiteWindowGate _waitsWindow = new BlacksiteWindowGate(WaitsIntervalSeconds);
         private readonly List<BlacksiteSoldierAI> _memberScratch = new List<BlacksiteSoldierAI>();
         private readonly Dictionary<ulong, int> _memberIndices = new Dictionary<ulong, int>();
-        /// <summary>The cached <see cref="Label"/> delegate, so the 1 Hz view allocates none (F17).</summary>
+        /// <summary>The cached <see cref="Label"/> delegate, so the 1 Hz view allocates none.</summary>
         private System.Func<ulong, string> _label;
 
         /// <summary>
@@ -187,8 +140,7 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         ///
         /// Change-gated per <c>(member, resource, action)</c> with a five-second repeat window,
         /// exactly as <c>[UAT][MotionRequest]</c> is
-        /// (<c>BlacksiteNavigator.cs:246-248</c>): the 2026-09-12 run's 209 <c>floorChoice</c> and
-        /// 888 <c>[Alert]</c> lines are why every new tag in this tree is change-gated by default.
+        /// (<c>BlacksiteNavigator.cs:246-248</c>): every new tag in this tree is change-gated by default.
         /// Both gates are evaluated on every report and neither is short-circuited - the change gate
         /// prints the transition and re-arms, the window gate keeps a standing state visible at
         /// 0.2 Hz instead of at the tick rate.
@@ -213,8 +165,6 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 bool due = _brokerWindow.ShouldReport(key, Time.time, out _);
                 if (!changed && !due) continue;
                 // Design note E.1: member, resource, action, place, waiting, capacity, holder,
-                // heldFor, expiresIn, waitFor, reason - in that order and no other. #1293 R4:
-                // waitExpiresIn= is gone with the wait bound it printed.
                 BlacksiteDiagnostics.Log("Broker",
                     $"member={Label(entry.Member)}, resource={resource}, action={action}"
                     + $", place={entry.Place}, waiting={entry.Waiting}, capacity={entry.Capacity}"
@@ -234,13 +184,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
         internal void ReportWaits(float now)
         {
             if (!BlacksiteDiagnostics.Enabled) return;
-            // #1016 S2 review batch 2, F12: the 1 Hz gate FIRST. OutstandingLeases and
+            // The 1 Hz gate FIRST. OutstandingLeases and
             // OutstandingWaiters each walk every lane, so testing them ahead of the gate ran two
             // full lane scans per server tick to decide whether to skip a line 59 times out of 60.
             // The gate is a dictionary lookup and a compare; the scans belong behind it.
             if (!_waitsWindow.ShouldReport(0, now, out _)) return;
             if (_broker.OutstandingLeases == 0 && _broker.OutstandingWaiters == 0) return;
-            // #1016 S2 review batch 2, F17: detail= prints the same member labels [UAT][Broker]
+            // detail= prints the same member labels [UAT][Broker]
             // does, so the documented "holder=0 ... waiting=1,2,3" reads as squad ordinals in both
             // tags rather than as raw NetworkObjectIds in one of them.
             RefreshMemberIndices();

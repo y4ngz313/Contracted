@@ -5,19 +5,26 @@ namespace Y4NGZCompany.Contracts.WasteDisposal
     /// <summary>Pure rules shared by runtime code and the focused regression executable.</summary>
     internal static class WasteDisposalIncineratorRules
     {
-        internal const float BurnSecondsPerScrapValue = 0.6f;
+        internal const float DefaultBurnSecondsPerScrapValue = 0.6f;
+        /// <summary>Share of burned scrap value returned as the Fused Slag Ingot (#1702 / B2-F1).</summary>
+        internal const float DefaultSlagIngotReturnRatio = 0.70f;
 
-        internal static float CalculateBurnDurationSeconds(int committedScrapValue)
+        internal static float CalculateBurnDurationSeconds(int committedScrapValue, float secondsPerValue)
         {
-            return Math.Max(0, committedScrapValue) * BurnSecondsPerScrapValue;
+            if (float.IsNaN(secondsPerValue) || float.IsInfinity(secondsPerValue) || secondsPerValue <= 0f)
+                secondsPerValue = DefaultBurnSecondsPerScrapValue;
+            return (float)Math.Min(60d, Math.Max(0, committedScrapValue) * (double)secondsPerValue);
         }
 
-        internal static int CalculateQuotaCredit(int currentQuota, int successfullyBurnedScrapValue)
+        internal static int CalculateSlagIngotValue(int burnedScrapValue, float returnRatio = DefaultSlagIngotReturnRatio)
         {
-            // Capped at quota - 1 so the revised target never lands on $0: vanilla treats a
-            // $0 quota as already fulfilled and runs the whole end-of-quota pipeline (#517).
-            int maxCredit = Math.Max(0, Math.Max(0, currentQuota) - 1);
-            return Math.Min(maxCredit, Math.Max(0, successfullyBurnedScrapValue));
+            if (burnedScrapValue <= 0)
+                return 0;
+            if (float.IsNaN(returnRatio) || float.IsInfinity(returnRatio))
+                returnRatio = DefaultSlagIngotReturnRatio;
+            float clamped = Math.Max(0.1f, Math.Min(1.0f, returnRatio));
+            decimal rounded = Math.Round(burnedScrapValue * (decimal)clamped, MidpointRounding.AwayFromZero);
+            return (int)Math.Min(burnedScrapValue, Math.Max(1m, rounded));
         }
     }
 }

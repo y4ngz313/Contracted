@@ -640,7 +640,13 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 _hasHeld = false;
                 _nav.ReleaseDestinationClaim();
                 var agent = Agent;
-                if (agent != null && agent.enabled && agent.isOnNavMesh) agent.ResetPath();
+                if (agent == null || !agent.enabled || !agent.isOnNavMesh) return;
+                // #1788 W3-S2: Unity's ResetPath also clears isStopped, so a wipe after StopAgent (a ride's
+                // BeginManualMovement crossing, a seat's passenger hold, a combat dwell) handed motion back to
+                // an agent its owner had stopped; the stop flag stays with StopAgent/ResumeAgent.
+                bool wasStopped = agent.isStopped;
+                agent.ResetPath();
+                if (wasStopped) agent.isStopped = true;
             }
 
             /// <summary>#1293 R3: the leg changed outside the ladder; the held request and any ladder wait go.</summary>
@@ -772,7 +778,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             /// #874 S4.0a: the raw destination write - the smart-path bridge and the interaction
             /// tasks issue through here. A raw issue is a deliberate command from the task that owns
             /// the member's next step, so it ends a dwell. It is never written through a crossing or
-            /// a seat, except the payload coupling, whose goal is where the cart steers the pair.
+            /// a seat, except the payload coupling, whose requests are issued because a hazard detour
+            /// of the leg's order is where the cart steers the pair (#1305 K1).
             /// </summary>
             internal bool IssueDirect(Vector3 resolved, string issuer)
             {
@@ -832,8 +839,8 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
                 }
                 if (follow) BeginFollow(request);
                 // -> OwnedByMotor: a crossing or a seat owns the body. The request is the goal to
-                // resume at the end. The payload coupling's goal is where the cart steers the pair,
-                // so its requests are issued.
+                // resume at the end. The payload coupling's requests are issued, because a hazard
+                // detour of the leg's order is where the cart steers the pair (#1305 K1).
                 var writer = _nav.BodyWriter;
                 if (writer == BlacksiteBodyWriter.Seated || (writer == BlacksiteBodyWriter.Crossing && !_nav.IsPayloadCoupled))
                 {

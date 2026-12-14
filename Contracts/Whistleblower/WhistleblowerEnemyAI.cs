@@ -11,11 +11,13 @@ using UnityEngine.Networking;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCore.Diagnostics;
+using Y4NGZCore.Players;
 
 namespace Y4NGZCompany.Contracts.Whistleblower
 {
-    // #963 S14 U1: partial so the Blacksite custody seam lives in its own file
-    // (WhistleblowerEnemyAI.Blacksite.cs), exactly as the payload cart keeps its Blacksite seam
+    // Partial so the Blacksite custody seam lives in its own file
+    // (WhistleblowerEnemyAI.Blacksite.cs), as the payload cart keeps its Blacksite seam
     // in PayloadCartController.Blacksite.cs.
     public sealed partial class WhistleblowerEnemyAI : EnemyAI
     {
@@ -24,25 +26,25 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private const int EscapeState = 2;
         private const int LastStandState = 3;
         private const int NeutralizedState = 4;
-        // #963 S14 U1: appended, never renumbered. The index replicates through vanilla's
+        // Appended, never renumbered. The index replicates through vanilla's
         // currentBehaviourStateIndex, so a client that has not been told about this state would
         // read every state after it as the wrong one.
         private const int CustodyState = 5;
-        // #1158: appended after the fugitive partial's AssessingState (6), never renumbered. A
+        // Appended after the fugitive partial's AssessingState (6), never renumbered. A
         // state rather than a flag because a client - a late joiner included - has nothing but
         // the replicated index to derive his pose from.
         private const int CoweringState = 7;
-        // #874 F02: appended after the cower, never renumbered. He has recognised a Blacksite
+        // Appended after the cower, never renumbered. He has recognised a Blacksite
         // soldier and is walking to him. A state rather than a flag for the reason every other
         // one here is: a client - a late joiner included - derives his pose from nothing but the
         // replicated index.
         private const int RallyState = 8;
 
-        private const int MaxEscapes = 4;
+        internal static int MaxEscapes => WhistleblowerFugitivePolicy.EscapeLimit(MoonContractState.GetCurrentRiskTier());
         private const int PunchDamage = 10;
-        // #982: he is found when somebody actually looks at him from talking distance. 12 m
-        // through a 160 degree field meant a crew walking a corridor flushed him from the far
-        // end without ever seeing him.
+        // He is found when somebody actually looks at him from talking distance; a longer
+        // range through a wider field would let a crew walking a corridor flush him from the
+        // far end without ever seeing him.
         private const float DiscoveryDistance = 8f;
         // Continuous line of sight this long before he breaks cover, so a camera sweep past
         // his hiding spot is not a discovery. At the 10 Hz observer sample that is ~4 samples.
@@ -50,40 +52,37 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private const float ObservationDistance = 60f;
         private const float CorneredSpeed = 3.55f;
         private const float EscapeSpeed = 6.6f;
-        // #982: the last stand is meant to be reachable, not a free kite. A player walks at
-        // 4.6 m/s (PlayerControllerB.movementSpeed), so 1.6 m/s meant anybody who backed up
-        // never had to fight him at all. 5.0 still reads as a limp next to the 5.4 m/s
+        // The last stand is meant to be reachable, not a free kite. A player walks at
+        // 4.6 m/s (PlayerControllerB.movementSpeed), so a slower pace would let anybody who
+        // backed up never fight him at all. 5.0 still reads as a limp next to the 5.4 m/s
         // advance he has before his escapes are spent; Lawson tunes both by feel.
         private const float LastStandSpeed = 5f;
-        // Bursts are single authored steps of the boxing shuffle, so their ground speed
-        // tracks the clip stride in every state. Last stand keeps the pace the shuffle was
-        // reviewed at rather than inheriting the advance speed above and skating.
+        // Last stand bursts keep the pace they were reviewed at rather than inheriting the
+        // advance speed above and skating.
         private const float LastStandBurstSpeed = 1.6f;
         private const float CrawlSpeed = 0.72f;
         private const float PunchRange = 2.15f;
         private const float PunchCooldown = 1.55f;
 
-        // Combat is burst-based: he stays planted and only moves in short steps
-        // whose speed matches the authored stride of the boxing shuffle clips, so
-        // the model never skates. BurstSpeed tracks BoxingReferenceSpeed in
-        // WhistleblowerAnimationDriver, and BurstDuration has to outlast the boxing
-        // blend-in or the shuffle never reaches full weight before the step ends.
+        // Combat is burst-based: he stays planted and only moves in short steps. The vanilla
+        // rig has no shuffle clips, so a cornered in-range burst holds the guard pose
+        // (WhistleblowerAnimationDriver.PickLocomotion).
         private const float BurstSpeed = 0.95f;
         private const float BurstDuration = 0.6f;
         private const float BurstCooldownMin = 0.5f;
         private const float BurstCooldownMax = 0.9f;
         private const float ChainedBurstGap = 0.15f;
         private const int MaxBurstChain = 2;
-        // #765 verdict round 2: bursts only cover the last metre or so; anything further
+        // Bursts only cover the last metre or so; anything further
         // is an advance, or he never reaches punch range at all.
         private const float CloseBurstRange = 3.2f;
         private const float RetreatBurstRange = 1.2f;
         private const float CircleBurstMinRange = 2f;
         private const float CircleBurstMaxRange = PunchRange + 0.6f;
         private const float CircleBurstChance = 0.35f;
-        // #982: the 10 Hz observer sample used to overwrite _combatTarget outright, so the
-        // nearest player with a line of sight stole the fight every tenth of a second and he
-        // never committed to anyone. A new face has to be materially closer than the man he
+        // The 10 Hz observer sample does not overwrite _combatTarget outright, or the nearest
+        // player with a line of sight would steal the fight every tenth of a second and he
+        // would never commit to anyone. A new face has to be materially closer than the man he
         // is already swinging at.
         private const float RetargetDistanceAdvantage = 4f;
 
@@ -93,8 +92,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         // which sequence the clips on their own clocks, finish standing up before he moves.
         private const float KnockdownRecoveryMargin = 0.3f;
 
-        // #983: the driver hands baked hip travel over one frame at a time. No single frame
-        // may move him further than this (a hitch used to arrive as one large step), and the
+        // The driver hands baked hip travel over one frame at a time. No single frame
+        // may move him further than this (so a hitch cannot arrive as one large step), and the
         // step is truncated at the first navmesh edge in the way, so a fall or get-up whose
         // authored travel points into a wall stops at the wall instead of crossing it.
         private const float MaxDisplacementStep = 0.4f;
@@ -102,32 +101,32 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         // A truncated step shorter than this is dropped: there is nowhere useful to go.
         private const float MinDisplacementStep = 0.03f;
 
-        // #983: NavMesh.SamplePosition around a blind offset candidate answers happily with a
+        // NavMesh.SamplePosition around a blind offset candidate answers happily with a
         // point on the far side of a thin wall, and the retreat, the sidestep and the crawl all
-        // used one. Candidates keep this sample radius but are then truncated to what a straight
+        // use one. Candidates keep this sample radius but are then truncated to what a straight
         // navmesh ray from his feet actually reaches, minus the agent radius.
         private const float DestinationSampleRadius = 1.5f;
         private const float MinBurstStep = 0.35f;
         private const float MinCrawlStep = 0.5f;
-        // Scan node and contract card treat him as in sight for this long after the
+        // The contract card and the camera marker treat him as in sight for this long after the
         // last positive line-of-sight sample, so a glance away does not flip them.
         private const float SightingHoldSeconds = 4f;
 
-        // #765: the pre-discovery roam uses vanilla's node search at a nervous walk.
+        // The pre-discovery roam uses vanilla's node search at a nervous walk.
         private const float RoamSpeed = 1.7f;
 
         private const float FleeBaseChance = 0.10f;
         private const float FleeChancePerHit = 0.07f;
-        private const float MinEscapeDuration = 4.25f;
-        private const float MaxEscapeDuration = 35f;
-        // #765: escape distance is measured in dungeon tiles (Flee Distance Tiles). When
+        private const float MaxEscapeDuration = 8f;
+        // The duck and pin pull before his grenade goes off: the Evade clip at its 1.5 rate.
+        private const float EscapeWindUpSeconds = 0.6f;
+        // Escape distance is measured in dungeon tiles (Flee Distance Tiles). When
         // the tile graph is unavailable this many path metres stand in for one tile.
         private const float MetersPerTileFallback = 11f;
-        private const float SafeHideDistance = 25f;
         // Grace after settling into hiding before another discovery can begin.
-        private const float RediscoveryLockoutSeconds = 6f;
+        private const float RediscoveryLockoutSeconds = 0.75f;
         private const float KnockdownCooldown = 3.5f;
-        // #982: a single hit of this force or more puts him down at once (a shotgun). Below it,
+        // A single hit of this force or more puts him down at once (a shotgun). Below it,
         // CumulativeKnockdownHits landed inside CumulativeKnockdownWindowSeconds of the first
         // do the same, which is what lets a shovel reach the chain at all. Three swings is
         // roughly two seconds of a committed melee player, so the window is not generous.
@@ -137,22 +136,21 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private const float PostKnockdownFleeChance = 0.35f;
         private const float SwingMissLeadTime = 0.12f;
         private const float SwingMissVolume = 0.16f;
-        // #982: the landed punch, played at the victim. Loud relative to the whoosh on
+        // The landed punch, played at the victim. Loud relative to the whoosh on
         // purpose: a hit you take has to read over your own footsteps and breathing.
         private const float PunchImpactVolume = 0.9f;
-        // #984: creatureSFX's source volume went 0.75 -> 1.0 so footsteps could carry
-        // vanilla's loudness in the one-shot scalar. The combat foley was balanced by ear
-        // against the old 0.75, so every one-shot on that source is scaled back by the same
-        // 0.75 and comes out exactly as loud as it did before. Applied at the call site
-        // rather than folded into the constants so the tuned values stay legible.
+        // creatureSFX's source volume is 1.0 so footsteps can carry vanilla's loudness in the
+        // one-shot scalar. The combat foley was balanced by ear against a 0.75 source, so
+        // every one-shot on that source is scaled by the same 0.75 and comes out exactly as
+        // loud as it was tuned. Applied at the call site rather than folded into the
+        // constants so the tuned values stay legible.
         private const float SfxSourceGainCompensation = 0.75f;
         private const float BluntHitVolume = 0.85f;
-        private const float ChimeVolume = 0.75f;
 
-        // #984: vanilla's own footstep loudness (PlayerControllerB.PlayFootstepSound —
+        // Vanilla's own footstep loudness (PlayerControllerB.PlayFootstepSound —
         // movementAudio.PlayOneShot at 0.9 sprinting, 0.6 otherwise) mapped onto the driver's
         // locomotion intensities (WhistleblowerAnimationDriver.FootstepIntensity: run 1.0,
-        // walk 0.62, boxing 0.45). The map is anchored on walk and run so boxing footwork
+        // walk 0.62, guard shuffle 0.45). The map is anchored on walk and run so guard footwork
         // clamps to the walking scalar rather than falling below it.
         private const float WalkFootstepIntensity = 0.62f;
         private const float RunFootstepIntensity = 1f;
@@ -178,10 +176,11 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             false,
             NetworkVariableReadPermission.Everyone,
             NetworkVariableWritePermission.Server);
-        // #765 verdict round 2: every client plays hit staggers locally, and a client
-        // whose knockdown chain is not running (late graph, dropped RPC) used to stand
-        // him up mid-fall on the next hit. The server's knockdown state is replicated
-        // so hit reactions stay suppressed while he is down anywhere.
+        // Every client plays hit staggers locally, and a client whose knockdown chain is not
+        // running (late graph, dropped RPC) would stand him up mid-fall on the next hit. The
+        // server's knockdown state is replicated so hit reactions stay suppressed while he is
+        // down anywhere.
+        private readonly NetworkVariable<double> _downSince = new NetworkVariable<double>();
         private readonly NetworkVariable<bool> _knockedDown = new NetworkVariable<bool>(
             false,
             NetworkVariableReadPermission.Everyone,
@@ -197,22 +196,22 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private PlayerControllerB _combatTarget;
         private Vector3 _lastPosition;
         private Vector3 _escapeDestination;
-        private Vector3 _escapeStartPosition;
         private float _escapeStartedAt;
         private float _escapeStumbleUntil;
-        private float _nextDestinationUpdate;
+        // Serial guard for the delayed bang, so one escape can never fire another's.
+        private int _escapeWindUpSerial;
         private float _nextDiscoveryAllowedAt;
         private float _nextPunchAt;
         private float _movementLockedUntil;
         private float _burstUntil;
         private float _nextBurstAt;
         private int _burstChain;
-        // #982: serial guard for the landed-punch ClientRpc, so a re-delivered message
+        // Serial guard for the landed-punch ClientRpc, so a re-delivered message
         // cannot apply the damage twice on the owning client.
         private int _punchLandedSerial;
         private int _punchAttemptSerial;
         private int _lastAppliedPunchSerial;
-        // #982: melee reaches the knockdown chain through a hit-count window instead of
+        // Melee reaches the knockdown chain through a hit-count window instead of
         // the shotgun-only force threshold.
         private int _cumulativeHitCount;
         private float _cumulativeHitWindowEnds;
@@ -226,31 +225,30 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private float _nextVisualRepairAttempt;
         private WhistleblowerAnimationDriver _animationDriver;
 
-        // #716/B10: the per-frame rig walks, delegate re-subscription and collider
-        // lookup are all resolved once and latched here instead of every Update.
-        private WhistleblowerFallbackVisual _fallbackVisual;
-        private bool _fallbackVisualSearched;
+        // The delegate re-subscription and collider lookup are resolved once and
+        // latched here instead of every Update.
         private bool _footstepSubscribed;
-        private bool _interactionPromptDisabled;
         private Collider _triggerCollider;
+        // His solid root capsule (WhistleblowerEnemyRegistry.EnsureBodyCollider); SyncBodyCollider is its one writer.
+        private CapsuleCollider _bodyCollider;
 
-        // #765: bare AudioSources bypassed the diagetic mixer (no occlusion, no reverb, no
-        // volume slider) and died one room away. Both sources now take the shared facility
+        // Bare AudioSources bypass the diagetic mixer (no occlusion, no reverb, no
+        // volume slider) and die one room away. Both sources take the shared facility
         // carry profile, which needs a per-frame tick for air absorption and occlusion.
         private ContractAudioPropagation _voicePropagation;
         private ContractAudioPropagation _sfxPropagation;
-        // #984: footsteps own their own emitter at foot height, with a near-field plateau on
+        // Footsteps own their own emitter at foot height, with a near-field plateau on
         // the carry curve and the relaxed transient absorption profile.
         private AudioSource _footstepAudio;
         private ContractAudioPropagation _footstepPropagation;
         private bool _audioRolesResolved;
 
-        // #765: vanilla-friendly footsteps pick the surface under him the way
+        // Vanilla surface footsteps pick the surface under him the way
         // MaskedPlayerEnemy does; the last known surface is kept when the ray misses.
         private int _vanillaFootstepSurfaceIndex;
         private int _lastVanillaFootstepClip = -1;
 
-        // #765: pre-discovery roam over vanilla's search routine, and the tile graph the
+        // Pre-discovery roam over vanilla's search routine, and the tile graph the
         // escape uses to measure "rooms away" instead of metres.
         private bool _roaming;
         private FacilityTileGraph _tileGraph;
@@ -260,8 +258,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         // "Reach" is in tile units: doorway hops with a graph, path metres over
         // MetersPerTileFallback without one. When no node reaches the configured
         // distance (small interior, high setting) the sweep keeps the farthest it saw
-        // and the arrival check relaxes to that, so the run cannot loop to the cap.
-        private float _escapeRequiredReach = 5f;
+        // as a fallback for this one search.
         private Vector3 _escapeSearchRelaxedPosition;
         private float _escapeSearchRelaxedReach = -1f;
 
@@ -271,15 +268,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private float _nextObserverSampleAt;
         private bool _cachedAnyObserver;
         private PlayerControllerB _cachedObserver;
-        // #982: discovery rides the same sample instead of sweeping every player every frame.
+        // Discovery rides the same sample instead of sweeping every player every frame.
         // The closest line-of-sight holder within ObservationDistance is, when it is inside
         // DiscoveryDistance, exactly the closest one inside discovery range.
         private float _cachedObserverDistance = float.MaxValue;
         private float _discoverySince;
 
-        // #716/B10: the escape search used to run one CalculatePath per inside AI node in
-        // a single frame. It is now sliced across frames, keeping the running best.
-        private const int EscapeNodesPerFrame = 6;
+        // The escape search is sliced across frames instead of running one CalculatePath per
+        // inside AI node in a single frame, keeping the running best.
+        private const int EscapeNodesPerFrame = 3;
         private const int EscapeNodeScanCapPerFrame = 48;
         private GameObject[] _escapeSearchNodes;
         private int _escapeSearchIndex;
@@ -289,18 +286,16 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private Vector3 _escapeSearchBestPosition;
         private float _escapeSearchBestScore;
 
-        // #716/E11: DisplayTip titles are sentence case across the mod (Payload's
+        // DisplayTip titles are sentence case across the mod (Payload's
         // "Payload controls"), and the guideline's contract copy rule is sentence case;
         // ALL CAPS is reserved for persistent telemetry rows, not popups.
-        private const string TipTitle = "Whistleblower";
+        private const string TipTitle = "Witness";
 
-        // #716/E11: each of these tips fires once, not once per rediscovery and not
-        // twice down two death paths.
-        private bool _corneredTipShown;
+        // The neutralized tip fires once, not twice down two death paths.
         private bool _neutralizedTipShown;
 
         private bool _knockdownActive;
-        // #982: who put him down, so the post-knockdown escape flees them rather than a
+        // Who put him down, so the post-knockdown escape flees them rather than a
         // combat target that can be null when the fall came out of hiding.
         private PlayerControllerB _knockdownAttacker;
         private bool _knockdownHitFromFront;
@@ -308,24 +303,22 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private float _knockdownEndsAt;
         private float _knockdownCooldownUntil;
         private float _nextCrawlDestinationAt;
-        // #983: latched knockdown request waiting for this client's driver to be ready.
+        // Latched knockdown request waiting for this client's driver to be ready.
         private bool _knockdownChainPending;
         private bool _knockdownFlagSubscribed;
 
         internal Vector3 MarkerPosition => transform.position + Vector3.up * 1.73f;
         internal int EscapeCount => _escapesCompleted.Value;
-        internal bool IsObserved => _observed.Value;
         /// <summary>True while any player has line of sight, held <see cref="SightingHoldSeconds"/> past the last sample.</summary>
         internal bool IsObservedRecently => Time.time - _lastObservedAt < SightingHoldSeconds;
         private float _lastObservedAt = float.NegativeInfinity;
         internal bool LastStand => currentBehaviourStateIndex == LastStandState;
-        // #963 S14 U1: an exact index test. It used to read "any state at or past Neutralized",
-        // which was the same thing while Neutralized was the last state and would have called a
-        // witness in custody (state 5) neutralized the moment an escort took him: the scan node
-        // would read "neutralized", the contract would credit a kill nobody made, and
+        // An exact index test: "any state at or past Neutralized" would call a witness in
+        // custody (state 5) neutralized the moment an escort took him: the scan node
+        // would read "Neutralized", the contract would credit a kill nobody made, and
         // UpdateContractStateFromBehaviour would notify it once per round. States 0 to 4 are
         // unaffected, so nothing outside custody changes.
-        internal bool Neutralized => currentBehaviourStateIndex == NeutralizedState || isEnemyDead;
+        internal bool Neutralized => Secured || currentBehaviourStateIndex == NeutralizedState || isEnemyDead;
         /// <summary>Client id of the last player to land a hit, or <see cref="ulong.MaxValue"/> when nobody has.</summary>
         internal ulong LastAttackerClientId => _lastAttackerClientId;
 
@@ -341,13 +334,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             LogVanillaVisualHeightCheck();
             ConfigureAnimationDriver();
             ConfigureAgent();
-            // #765 verdict round 2: vanilla's 1 m / 0.22 s position sync showed a 6.6 m/s
+            // Vanilla's 1 m / 0.22 s position sync would show a 6.6 m/s
             // escape as a chain of jumps. Same values BlacksiteSoldierAI settled on.
             updatePositionThreshold = 0.35f;
             syncMovementSpeed = 0.13f;
             ConfigureSpatialAudio();
-            DisableInteractionPrompt();
-            // Vanilla doors meter their opening off this; he roams now, so he has to be
+            ConfigureSecureTrigger();
+            // Vanilla doors meter their opening off this; he roams, so he has to be
             // able to get through them like any other interior enemy.
             openDoorSpeedMultiplier = 1f;
 
@@ -378,12 +371,16 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             ResolveRuntimeReferences();
             RepairVisualIfNeeded();
             ConfigureAnimationDriver();
-            DisableInteractionPrompt();
             if (_observed.Value)
                 _lastObservedAt = Time.time;
 
-            if (!isEnemyDead && IsServer)
+            if (IsServer && !Neutralized)
+            {
                 UpdateServerBehaviour();
+                if (currentBehaviourStateIndex == CoweringState || _opportunity.Value != 0)
+                    TickSecureServer();
+            }
+            UpdateSecurePrompt();
 
             _voicePropagation?.Tick();
             _sfxPropagation?.Tick();
@@ -413,7 +410,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             bool playHitSFX = false,
             int hitID = -1)
         {
-            if (isEnemyDead)
+            if (isEnemyDead || Secured)
                 return;
 
             base.HitEnemy(force, playerWhoHit, playHitSFX, hitID);
@@ -423,7 +420,12 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
             int damage = Mathf.Max(1, force);
             enemyHP -= damage;
-            if (!_knockedDown.Value)
+            // No flinch on the floor, on the escape run or in the last stand, where the hurt pose
+            // would slide at his run speed. Every peer runs HitEnemy against the same replicated
+            // flag and state index, so every peer decides alike; the blunt hit always plays.
+            if (!_knockedDown.Value
+                && currentBehaviourStateIndex != EscapeState
+                && currentBehaviourStateIndex != LastStandState)
                 PlayDeterministicHitReaction(force, hitID);
             PlayBluntHitSound(force, hitID);
 
@@ -437,15 +439,12 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (!IsServer)
                 return;
 
-            // A hit reaction interrupts an in-flight strike, including its delayed damage.
-            _punchAttemptSerial++;
             float fleeChance = FleeChanceForHit(_hitsSinceEscape);
             _hitsSinceEscape++;
 
-            // #982: this guard used to sit below the Hiding -> Cornered call, so a hit landed
-            // while he was on the floor in hiding entered combat and played the Evade one-shot
-            // straight over the running knockdown chain. Nothing reacts to a hit while he is
-            // down or already committed to a run.
+            // This guard sits above the Hiding -> Cornered call and above _punchAttemptSerial++:
+            // a hit landed while he is down or in LastStand (where flinch reactions are suppressed)
+            // must not silently cancel an in-flight LastStand punch or play Evade over a knockdown.
             if (_knockdownActive
                 || currentBehaviourStateIndex == EscapeState
                 || currentBehaviourStateIndex == LastStandState)
@@ -453,12 +452,14 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             }
 
-            // #874 F02: RallyState joins the two states a hit flushes him out of. A man walking
-            // himself to a soldier is not in custody and not committed to a run, so a crew that
-            // reaches him first still gets exactly what it has always got from a hit - he breaks
-            // off, and inside he may roll the escape below. Without the term a hit on a rallying
-            // witness would land silently and he would keep walking, which is the counterplay
-            // suppression this change must not cause.
+            // A hit reaction interrupts an in-flight strike, including its delayed damage.
+            _punchAttemptSerial++;
+
+            // RallyState is one of the states a hit flushes him out of (with Hiding and
+            // Assessing). A man walking himself to a soldier is not in custody and not committed
+            // to a run, so a crew that reaches him first gets the same result as from any hit -
+            // he breaks off, and inside he may roll the escape below. Without the term a hit on
+            // a rallying witness would land silently and he would keep walking.
             if (currentBehaviourStateIndex == HidingState
                 || currentBehaviourStateIndex == AssessingState
                 || currentBehaviourStateIndex == RallyState)
@@ -466,9 +467,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (currentBehaviourStateIndex == CorneredState)
                 _movementLockedUntil = Mathf.Max(_movementLockedUntil, Time.time + 0.5f);
 
-            // #982: the cumulative window. A shovel hits for force 1, so the force >= 3 test
-            // below is a shotgun test and the post-knockdown flee valve never fired in a melee
-            // round. Every eligible hit is counted from the first one in the window.
+            // The cumulative window. A shovel hits for force 1, so the force >= 3 test
+            // below is a shotgun test and the post-knockdown flee valve would never fire in a
+            // melee round. Every eligible hit is counted from the first one in the window.
             float now = Time.time;
             if (now >= _cumulativeHitWindowEnds)
             {
@@ -480,10 +481,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
             // Roll flee before the knockdown branch so weapons that always hit heavy
             // (guns) can still spend his escapes instead of chain-knockdowns forever.
-            // #963 S14 U1: in custody the damage still lands and a heavy hit still puts him down
+            // In custody the damage still lands and a heavy hit still puts him down
             // (that knockdown is one of the custody breaks), but he does not roll an escape out
             // of an escort's hands: the break is what frees him, and it spends no escape.
-            // #1158: nor anywhere outside, where the run has nowhere to go: out there a hit that
+            // Nor anywhere outside, where the run has nowhere to go: out there a hit that
             // flushes him out of hiding cowers him instead (EnterCorneredServer). The ROLL is
             // gated rather than the escape entry, so the knockdown branch below still reaches him.
             bool canFlee = IsInsideFacility
@@ -505,10 +506,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         public override void KillEnemy(bool destroy = false)
         {
-            if (isEnemyDead && _neutralizedNotified)
+            if (Secured || (isEnemyDead && _neutralizedNotified))
                 return;
 
-            // #963 S14 U1: killing him is how the crew wins, in every phase including out of an
+            // Killing him is how the crew wins, in every phase including out of an
             // escort's hands. Custody is released before the state switch so the release line
             // still names the escort that was holding him, and it is released with its own cause
             // so no other break can claim the kill.
@@ -520,13 +521,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             base.KillEnemy(destroy);
             isEnemyDead = true;
             _knockdownActive = false;
+            if (IsServer) CloseOpportunityServer();
             if (IsServer && _knockedDown.Value)
                 _knockedDown.Value = false;
             if (agent != null)
                 agent.updateRotation = true;
             StopAgent();
             _animationDriver?.ApplyAction(WhistleblowerAnimationAction.Death);
-            SetNeutralizedPresentation();
+            UpdateSecurePrompt();
+            UpdatePresentationForState();
             PlayCompleteVoice();
 
             if (!_neutralizedNotified)
@@ -537,24 +540,23 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 {
                     if (_observed.Value)
                         _observed.Value = false;
-                    // #716/E11: guarded independently of _neutralizedNotified, which the
+                    // Guarded independently of _neutralizedNotified, which the
                     // behaviour-state path can already have set without tipping.
                     if (!_neutralizedTipShown)
                     {
                         _neutralizedTipShown = true;
-                        ShowTipClientRpc(TipTitle, "Target neutralized.", false);
+                        ShowTipClientRpc(TipTitle, "Witness neutralized.", false);
                     }
-                    // #944 S11 U6: the "Whistleblower neutralized." line is emitted by
+                    // The "Whistleblower neutralized." line is emitted by
                     // MoonContractState.NotifyWhistleblowerNeutralized, which the call above already
-                    // made and which covers the other caller at :1549 as well. Logging it here too
-                    // produced the identical pair at run 1 lines 35899-35900, same millisecond.
+                    // made; logging it here too would print the identical line twice.
                 }
             }
         }
 
         private void UpdateServerBehaviour()
         {
-            // #716/B10: TryFindObservingPlayer raycasts line of sight for every player.
+            // TryFindObservingPlayer raycasts line of sight for every player.
             // Sampling it at ~10 Hz keeps the "observed" scan state responsive without
             // paying for a full LOS sweep on every rendered frame.
             bool anyObserver;
@@ -577,7 +579,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (_observed.Value != anyObserver)
                 _observed.Value = anyObserver;
 
-            // #1293 R2: a hand-off that found no navmesh under him retries in place each tick, and
+            // A hand-off that found no navmesh under him retries in place each tick, and
             // his own behaviour waits for it. A knockdown's timeline still runs to its stand-up
             // (which clears the replicated _knockedDown); it does not crawl an unbound agent.
             bool bound = RetryAgentBindServer();
@@ -610,18 +612,18 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 case NeutralizedState:
                     StopAgent();
                     break;
-                // #963 S14 U1: no roam, no discovery, no escape re-entry and no last stand while
+                // No roam, no discovery, no escape re-entry and no last stand while
                 // an escort has him. All four are suppressed by construction: each of them is
-                // reached only from a state this case replaces. #1293 R2: the tick only watches for
+                // reached only from a state this case replaces. The tick only watches for
                 // the real events that end custody; the attachment (LateUpdate) moves him.
                 case CustodyState:
                     UpdateCustodyServer();
                     break;
-                // #1158: nothing in the cower plans a path, so the tick early-outs and only
+                // Nothing in the cower plans a path, so the tick early-outs and only
                 // re-asserts the stop on a frame where something else (a release's hand-off bind)
                 // gave his agent back.
                 //
-                // #874 F02: except that a cowering man who can see a Blacksite soldier is not
+                // Except that a cowering man who can see a Blacksite soldier is not
                 // frozen for the rest of the round. The cower is his answer to a crew he cannot
                 // run from out here, not to the squad, and the recognition's own admission still
                 // has to pass - no player at hand, the escort setting on, and the custody stage
@@ -637,7 +639,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                         || (agent != null && agent.enabled && agent.isOnNavMesh && !agent.isStopped))
                         StopAgent();
                     break;
-                // #874 F02: the walk to a recognised soldier, dispatched here so the behaviour
+                // The walk to a recognised soldier, dispatched here so the behaviour
                 // switch that already owns his body is the only writer, and nothing here adds an
                 // Update of its own.
                 case RallyState:
@@ -656,7 +658,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             }
 
-            // #874 F02: a man who has seen the squad stops wandering and walks to them. Asked
+            // A man who has seen the squad stops wandering and walks to them. Asked
             // after discovery, because a crew in the room outranks the squad, and before the roam,
             // because the roam is what he does when there is nobody to go to.
             if (TryFindRallyEscortServer(out var rally))
@@ -669,7 +671,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #982: discovery reads the 10 Hz observer sample (it used to sweep every player's
+        /// Discovery reads the 10 Hz observer sample (not a sweep of every player's
         /// line of sight on every rendered frame) and needs
         /// <see cref="DiscoveryDwellSeconds"/> of unbroken positives before he breaks cover,
         /// so one frame of a crosshair crossing him at range is not a discovery.
@@ -705,7 +707,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return true;
         }
 
-        // #765: before discovery he wanders the facility on vanilla's AI-node search, the
+        // Before discovery he wanders the facility on vanilla's AI-node search, the
         // same routine every interior enemy patrols with, instead of standing where he
         // spawned. The search coroutine feeds SetDestinationToPosition and DoAIInterval
         // applies it, so the only local work is keeping the agent released at walk pace.
@@ -766,10 +768,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                     ContractProgressionEvents.PublishWhistleblowerSighted(spotterClientId, NetworkObjectId, _sightingCount);
             }
 
-            // #1158: outside there is no cornering him. Both entries here - a sighting from
+            // Outside there is no cornering him. Both entries here - a sighting from
             // hiding and a hit that flushes him out - end in a combat state whose opponent comes
             // from IsLivingInteriorPlayer, which no player outside can satisfy, so outside each
-            // landed him in a targetless Cornered that leaves through the fugitive exit and the
+            // would land him in a targetless Cornered that leaves through the fugitive exit and the
             // escape run. Gated at the one entry both callers share, after the sighting credit.
             if (!IsInsideFacility)
             {
@@ -777,22 +779,17 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             }
 
-            bool lastStand = _escapesCompleted.Value >= MaxEscapes;
-            _fugitiveRetreat = false;
-            _nextFugitiveCheckAt = 0f;
-            _movementLockedUntil = 0f;
-            SwitchToBehaviourState(lastStand ? LastStandState : assess ? AssessingState : CorneredState);
-            StopAgent();
-
-            if (lastStand)
+            if (_escapesCompleted.Value >= MaxEscapes)
             {
-                ShowTipClientRpc(TipTitle, "No escapes left. Finish him.", true);
-                ContractsBootstrap.Log?.LogInfo("[MoonContracts] Whistleblower entered his permanent last stand.");
+                EnterCowerServer();
                 return;
             }
+            _fugitiveRetreat = false;
+            _exitProbe = 0;
+            _movementLockedUntil = 0f;
+            SwitchToBehaviourState(assess ? AssessingState : CorneredState);
+            StopAgent();
 
-            // A moving evade cannot adapt to a doorway. Assess in a stationary
-            // nervous pose, then let a checked navigation path move him.
             _assessmentUntil = Time.time + WhistleblowerFugitivePolicy.AssessmentSeconds;
 
             ContractsBootstrap.Log?.LogInfo(
@@ -800,10 +797,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #1158. He cowers where he stands: agent stopped in place, no path planned, which is
-        /// all a cower is on a rig that has no cower clip. Reached outside only: a custody break,
-        /// a sighting or a hit while he is free, and standing up from a knockdown. An escort may
-        /// still take him from here - the take gate reads his body and the backoff, not his state.
+        /// Hold the existing idle pose when exhausted, blocked or released outdoors.
+        /// A crew hold and a Blacksite take compete for this same living witness.
         /// </summary>
         private void EnterCowerServer()
         {
@@ -815,19 +810,19 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             ResetBurstState();
             _quietRetreat = false;
             _fugitiveRetreat = false;
-            _nextFugitiveCheckAt = 0f;
+            _exitProbe = 0;
             _movementLockedUntil = 0f;
             _combatTarget = null;
             _discoverySince = 0f;
             SwitchToBehaviourState(CoweringState);
             StopAgent();
 
-            ContractsBootstrap.Log?.LogInfo("[MoonContracts] Whistleblower cowers in place outside the facility.");
+            ContractsBootstrap.Log?.LogInfo("[MoonContracts] Whistleblower stopped and can be secured.");
         }
 
         private void UpdateLastStandServer(PlayerControllerB observer)
         {
-            // #982: a fight has one opponent. The observer sample only takes the fight over
+            // A fight has one opponent. The observer sample only takes the fight over
             // when there is nobody to fight or it brings a materially closer one; otherwise he
             // keeps swinging at the man in front of him.
             if (!IsLivingInteriorPlayer(_combatTarget))
@@ -871,7 +866,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
             _burstUntil = 0f;
 
-            // #765: outside close range he closes the gap. The agent steers and turns
+            // Outside close range he closes the gap. The agent steers and turns
             // here, because running a corner while staring at the player twists the
             // model sideways.
             if (targetDistance > CloseBurstRange)
@@ -905,8 +900,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             }
 
-            // Round 2: circling only while a punch is cooling down inside reach; before
-            // that the closing burst always wins, or a third of his decisions were sidesteps.
+            // Circling only while a punch is cooling down inside reach; before
+            // that the closing burst always wins, or a third of his decisions would be sidesteps.
             if (targetDistance >= CircleBurstMinRange
                 && targetDistance <= CircleBurstMaxRange
                 && Time.time < _nextPunchAt
@@ -960,8 +955,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private void BeginRetreatBurstServer(bool lastStand)
         {
             _burstChain = 0;
-            // #983: a blind sample behind him resolved through a thin wall and the burst
-            // walked him into it. Backed against something, there is no step to take: hold
+            // A blind sample behind him resolves through a thin wall and the burst
+            // would walk him into it. Backed against something, there is no step to take: hold
             // the normal cooldown so the ladder tries a punch or a circle next tick instead
             // of re-rolling a blocked retreat every frame.
             if (!TryResolveReachableDestination(transform.position - transform.forward * 1.6f, MinBurstStep, out Vector3 destination))
@@ -978,7 +973,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         {
             _burstChain = 0;
             float side = UnityEngine.Random.value < 0.5f ? -1f : 1f;
-            // #983: same wall problem, but a sidestep has a second option - if the rolled
+            // Same wall problem, but a sidestep has a second option - if the rolled
             // side is blocked, the other one usually is not.
             if (!TryResolveReachableDestination(transform.position + transform.right * (1.4f * side), MinBurstStep, out Vector3 destination)
                 && !TryResolveReachableDestination(transform.position - transform.right * (1.4f * side), MinBurstStep, out destination))
@@ -1025,7 +1020,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             // proportionally earlier. Check for a miss slightly before it so the whoosh
             // can be sent early enough to line up with the swing on every client.
             yield return new WaitForSeconds(Mathf.Max(0.02f, impactDelay - SwingMissLeadTime));
-            if (!IsServer || isEnemyDead || _knockdownActive || IsInCustody || attempt != _punchAttemptSerial
+            if (!IsServer || NetworkObject == null || !NetworkObject.IsSpawned
+                || isEnemyDead || _knockdownActive || IsInCustody || attempt != _punchAttemptSerial
                 || (currentBehaviourStateIndex != CorneredState && currentBehaviourStateIndex != LastStandState))
                 yield break;
 
@@ -1038,7 +1034,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
 
             yield return new WaitForSeconds(SwingMissLeadTime);
-            if (!IsServer || isEnemyDead || _knockdownActive || IsInCustody || attempt != _punchAttemptSerial
+            if (!IsServer || NetworkObject == null || !NetworkObject.IsSpawned
+                || isEnemyDead || _knockdownActive || IsInCustody || attempt != _punchAttemptSerial
                 || (currentBehaviourStateIndex != CorneredState && currentBehaviourStateIndex != LastStandState)
                 || !IsLivingInteriorPlayer(target))
                 yield break;
@@ -1053,9 +1050,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #982/#422: announces a landed punch to every client. <c>PlayerControllerB.DamagePlayer</c>
-        /// early-returns unless <c>IsOwner</c>, so the server calling it directly only ever damaged
-        /// the host; the damage is now applied by the client that owns the victim, guarded by a
+        /// Announces a landed punch to every client. <c>PlayerControllerB.DamagePlayer</c>
+        /// early-returns unless <c>IsOwner</c>, so the server calling it directly would only damage
+        /// the host; the damage is applied by the client that owns the victim, guarded by a
         /// serial so a re-delivered RPC cannot double up. Same shape as
         /// <c>BlacksiteSoldierAI.ApplyAuthoritativePlayerDamage</c> and <c>CongregantAI</c>.
         /// </summary>
@@ -1087,7 +1084,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
             _lastAppliedPunchSerial = serial;
 
-            PlayerControllerB victim = FindPlayerByIndex(victimPlayerIndex);
+            PlayerControllerB victim = PlayerLookup.BySlot(victimPlayerIndex);
             if (victim == null)
                 return;
 
@@ -1112,7 +1109,12 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
             catch (Exception e)
             {
-                ContractsBootstrap.Log?.LogDebug($"[MoonContracts] Whistleblower punch damage skipped: {e.Message}");
+                if (LogGate.Once("Contracted.Whistleblower.punchDamageFailed"))
+                {
+                    ContractsBootstrap.Log?.LogWarning(
+                        $"[MoonContracts] Whistleblower punch damage failed for player '{victim.playerUsername}': {e.GetType().Name}: {e.Message}; " +
+                        "the punch lands with no damage; check the log for the DamagePlayer error.");
+                }
             }
         }
 
@@ -1134,10 +1136,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 if (source == null)
                     return;
 
-                // #984: this fallback plays on HIS SFX emitter, which is now a volume 1.0
+                // This fallback plays on HIS SFX emitter, which is a volume 1.0
                 // source, so the scalar takes the same compensation as the rest of the foley.
-                // The normal path below is the victim's own movementAudio (volume 1) and is
-                // therefore unchanged.
+                // The normal path below is the victim's own movementAudio (volume 1), which
+                // takes none.
                 source.PlayOneShot(clip, PunchImpactVolume * SfxSourceGainCompensation);
                 return;
             }
@@ -1161,19 +1163,11 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return -1;
         }
 
-        private static PlayerControllerB FindPlayerByIndex(int index)
-        {
-            PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
-            if (players == null || index < 0 || index >= players.Length)
-                return null;
-            return players[index];
-        }
-
         private void BeginEscapeServer(PlayerControllerB threat)
         {
             if (_escapesCompleted.Value >= MaxEscapes || currentBehaviourStateIndex == EscapeState)
                 return;
-            // #963 S14 U1: the counted escape is a thing he does to the crew, not a way out of an
+            // The counted escape is a thing he does to the crew, not a way out of an
             // escort's hands: a custody break spends nothing and hands him to his own state.
             if (currentBehaviourStateIndex == CustodyState)
                 return;
@@ -1185,116 +1179,101 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             ResetBurstState();
             _hitsSinceEscape = 0;
             _combatTarget = threat;
-            _escapeStartPosition = transform.position;
-            _escapeStartedAt = Time.time;
+            // The run starts once the grenade wind-up is over, so it keeps its own time budget.
+            _escapeStartedAt = Time.time + EscapeWindUpSeconds;
             PrepareEscapeDistance();
             BeginEscapeSearch(threat);
-            _nextDestinationUpdate = Time.time + 1.25f;
             SwitchToBehaviourState(EscapeState);
 
             StopAgent();
             float stumbleDuration = _animationDriver != null
                 ? _animationDriver.StumbleDuration
                 : 0.8f;
-            _escapeStumbleUntil = Time.time + Mathf.Clamp(stumbleDuration * 0.72f, 0.55f, 1.1f);
-            PlayActionClientRpc((int)WhistleblowerAnimationAction.Stumble);
-            TriggerFlashbangClientRpc(transform.position - transform.forward * 0.25f);
-            ShowTipClientRpc(
-                TipTitle,
-                $"He broke contact behind a flashbang ({_escapesCompleted.Value}/{MaxEscapes}).",
-                true);
+            // He holds still through the wind-up and the stumble after the bang.
+            _escapeStumbleUntil = _escapeStartedAt + Mathf.Clamp(stumbleDuration * 0.72f, 0.55f, 1.1f);
+            PlayActionClientRpc((int)WhistleblowerAnimationAction.WindUp);
+            StartCoroutine(ThrowStunGrenadeAfterWindUp(++_escapeWindUpSerial));
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts] Whistleblower escape {_escapesCompleted.Value}/{MaxEscapes} started toward {FormatVector(_escapeDestination)}.");
         }
 
-        // Disengagement, not a spent escape: no flashbang, no counter, no stumble and
-        // no contract notification. It only reuses the Escape state's run/arrive loop.
+        private IEnumerator ThrowStunGrenadeAfterWindUp(int windUp)
+        {
+            yield return new WaitForSeconds(EscapeWindUpSeconds);
+            // A death, a custody take, a knockdown or any other end of this escape drops the
+            // bang, the stumble and the tip: they never fire late and never twice.
+            if (!IsServer || NetworkObject == null || !NetworkObject.IsSpawned
+                || isEnemyDead || _knockdownActive || windUp != _escapeWindUpSerial
+                || currentBehaviourStateIndex != EscapeState || _quietRetreat)
+            {
+                ContractsBootstrap.Log?.LogInfo(
+                    "[MoonContracts] Whistleblower stun grenade dropped: his escape ended during the wind-up.");
+                yield break;
+            }
+
+            PlayActionClientRpc((int)WhistleblowerAnimationAction.Stumble);
+            TriggerFlashbangClientRpc(transform.position - transform.forward * 0.25f);
+            ShowTipClientRpc(TipTitle, "He broke contact behind a stun grenade.", true);
+        }
+
+        // A quiet retreat spends the same budget as a hit-driven escape.
         private void BeginQuietRetreatServer(PlayerControllerB threat)
         {
             if (currentBehaviourStateIndex == EscapeState)
                 return;
 
+            _escapesCompleted.Value++;
+            MoonContractState.NotifyWhistleblowerEscaped(this, _escapesCompleted.Value);
             _quietRetreat = true;
             ResetBurstState();
             _combatTarget = threat;
-            _escapeStartPosition = transform.position;
             _escapeStartedAt = Time.time;
             _escapeStumbleUntil = 0f;
-            PrepareEscapeDistance();
-            BeginEscapeSearch(threat);
-            _nextDestinationUpdate = Time.time + 1.25f;
             SwitchToBehaviourState(EscapeState);
-
-            StopAgent();
-            ShowTipClientRpc(TipTitle, "He slipped away.", false);
-            ContractsBootstrap.Log?.LogInfo(
-                $"[MoonContracts] Whistleblower disengaged quietly toward {FormatVector(_escapeDestination)}.");
         }
 
         private void UpdateEscapeServer()
         {
             if (Time.time < _escapeStumbleUntil)
+                return;
+
+            if (_fugitiveRetreat)
             {
-                StopAgent();
+                if (HasReachedDestination(1.1f))
+                    EndRetreatServer(false);
+                else if (Time.time - _escapeStartedAt >= 4f || UpdateFugitiveRetreatServer())
+                    EndRetreatServer(true);
                 return;
             }
 
-            if (UpdateFugitiveRetreatServer())
-                return;
-
-            SetAgentSpeed(EscapeSpeed, stopped: false, stoppingDistance: 0.75f);
-            if (agent != null)
-                agent.updateRotation = true;
-            SetDestinationToPosition(_escapeDestination, checkForPath: false);
-
-            // Advance the in-flight search before deciding whether a new one is needed,
-            // and never start a second sweep on top of one already running.
             TickEscapeSearch();
-            CommitDestination();
-
-            // #765: the run ends where it was meant to end: on arrival at a spot the
-            // configured number of tiles from where he started, with nobody standing on
-            // it. Arriving anywhere closer (the first-frame fallback point, a dead end)
-            // starts another sweep from there; only the time cap ends the run otherwise.
+            if (!moveTowardsDestination)
+                CommitFugitiveDestination();
             float elapsed = Time.time - _escapeStartedAt;
-            bool arrived = HasReachedDestination(1.6f);
-            bool timedOut = elapsed >= MaxEscapeDuration;
-            bool settled = arrived
-                && elapsed >= MinEscapeDuration
-                && EscapeFarEnough(transform.position)
-                && !AnyLivingInteriorPlayerWithin(SafeHideDistance);
-            if (!settled && !timedOut)
+            if (elapsed >= MaxEscapeDuration || (!_escapeSearchActive && NeedsNewDestination()))
             {
-                if (!_escapeSearchActive
-                    && Time.time >= _nextDestinationUpdate
-                    && (NeedsNewDestination() || arrived))
-                {
-                    _nextDestinationUpdate = Time.time + 1.25f;
-                    BeginEscapeSearch(_combatTarget);
-                    SetDestinationToPosition(_escapeDestination, checkForPath: false);
-                }
+                EndRetreatServer(true);
                 return;
             }
+            if (!_escapeSearchActive && HasReachedDestination(1.6f))
+                EndRetreatServer(false);
+        }
 
-            bool wasQuietRetreat = _quietRetreat;
+        private void EndRetreatServer(bool blocked)
+        {
+            if (blocked || _escapesCompleted.Value >= MaxEscapes)
+            {
+                EnterCowerServer();
+                return;
+            }
             _quietRetreat = false;
             _fugitiveRetreat = false;
             CancelEscapeSearch();
             SwitchToBehaviourState(HidingState);
             _combatTarget = null;
-            // Avoid rediscovering him on the same frame he settles into hiding.
             _nextDiscoveryAllowedAt = Time.time + RediscoveryLockoutSeconds;
             ResetBurstState();
             StopAgent();
-            ContractsBootstrap.Log?.LogInfo(wasQuietRetreat
-                ? "[MoonContracts] Whistleblower hid after quietly disengaging."
-                : $"[MoonContracts] Whistleblower hid after escape {_escapesCompleted.Value}/{MaxEscapes}.");
-        }
-
-        private bool AnyLivingInteriorPlayerWithin(float radius)
-        {
-            FindClosestLivingInteriorPlayer(transform.position, out float distance);
-            return distance <= radius;
         }
 
         private void BeginKnockdownServer(PlayerControllerB attacker)
@@ -1306,7 +1285,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (toAttacker.sqrMagnitude < 0.01f)
                 toAttacker = transform.forward;
 
-            // #963 S14 U1: a man on the floor cannot be marched. The heavy hit that puts him down
+            // A man on the floor cannot be marched. The heavy hit that puts him down
             // is the crew's cheap, repeatable stall, and the host setting decides whether it
             // actually frees him; the release is taken before the knockdown state is entered so
             // the follow never runs a tick against an escort holding a body that cannot walk.
@@ -1315,26 +1294,23 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 ReleaseCustodyServer(Escalations.BlacksiteRetrieval.BlacksiteCustodyBreak.Knockdown);
 
             _knockdownHitFromFront = Vector3.Dot(transform.forward, toAttacker.normalized) >= 0f;
+            CloseOpportunityServer();
             _knockdownActive = true;
+            _downSince.Value = NetworkManager.ServerTime.Time;
             _knockedDown.Value = true;
             _knockdownStartedAt = Time.time;
             float duration = WhistleblowerAnimationDriver.KnockdownDuration(_knockdownHitFromFront);
             _knockdownEndsAt = Time.time + duration + KnockdownRecoveryMargin;
             _nextCrawlDestinationAt = 0f;
-            // #982: the cumulative window is spent by the knockdown it bought, so the next
+            // The cumulative window is spent by the knockdown it bought, so the next
             // three hits have to be earned again rather than the fourth hit chaining a fall.
             _cumulativeHitCount = 0;
             _cumulativeHitWindowEnds = 0f;
-            // #982: the EscapeState fixup that used to sit here was unreachable - HitEnemy is
-            // the only caller and it returns on EscapeState before the knockdown branch.
             _knockdownAttacker = attacker;
 
             StopAgent();
             if (agent != null)
                 agent.updateRotation = false;
-            PlayActionClientRpc((int)(_knockdownHitFromFront
-                ? WhistleblowerAnimationAction.KnockdownFront
-                : WhistleblowerAnimationAction.KnockdownBack));
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts] Whistleblower knocked down from {(_knockdownHitFromFront ? "front" : "back")} for {duration:0.00}s.");
         }
@@ -1348,7 +1324,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 _knockedDown.Value = false;
                 _knockdownCooldownUntil = now + KnockdownCooldown;
 
-                // #1293 R2: a knockdown that did not free him (Custody Broken By Knockdown off), or
+                // A knockdown that did not free him (Custody Broken By Knockdown off), or
                 // one taken in the ship's seat, stands him back up held: the attachment or the seat
                 // still writes his body, so his agent stays stood down and his behaviour suspended.
                 if (IsInCustody || _custodyHeldAboard)
@@ -1365,7 +1341,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
                 // Getting back up is his best moment to break contact: give him a
                 // strong flee roll so knockdown loops don't pin him in place forever.
-                // #1158: outside there is nothing to break contact TO, and the roll is the last
+                // Outside there is nothing to break contact TO, and the roll is the last
                 // way into the escape run out there (a knockdown that broke custody hands his
                 // body back with Release's Cower, and a heavy hit landing on a cowering man
                 // reaches this same stand-up), so outside it is replaced by the cower itself.
@@ -1377,7 +1353,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                     && currentBehaviourStateIndex != LastStandState
                     && UnityEngine.Random.value <= PostKnockdownFleeChance)
                 {
-                    // #982: the threat he runs from is whoever put him down. _combatTarget is
+                    // The threat he runs from is whoever put him down. _combatTarget is
                     // null on a knockdown taken out of hiding, and a null threat makes the
                     // escape search flee his own back instead of the man with the shovel.
                     PlayerControllerB threat = IsLivingInteriorPlayer(_knockdownAttacker)
@@ -1393,7 +1369,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             float elapsed = now - _knockdownStartedAt;
             float crawlStart = WhistleblowerAnimationDriver.CrawlStartTime(_knockdownHitFromFront);
             float crawlEnd = WhistleblowerAnimationDriver.CrawlEndTime(_knockdownHitFromFront);
-            // #1293 R2: no crawl while something else writes his body (the attachment, the seat)
+            // No crawl while something else writes his body (the attachment, the seat)
             // or his agent has not bound yet: a steered agent there only mimes a crawl.
             if (elapsed < crawlStart || elapsed >= crawlEnd || IsInCustody || _custodyHeldAboard || _agentUnbound)
             {
@@ -1408,9 +1384,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (agent != null)
                 agent.updateRotation = false;
 
-            // #983: the crawl destination is a blind 1.35 m behind him with his facing frozen
-            // for the chain, and the sample radius resolved it through thin walls. He fell with
-            // his back to something: the crawl step is skipped and he scrambles in place
+            // The crawl destination is a blind 1.35 m behind him with his facing frozen
+            // for the chain, and the sample radius alone resolves it through thin walls. With
+            // his back to something the crawl step is skipped and he scrambles in place
             // instead of scrambling through the wall.
             if (!TryResolveReachableDestination(transform.position - transform.forward * 1.35f, MinCrawlStep, out Vector3 crawlDestination))
             {
@@ -1447,17 +1423,13 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
 
             _knockdownChainPending = false;
+            _holds.Clear();
+            _localAttempt = 0;
             base.OnNetworkDespawn();
         }
 
-        /// <summary>
-        /// #983: <see cref="PlayActionClientRpc"/> is dropped on the floor by any client whose
-        /// Playables graph is not built when it lands - <c>ApplyAction</c> returns early - and
-        /// that client then never played the chain and never recovered, because it only used the
-        /// replicated flag to suppress staggers. The flag stays the source of truth: the
-        /// transition is latched here and <see cref="TickKnockdownChainClient"/> starts the chain
-        /// as soon as the driver is ready.
-        /// </summary>
+        // Spawn and live changes both use the replicated server clock. Wait
+        // for the driver before seeking so a delayed bundle can catch up.
         private void OnKnockedDownChanged(bool previous, bool current)
         {
             if (previous == current)
@@ -1483,13 +1455,29 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return;
 
             _knockdownChainPending = false;
-            if (_animationDriver.IsKnockdownPlaying)
-                return;
+            _animationDriver.ResumeKnockdown((float)(NetworkManager.ServerTime.Time - _downSince.Value));
+        }
 
-            // The hit direction only picks the event: both knockdown actions map onto the
-            // continuity-safe front fall/crawl/front get-up chain (docs/assets/11-whistleblower-animation-inventory-and-selection.md),
-            // so the unreplicated _knockdownHitFromFront is not needed here.
-            _animationDriver.ApplyAction(WhistleblowerAnimationAction.KnockdownFront);
+        /// <summary>
+        /// The one writer of his solid root capsule. It stands only while he does: it is off while an
+        /// escort holds him (the attachment this peer applies from the replicated escort id), while
+        /// he is knocked down (the server-written flag, through the fall, the crawl and the get-up)
+        /// and once he is dead, so a man on the floor or a corpse is no upright pillar to walk into.
+        /// Every input is state each peer holds, so the host and every client agree. Weapon sweeps
+        /// land on his trigger child (WhistleblowerEnemyRegistry.EnsureCollisionChild), which stays
+        /// on. LateUpdate calls it once per frame after the attachment; it compares against the
+        /// collider itself and writes only on a change, so a new instance starts from the prefab's
+        /// enabled capsule with nothing carried over.
+        /// </summary>
+        private void SyncBodyCollider()
+        {
+            if (_bodyCollider == null)
+                _bodyCollider = GetComponent<CapsuleCollider>();
+            if (_bodyCollider == null)
+                return;
+            bool solid = !_attached && !_knockedDown.Value && !Neutralized;
+            if (_bodyCollider.enabled != solid)
+                _bodyCollider.enabled = solid;
         }
 
         private bool TryFindObservingPlayer(out PlayerControllerB observer, out float bestDistance)
@@ -1524,11 +1512,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (distance > maxDistance)
                 return false;
 
-            // #982: the width is a half-angle, so 80 was a 160 degree field - he was "seen" by
-            // anyone facing roughly his half of the room. 45 is the vanilla enemy figure and
-            // gives a 90 degree cone. The range argument used to be the measured distance plus
-            // two metres, which can never gate anything; it is the caller's range now, so a
-            // discovery check really is a discovery-range check.
+            // The width is a half-angle: 45 is the vanilla enemy figure and gives a 90 degree
+            // cone, where 80 would be a 160 degree field that "sees" anyone facing roughly his
+            // half of the room. The range argument is the caller's range, so a discovery
+            // check really is a discovery-range check.
             return player.HasLineOfSightToPosition(
                 MarkerPosition,
                 45f,
@@ -1538,10 +1525,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         /// <summary>
         /// Starts an escape-destination search and immediately points him at a cheap
-        /// fallback so he moves from the first frame. #716/B10: the full search used to
-        /// run one <c>CalculatePath</c> per inside AI node in a single frame; it is now
-        /// sliced by <see cref="TickEscapeSearch"/> a few paths at a time, keeping the
-        /// running best, and its result replaces the fallback when it lands.
+        /// fallback so he moves from the first frame. The full search is sliced by
+        /// <see cref="TickEscapeSearch"/> a few <c>CalculatePath</c> calls at a time, keeping the
+        /// running best, instead of one per inside AI node in a single frame; its result
+        /// replaces the fallback when it lands.
         /// </summary>
         private void BeginEscapeSearch(PlayerControllerB threat)
         {
@@ -1562,9 +1549,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _escapeSearchRelaxedPosition = Vector3.zero;
             _escapeSearchIndex = 0;
 
-            // #963 S14 U1: the node set is the one for the world he is standing in. He can only
+            // The node set is the one for the world he is standing in. He can only
             // be outside after a custody hold took him there (nothing else moves him out of the
-            // facility), so this reads exactly as it always has on every other path.
+            // facility), so every other path reads the inside set.
             GameObject[] nodes = isOutside
                 ? RoundManager.Instance?.outsideAINodes
                 : RoundManager.Instance?.insideAINodes;
@@ -1573,8 +1560,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _escapeSearchNodes = nodes;
             _escapeSearchActive = nodes != null && nodes.Length > 0;
 
-            if (!_fugitiveRetreat)
-                _escapeDestination = FallbackEscapeDestination(away);
+            _escapeDestination = FallbackEscapeDestination(away);
         }
 
         /// <summary>Abandons an in-flight escape search when he leaves the escape state.</summary>
@@ -1623,7 +1609,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 if (selfDistance < 12f)
                     continue;
 
-                // #765: the tile graph decides "far enough" before any path is paid for;
+                // The tile graph decides "far enough" before any path is paid for;
                 // the path-length fallback only applies when there is no graph. A node
                 // that falls short still competes as the relaxed pick when it reaches
                 // further than anything seen so far.
@@ -1638,12 +1624,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 if (agent != null && agent.enabled && agent.isOnNavMesh)
                 {
                     paths++;
-                    var path = new NavMeshPath();
+                    var path = _fugitivePath;
                     if (!agent.CalculatePath(candidate, path) || path.status != NavMeshPathStatus.PathComplete)
                         continue;
-                    if (_fugitiveRetreat && !FugitivePathClearsCrew(path))
-                        continue;
-                    pathLength = PathLength(path);
+                    pathLength = PathLength(path.corners);
                 }
 
                 float reach = _tileGraph != null ? hops : pathLength / MetersPerTileFallback;
@@ -1689,21 +1673,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _escapeSearchActive = false;
             _escapeSearchNodes = null;
 
-            // The retry window only opens once a search has actually finished, so an
-            // unreachable destination cannot restart the sweep every 1.25s.
-            _nextDestinationUpdate = Time.time + 1.25f;
-
             if (_escapeSearchBestScore > float.MinValue)
             {
-                _escapeRequiredReach = _fleeTiles;
                 _escapeDestination = _escapeSearchBestPosition;
-                SetDestinationToPosition(_escapeDestination, checkForPath: false);
+                CommitFugitiveDestination();
             }
             else if (_escapeSearchRelaxedReach > 0f)
             {
-                _escapeRequiredReach = Mathf.Max(1f, _escapeSearchRelaxedReach);
                 _escapeDestination = _escapeSearchRelaxedPosition;
-                SetDestinationToPosition(_escapeDestination, checkForPath: false);
+                CommitFugitiveDestination();
                 ContractsBootstrap.Log?.LogInfo(
                     $"[MoonContracts] Whistleblower escape: no node reaches {_fleeTiles} tiles from here; settling for {_escapeSearchRelaxedReach:0.0}.");
             }
@@ -1724,16 +1702,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 return Vector3.Distance(transform.position, _escapeDestination) <= distance;
             if (agent.pathPending)
                 return false;
-            // #765: with no path yet, remainingDistance reads zero and used to count as
+            // With no path yet, remainingDistance reads zero, which would count as
             // an arrival the moment the stumble released him.
             if (!agent.hasPath)
                 return Vector3.Distance(transform.position, _escapeDestination) <= distance;
             return agent.remainingDistance <= distance;
         }
 
-        private static float PathLength(NavMeshPath path)
+        private static float PathLength(Vector3[] corners)
         {
-            Vector3[] corners = path?.corners;
             if (corners == null || corners.Length < 2)
                 return 0f;
 
@@ -1743,7 +1720,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return length;
         }
 
-        /// <summary>#765: latches the configured flee distance and the hop table from the
+        /// <summary>Latches the configured flee distance and the hop table from the
         /// tile he is escaping from, so every candidate and the arrival check measure
         /// against the same origin.</summary>
         private void PrepareEscapeDistance()
@@ -1764,17 +1741,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _escapeStartHops = _tileGraph != null
                 ? _tileGraph.HopsFrom(_tileGraph.FindTile(transform.position))
                 : null;
-            _escapeRequiredReach = _fleeTiles;
-        }
-
-        private bool EscapeFarEnough(Vector3 position)
-        {
-            if (_tileGraph != null)
-                return _tileGraph.HopsTo(_escapeStartHops, position) >= _escapeRequiredReach;
-
-            // Straight-line stands in for the path here, so it is scaled down: a route
-            // through rooms is always longer than the crow flies.
-            return Vector3.Distance(_escapeStartPosition, position) >= _escapeRequiredReach * MetersPerTileFallback * 0.6f;
         }
 
         private void FaceTarget(PlayerControllerB target)
@@ -1802,17 +1768,17 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (creatureVoice == null || creatureSFX == null || !_audioRolesResolved)
                 ResolveAudioSourcesByRole();
             if (_trigger == null)
-                _trigger = GetComponentInChildren<InteractTrigger>(true);
+                _trigger = transform.Find("InteractionTrigger")?.GetComponent<InteractTrigger>();
             if (_scanNode == null)
                 _scanNode = GetComponentInChildren<ScanNodeProperties>(true);
         }
 
         /// <summary>
-        /// #984: pick the three emitters by NAME, never by "first AudioSource in the
-        /// hierarchy". The old <c>creatureVoice ??= GetComponentInChildren&lt;AudioSource&gt;</c>
+        /// Picks the three emitters by NAME, never by "first AudioSource in the
+        /// hierarchy": <c>creatureVoice ??= GetComponentInChildren&lt;AudioSource&gt;</c>
         /// could resolve to the SFX child (child order is not ours on a bundled visual), and
         /// <see cref="ConfigureSpatialAudio"/>'s <c>creatureSFX != creatureVoice</c> guard
-        /// then skipped the SFX carry profile entirely — the combat foley silently stayed
+        /// would then skip the SFX carry profile entirely — the combat foley silently stays
         /// off the diagetic mixer for the whole round.
         /// </summary>
         private void ResolveAudioSourcesByRole()
@@ -1871,8 +1837,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 _animationDriver = gameObject.AddComponent<WhistleblowerAnimationDriver>();
             _animationDriver.Configure(creatureAnimator);
 
-            // #716/B10: this ran every frame, unsubscribing and resubscribing the same
-            // delegate. Subscribe once; OnDestroy takes it back off.
+            // Subscribe once, not on every call; OnDestroy takes it back off.
             if (!_footstepSubscribed)
             {
                 _animationDriver.Footstep -= OnDriverFootstep;
@@ -1894,18 +1859,18 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             base.OnDestroy();
         }
 
-        // #765: the driver holds the hips in place while a one-shot's baked travel plays
+        // The driver holds the hips in place while a one-shot's baked travel plays
         // and hands the travel here; the owner moves the root by it, on the navmesh when
         // the agent is live, so the enemy ends the clip where the clip put him and the
         // clients follow through the normal position sync.
         private void OnDriverRootDisplacement(Vector3 worldDelta)
         {
-            // #1293 R2: while he is held or seated, the attachment or the ship's seat is his one
+            // While he is held or seated, the attachment or the ship's seat is his one
             // body writer, so a clip's baked travel is not applied.
             if (!IsServer || isEnemyDead || IsInCustody || _custodyHeldAboard)
                 return;
 
-            // #983: the vertical component is never travel - the hip offset is measured flat
+            // The vertical component is never travel - the hip offset is measured flat
             // and the agent owns his height - and the per-frame cap keeps a hitch from
             // arriving as one metre-long step.
             worldDelta.y = 0f;
@@ -1921,16 +1886,16 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             Vector3 from = transform.position;
             if (agent != null && agent.enabled && agent.isOnNavMesh)
             {
-                // #983: agent.Move applied the raw step with no navmesh test at all, so a fall
-                // taken with his back to a wall pushed him through it. The step is truncated at
+                // agent.Move applies the raw step with no navmesh test at all, so a fall
+                // taken with his back to a wall would push him through it. The step is truncated at
                 // the first edge in the way and dropped when the wall is already on top of him.
                 if (TryTruncateAgainstNavMesh(from, worldDelta, magnitude, DisplacementWallMargin, MinDisplacementStep, out Vector3 clamped))
                     agent.Move(clamped);
                 return;
             }
 
-            // Round 2: the raw fallback walked him through walls when a fall played with
-            // the agent off the mesh. Clamp the step to the navmesh or drop it. #983: and
+            // The raw fallback would walk him through walls when a fall plays with
+            // the agent off the mesh. Clamp the step to the navmesh or drop it, and
             // never accept a sample the navmesh says is not reachable in a straight line
             // from where he stands.
             if (!NavMesh.SamplePosition(from + worldDelta, out NavMeshHit hit, 0.75f, NavMesh.AllAreas))
@@ -1958,7 +1923,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #983: truncates <paramref name="delta"/> at the first navmesh edge between
+        /// Truncates <paramref name="delta"/> at the first navmesh edge between
         /// <paramref name="from"/> and its end, keeping <paramref name="margin"/> clear of the
         /// edge. False means the step is blocked within <paramref name="minUseful"/> and must
         /// be dropped rather than shortened.
@@ -1987,7 +1952,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #983: resolves a blind offset candidate (a step back, a sidestep, a crawl behind him)
+        /// Resolves a blind offset candidate (a step back, a sidestep, a crawl behind him)
         /// into somewhere he can actually walk to. The sample radius alone answers with points
         /// through thin walls, so the sampled candidate is truncated at the first navmesh edge
         /// on the straight line from his feet, kept an agent radius clear of it. False means
@@ -2020,7 +1985,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 _voicePropagation = ContractSpatialAudio.ApplyFacilityCarryProfile(creatureVoice, 36f, 2f);
             if (_sfxPropagation == null && creatureSFX != null && creatureSFX != creatureVoice)
                 _sfxPropagation = ContractSpatialAudio.ApplyFacilityCarryProfile(creatureSFX, 26f, 1.5f);
-            // #984: footsteps take the same facility carry range, plus the two things that
+            // Footsteps take the same facility carry range, plus the two things that
             // separate "a body walking next to you" from "something moving elsewhere in the
             // building": 3.5 m of full gain before the fade starts (Custom rolloff ignores
             // minDistance, so without this the curve is already at half gain by 2.6 m), and
@@ -2058,12 +2023,24 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 ContractAssetLoader.TryActivateAgentOnNavMesh(gameObject, 8f);
         }
 
+        // B1-F7: give higher-tier Whistleblowers a modest mobility edge alongside HP.
+        private static float RiskTierSpeedMultiplier()
+        {
+            switch (MoonContractState.GetCurrentRiskTier())
+            {
+                case 'S': return 1.15f;
+                case 'A': return 1.09f;
+                case 'B': return 1.04f;
+                default: return 1.0f;
+            }
+        }
+
         private void SetAgentSpeed(float speed, bool stopped, float stoppingDistance = 1.55f)
         {
             if (agent == null)
                 return;
 
-            agent.speed = speed;
+            agent.speed = speed * RiskTierSpeedMultiplier();
             agent.stoppingDistance = Mathf.Max(0f, stoppingDistance);
             agent.acceleration = stopped ? 40f : 18f;
             if (agent.enabled && agent.isOnNavMesh)
@@ -2072,10 +2049,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         private void StopAgent()
         {
-            // Round 2: vanilla's DoAIInterval kept re-issuing the last destination behind every
-            // stop, so a stopped agent drifted toward the player and the crawl started on the
-            // stale combat target. Cleared FIRST: an agentless body (a stow, a teardown) must
-            // still count as stopped, which is what #1158's cower tick early-outs on.
+            // Vanilla's DoAIInterval keeps re-issuing the last destination behind every
+            // stop, so a stopped agent would drift toward the player and the crawl would start on
+            // the stale combat target. Cleared FIRST: an agentless body (a stow, a teardown) must
+            // still count as stopped, which is what the cower tick early-outs on.
             moveTowardsDestination = false;
             if (agent == null)
                 return;
@@ -2098,20 +2075,19 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             agent.SetDestination(destination);
         }
 
-        // #486 verdict round 3: the runtime player match scaled him 7x. A skinned mesh is
-        // sized by its bones, not by its renderer transform, so `sharedMesh.bounds *
-        // renderer.lossyScale` read vanilla's LOD1 as 12.10 m (16.33 mesh units * 0.7407).
-        // The root scale is now committed on the prefab (WhistleblowerEnemyRegistry
-        // .VanillaVisualScale = 1.576, derived from the ripped Player prefab and mesh).
-        // This only logs, once per session, what the correct rule reads on both models:
-        // mesh-space extent * (bone world scale / bind-pose bone scale). Both are the same
-        // scavenger mesh, so the two numbers should agree (ratio 1.000) when he stands
-        // player height. Nothing here changes the transform.
+        // The runtime player match scaled him 7x: a skinned mesh is sized by its bones, not by
+        // its renderer transform, so `sharedMesh.bounds * renderer.lossyScale` reads vanilla's
+        // LOD1 as 12.10 m (16.33 mesh units * 0.7407). The root scale is committed on the
+        // prefab (WhistleblowerEnemyRegistry.VanillaVisualScale = 1.576, derived from the
+        // ripped Player prefab and mesh). This only logs, once per session, what the correct
+        // rule reads on both models: mesh-space extent * (bone world scale / bind-pose bone
+        // scale). Both are the same scavenger mesh, so the two numbers should agree
+        // (ratio 1.000) when he stands player height. Nothing here changes the transform.
         private static bool _vanillaVisualHeightLogged;
 
         private void LogVanillaVisualHeightCheck()
         {
-            if (_vanillaVisualHeightLogged || !ContractAssetLoader.WhistleblowerVisualIsVanillaVariant)
+            if (_vanillaVisualHeightLogged)
                 return;
             _vanillaVisualHeightLogged = true;
 
@@ -2215,9 +2191,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         private void EnsureBehaviourStates()
         {
-            // #1023 appends assessment after custody, #1158 the cower after that and #874 F02 the
-            // rally after that; an older prefab's array would throw the moment a switch indexed
-            // the state it lacks.
+            // The array must hold all nine states; a prefab serialized with fewer would throw
+            // the moment a switch indexed a state it lacks.
             if (enemyBehaviourStates != null && enemyBehaviourStates.Length == 9)
                 return;
 
@@ -2233,12 +2208,12 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 new EnemyBehaviourState { name = "Escape", IsAnimTrigger = false },
                 new EnemyBehaviourState { name = "LastStand", IsAnimTrigger = false },
                 new EnemyBehaviourState { name = "Neutralized", IsAnimTrigger = false },
-                // #963 S14 U1: appended after Neutralized so indices 0 to 4 keep their meaning.
+                // Appended after Neutralized so indices 0 to 4 keep their meaning.
                 new EnemyBehaviourState { name = "Custody", IsAnimTrigger = false },
                 new EnemyBehaviourState { name = "Assessing", IsAnimTrigger = false },
-                // #1158: appended after Assessing, same rule.
+                // Appended after Assessing, same rule.
                 new EnemyBehaviourState { name = "Cowering", IsAnimTrigger = false },
-                // #874 F02: appended after Cowering, same rule.
+                // Appended after Cowering, same rule.
                 new EnemyBehaviourState { name = "Rally", IsAnimTrigger = false },
             };
         }
@@ -2252,44 +2227,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
         }
 
-        private void DisableInteractionPrompt()
-        {
-            if (_trigger == null)
-                return;
-
-            // #716/B10: this is a one-shot teardown, but it ran (with a GetComponent) on
-            // every frame. Latch it and only redo the work if something re-enables it.
-            if (_interactionPromptDisabled
-                && !_trigger.interactable
-                && (_triggerCollider == null || !_triggerCollider.enabled))
-                return;
-
-            _trigger.interactable = false;
-            _trigger.hoverTip = string.Empty;
-            _trigger.disabledHoverTip = string.Empty;
-            if (_triggerCollider == null)
-                _triggerCollider = _trigger.GetComponent<Collider>();
-            if (_triggerCollider != null)
-                _triggerCollider.enabled = false;
-            _interactionPromptDisabled = true;
-        }
-
         private void UpdatePresentationForState()
         {
-            if (_scanNode == null)
-                return;
-
-            if (Neutralized)
-                _scanNode.subText = "neutralized";
-            else
-                _scanNode.subText = IsObservedRecently ? "kill target" : "find";
-        }
-
-        private void SetNeutralizedPresentation()
-        {
-            DisableInteractionPrompt();
             if (_scanNode != null)
-                _scanNode.subText = "neutralized";
+                _scanNode.subText = Secured ? "Secured" : Neutralized ? "Neutralized" : CanSecure ? "Cornered" : string.Empty;
         }
 
         private void RepairVisualIfNeeded()
@@ -2299,8 +2240,6 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
             _nextVisualRepairAttempt = Time.time + 1.5f;
             _visualRepairComplete = WhistleblowerEnemyRegistry.RepairVisualInstance(gameObject) > 0;
-            // A repair pass is the only thing that can add the fallback visual.
-            _fallbackVisualSearched = false;
         }
 
         private void UpdateAnimation()
@@ -2313,7 +2252,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             float speed;
             if (_attached)
             {
-                // #1293 R2: held, he walks by the attachment's own motion on every peer
+                // Held, he walks by the attachment's own motion on every peer
                 // (LateUpdate), so he strides with his carrier instead of sliding; his stood-down
                 // agent and the client's position smoothing say nothing about it.
                 worldVelocity = _attachedVelocity;
@@ -2338,21 +2277,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             _lastPosition = transform.position;
             float normalizedSpeed = Mathf.InverseLerp(0.05f, EscapeSpeed, speed);
             WhistleblowerAnimationMode mode = ModeForState(currentBehaviourStateIndex);
-            _animationDriver?.SetMovement(normalizedSpeed, worldVelocity, mode, Neutralized);
-            // Only the repair pass can add the fallback visual, so the rig walk happens
-            // once and again only after a repair attempt - never on a normal frame.
-            if (!_fallbackVisualSearched)
-            {
-                _fallbackVisualSearched = true;
-                _fallbackVisual = WhistleblowerEnemyRegistry.FindFallbackVisual(gameObject);
-            }
-            WhistleblowerEnemyRegistry.UpdateFallbackPose(
-                _fallbackVisual,
-                // #963 S14 U1: the fallback rig's "scared" pose is the same one custody reads as,
-                // so a client on the fallback visual sees a marched man rather than a boxer.
-                mode == WhistleblowerAnimationMode.Hiding || mode == WhistleblowerAnimationMode.Custody,
-                Neutralized,
-                normalizedSpeed);
+            _animationDriver?.SetMovement(normalizedSpeed, worldVelocity,
+                Secured || CanSecure ? WhistleblowerAnimationMode.Hiding : mode, Neutralized && !Secured);
         }
 
         private void PlayDeterministicHitReaction(int force, int hitID)
@@ -2372,8 +2298,29 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         {
             ResolveRuntimeReferences();
             ConfigureAnimationDriver();
-            if (Enum.IsDefined(typeof(WhistleblowerAnimationAction), action))
-                _animationDriver?.ApplyAction((WhistleblowerAnimationAction)action);
+            if (!Enum.IsDefined(typeof(WhistleblowerAnimationAction), action))
+                return;
+            if (_animationDriver != null)
+                _animationDriver.ApplyAction((WhistleblowerAnimationAction)action);
+            if (action == (int)WhistleblowerAnimationAction.WindUp)
+                PlayStunGrenadeClip(pullPin: true);
+        }
+
+        /// <summary>
+        /// The vanilla stun grenade's pin pull or bang on his SFX emitter at the item's own pitch
+        /// and volume, sent to held walkies at the volume <c>StunGrenadeItem</c> sends it.
+        /// </summary>
+        private void PlayStunGrenadeClip(bool pullPin)
+        {
+            StunGrenadeItem grenade = WhistleblowerSoundLibrary.VanillaStunGrenade();
+            AudioClip clip = grenade == null ? null : pullPin ? grenade.pullPinSFX : grenade.explodeSFX;
+            AudioSource source = creatureSFX;
+            if (clip == null || source == null)
+                return;
+
+            source.pitch = 1f;
+            source.PlayOneShot(clip, 1f);
+            WalkieTalkie.TransmitOneShotAudio(source, clip, pullPin ? 0.8f : 1f);
         }
 
         [ClientRpc]
@@ -2395,7 +2342,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             AudioClip clip = WhistleblowerSoundLibrary.DeterministicBluntHit(enemyHP * 13 + force * 7 + Mathf.Max(0, hitID));
             if (clip == null || source == null)
             {
-                PlayLocalChime(enemyHP <= 0 ? 0.55f : 0.85f);
+                if (LogGate.Once("Contracted.Whistleblower.bluntHitMissing"))
+                    ContractsBootstrap.Log?.LogWarning(
+                        "[MoonContracts] Whistleblower blunt hit has no clip or emitter; his hits play no sound.");
                 return;
             }
 
@@ -2405,10 +2354,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
 
         private void OnDriverFootstep(float intensity)
         {
-            // #984: a body that is prone or dead does not take steps. The driver has its own
+            // A body that is prone or dead does not take steps. The driver has its own
             // gates (death lock, movement speed, root-mixer weight) and they stay; this is
             // the replicated knockdown state, which the driver cannot see, so a client whose
-            // knockdown animation is late used to keep walking audibly while he lay there.
+            // knockdown animation is late would keep walking audibly while he lay there.
             if (isEnemyDead || _knockedDown.Value)
                 return;
 
@@ -2418,15 +2367,15 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (_footstepPropagation == null)
                 ConfigureSpatialAudio();
 
-            // #984: the AI/mechanic half of a footstep, emitted once per footfall so it lands
+            // The AI/mechanic half of a footstep, emitted once per footfall so it lands
             // exactly once whichever clip path plays below. Local on every client, like
             // vanilla's PlayFootstepLocal and like Bundy's EmitFootstepNoise: the footfall
             // event is itself client-local off the animation, so there is no RPC to double
             // up on, and the host fires it exactly once per step.
             EmitFootstepNoise(intensity);
 
-            // #765: the vanilla-friendly model walks on vanilla's own surface footsteps.
-            if (ContractAssetLoader.WhistleblowerVisualIsVanillaVariant && TryPlayVanillaFootstep(intensity))
+            // He walks on vanilla's own surface footsteps.
+            if (TryPlayVanillaFootstep(intensity))
                 return;
 
             AudioClip clip = WhistleblowerSoundLibrary.RandomFootstep();
@@ -2434,8 +2383,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (clip == null || source == null)
                 return;
 
-            // #984: vanilla's own 0.6 walk / 0.9 run, on the emitter at his feet whose source
-            // volume is 1.0 — not the old 0.55 * intensity on a 0.75 source.
+            // Vanilla's own 0.6 walk / 0.9 run, on the emitter at his feet whose source
+            // volume is 1.0.
             float volume = FootstepVolume(intensity);
             source.pitch = UnityEngine.Random.Range(0.92f, 1.08f);
             source.PlayOneShot(clip, volume);
@@ -2454,8 +2403,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #984: PlayerControllerB.PlayFootstepSound's loudness pair, driven off the driver's
-        /// locomotion intensity: walking 0.6, running 0.9, boxing footwork clamped to walking.
+        /// PlayerControllerB.PlayFootstepSound's loudness pair, driven off the driver's
+        /// locomotion intensity: walking 0.6, running 0.9, guard footwork clamped to walking.
         /// </summary>
         private static float FootstepVolume(float intensity)
         {
@@ -2466,7 +2415,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #984: vanilla's footstep noise propagation (PlayFootstepServer/PlayFootstepLocal):
+        /// Vanilla's footstep noise propagation (PlayFootstepServer/PlayFootstepLocal):
         /// 22 m at loudness 0.6 running, 17 m at 0.4 otherwise, halved inside a closed ship.
         /// This is the dial other enemies, mines and the radar read — not what a player hears.
         /// </summary>
@@ -2489,11 +2438,10 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 FootstepNoiseId);
         }
 
-        // Surface pick copied from vanilla (MaskedPlayerEnemy.GetMaterialStandingOn, also
-        // Bundy's TryResolveFootstepSurface): raycast down, tag-match the collider against
-        // StartOfRound.footstepSurfaces, keep the last known surface on a miss. The clip
-        // plays locally on every client off its own footfall event, the same way the
-        // foley path does, so no RPC is needed.
+        // Surface pick copied from vanilla (MaskedPlayerEnemy.GetMaterialStandingOn): raycast down,
+        // tag-match the collider against StartOfRound.footstepSurfaces, keep the last known surface
+        // on a miss. The clip plays locally on every client off its own footfall event, the same
+        // way the foley path does, so no RPC is needed.
         private bool TryPlayVanillaFootstep(float intensity)
         {
             StartOfRound round = StartOfRound.Instance;
@@ -2529,8 +2477,8 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             if (clips == null || clips.Length == 0)
                 return false;
 
-            // #486 verdict: a null entry used to reach PlayOneShot (silent) while this still
-            // returned true, which also muted the foley fallback. Pick among non-null clips
+            // A null entry would reach PlayOneShot (silent) while this still returned
+            // true, which would also mute the foley fallback. Pick among non-null clips
             // only and hand back to the foley path when the surface has none.
             int clipIndex = UnityEngine.Random.Range(0, clips.Length);
             if (clipIndex == _lastVanillaFootstepClip && clips.Length > 1)
@@ -2552,23 +2500,27 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             }
             _lastVanillaFootstepClip = clipIndex;
 
-            // PlayerControllerB plays its own steps at 0.6 walking and 0.9 sprinting; #984
-            // anchors the map on the driver's walk and run intensities so those two numbers
-            // come out exactly, instead of the old 0.45-at-full-walk approximation.
+            // PlayerControllerB plays its own steps at 0.6 walking and 0.9 sprinting; the map is
+            // anchored on the driver's walk and run intensities so those two numbers
+            // come out exactly.
             float volume = FootstepVolume(intensity);
             source.pitch = UnityEngine.Random.Range(0.93f, 1.07f);
             source.PlayOneShot(clip, volume);
             WalkieTalkie.TransmitOneShotAudio(source, clip, volume);
-            LogVanillaFootstepOnce(
-                $"surface '{surfaces[surfaceIndex].surfaceTag}' clip '{clip.name}' volume {volume:F2} " +
-                $"via '{source.name}' (mixer={source.outputAudioMixerGroup?.name ?? "none"}, " +
-                $"spatial={source.spatialBlend:F1}, max={source.maxDistance:F0}m)");
+            // A15-F12: guard string interpolation so footsteps after the first never allocate.
+            if (!_vanillaFootstepLogged)
+            {
+                LogVanillaFootstepOnce(
+                    $"surface '{surfaces[surfaceIndex].surfaceTag}' clip '{clip.name}' volume {volume:F2} " +
+                    $"via '{source.name}' (mixer={source.outputAudioMixerGroup?.name ?? "none"}, " +
+                    $"spatial={source.spatialBlend:F1}, max={source.maxDistance:F0}m)");
+            }
             return true;
         }
 
         private bool _vanillaFootstepLogged;
 
-        // One line per spawn so the next verdict round says whether the vanilla path ran.
+        // One line per spawn so a log says whether the vanilla path ran.
         private void LogVanillaFootstepOnce(string detail)
         {
             if (_vanillaFootstepLogged)
@@ -2580,22 +2532,23 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         [ClientRpc]
         private void TriggerFlashbangClientRpc(Vector3 position)
         {
-            StartCoroutine(TriggerFlashbangAfterDrop(position));
-        }
-
-        private IEnumerator TriggerFlashbangAfterDrop(Vector3 position)
-        {
-            yield return new WaitForSeconds(0.16f);
-            if (GameNetworkManager.Instance?.localPlayerController == null)
-                yield break;
-
-            StunGrenadeItem.StunExplosion(
-                position,
-                affectAudio: true,
-                flashSeverityMultiplier: 1f,
-                enemyStunTime: 7.5f,
-                flashSeverityDistanceRolloff: 1f);
-            PlayLocalChime(0.72f);
+            StunGrenadeItem grenade = WhistleblowerSoundLibrary.VanillaStunGrenade();
+            if (grenade != null && grenade.stunGrenadeExplosion != null)
+            {
+                GameObject fx = Instantiate(grenade.stunGrenadeExplosion, position, Quaternion.identity);
+                Destroy(fx, 5f);
+            }
+            GameNetworkManager network = GameNetworkManager.Instance;
+            if (network != null && network.localPlayerController != null)
+            {
+                StunGrenadeItem.StunExplosion(
+                    position,
+                    affectAudio: true,
+                    flashSeverityMultiplier: 1f,
+                    enemyStunTime: 7.5f,
+                    flashSeverityDistanceRolloff: 1f);
+            }
+            PlayStunGrenadeClip(pullPin: false);
         }
 
         [ClientRpc]
@@ -2607,35 +2560,43 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         private void PlayCompleteVoice()
         {
             AudioSource source = creatureVoice != null ? creatureVoice : creatureSFX;
-            if (source != null && _completeVoice != null)
+            if (source == null || _completeVoice == null)
             {
-                source.pitch = 1f;
-                source.PlayOneShot(_completeVoice, 1f);
+                if (LogGate.Once("Contracted.Whistleblower.completeVoiceMissing"))
+                    ContractsBootstrap.Log?.LogWarning(
+                        "[MoonContracts] Whistleblower complete voice has no clip or emitter; his death plays no voice.");
                 return;
             }
 
-            PlayLocalChime(1.25f);
+            source.pitch = 1f;
+            source.PlayOneShot(_completeVoice, 1f);
         }
+
+        private static AudioClip s_cachedCompleteVoice;
 
         private IEnumerator LoadCompleteVoice()
         {
-            string path = ResolveCompleteVoicePath();
+            // A15-F12: cache the decoded complete voice clip across Whistleblower spawns.
+            if (s_cachedCompleteVoice != null)
+            {
+                _completeVoice = s_cachedCompleteVoice;
+                yield break;
+            }
+
+            string path = ContractAudioLoader.ResolveContractAudioPath("Whistleblower", "Whistleblower complete.wav");
             if (string.IsNullOrWhiteSpace(path))
                 yield break;
 
-            using (UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, AudioType.WAV))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
+            yield return ContractAudioLoader.LoadClipCoroutine(
+                path,
+                clip =>
                 {
-                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Failed loading Whistleblower voice '{path}': {request.error}");
-                    yield break;
-                }
-
-                _completeVoice = DownloadHandlerAudioClip.GetContent(request);
-                if (_completeVoice != null)
-                    _completeVoice.name = "Whistleblower complete";
-            }
+                    s_cachedCompleteVoice = clip;
+                    _completeVoice = clip;
+                },
+                err => ContractsBootstrap.Log?.LogWarning($"[MoonContracts] Failed loading Whistleblower voice '{path}': {err}"),
+                clipName: "Whistleblower complete",
+                overrideType: AudioType.WAV);
         }
 
         private static int ResolveHealthForCurrentRisk()
@@ -2662,20 +2623,20 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 case LastStandState:
                 case NeutralizedState:
                     return WhistleblowerAnimationMode.LastStand;
-                // #963 S14 U1: clients derive the custody pose from the replicated state index,
-                // like every other pose here. Decision 6: v1 is the existing Walk and NervousIdle
-                // clips, no bound-hands clip and no bundle rebuild.
+                // Clients derive the custody pose from the replicated state index,
+                // like every other pose here. It uses the existing Walk and Idle clips,
+                // no bound-hands clip and no bundle rebuild.
                 //
-                // #874 F02: the walk TO an escort takes the same mode as the walk WITH one. It is
+                // The walk TO an escort takes the same mode as the walk WITH one. It is
                 // the same man doing the same thing - a frightened civilian walking, and standing
-                // in the nervous idle when he stops - and it needs no clip, no bundle rebuild and
+                // in the idle when he stops - and it needs no clip, no bundle rebuild and
                 // no new mode of its own.
                 case CustodyState:
                 case RallyState:
                     return WhistleblowerAnimationMode.Custody;
-                // #1158: no cower clip exists, so the cower takes Hiding - stopped, that mode IS
-                // the nervous idle - rather than Cornered, whose moving branch is the boxing
-                // shuffle a man who is not fighting must never mime.
+                // No cower clip exists, so the cower takes Hiding - stopped, that mode IS
+                // the idle - rather than Cornered, whose bursts hold the fighting guard a man who
+                // is not fighting must never take.
                 case CoweringState:
                     return WhistleblowerAnimationMode.Hiding;
                 default:
@@ -2684,19 +2645,19 @@ namespace Y4NGZCompany.Contracts.Whistleblower
         }
 
         /// <summary>
-        /// #963 S14 U1: who can see him, for the scan node, the contract card and discovery.
-        /// It used to be <see cref="IsLivingInteriorPlayer"/>, which requires the player to be
-        /// inside the facility whatever world the witness is in. Once a Blacksite escort marches
-        /// him out of the front door nobody could observe him any more, so IsObservedRecently went
-        /// false and the card flipped from "Neutralize the witness" back to "Locate the witness"
-        /// at the exact moment the crew could watch him being walked to the dropship. The test is
-        /// now same-world, which is identical to the old one for every witness who never leaves
+        /// Who can see him, for the contract card, the camera marker and discovery.
+        /// The test is same-world rather than <see cref="IsLivingInteriorPlayer"/>, which
+        /// requires the player to be inside the facility whatever world the witness is in:
+        /// once a Blacksite escort marches him out of the front door nobody could observe him,
+        /// so IsObservedRecently would go false and the card would flip from "Neutralize the
+        /// witness" back to "Locate the witness" at the exact moment the crew could watch him
+        /// being walked to the dropship. The two tests agree for every witness who never leaves
         /// the facility, i.e. for every round without custody. The combat and punch paths keep
         /// IsLivingInteriorPlayer: he only ever boxes indoors.
         ///
-        /// #1159: the debug mob-ignore is consulted in this one predicate rather than at
+        /// The debug mob-ignore is consulted in this one predicate rather than at
         /// each of its callers - every observation passes through it, so a player the host
-        /// has switched off is invisible to the scan node, the card and discovery alike.
+        /// has switched off is invisible to the card, the camera marker and discovery alike.
         /// </summary>
         private bool ObservingPlayerIsEligible(PlayerControllerB player)
         {
@@ -2704,7 +2665,7 @@ namespace Y4NGZCompany.Contracts.Whistleblower
                 && player.isPlayerControlled
                 && !player.isPlayerDead
                 && player.isInsideFactory == IsInsideFacility
-                && !MobIgnoreBridge.IsIgnored(player.actualClientId);
+                && !MobIgnoreBridge.IsIgnored(player);
         }
 
         private static bool IsLivingInteriorPlayer(PlayerControllerB player)
@@ -2755,69 +2716,9 @@ namespace Y4NGZCompany.Contracts.Whistleblower
             return true;
         }
 
-        private static string ResolveCompleteVoicePath()
-        {
-            const string fileName = "Whistleblower complete.wav";
-            string assemblyDir = Path.GetDirectoryName(typeof(ContractsBootstrap).Assembly.Location) ?? string.Empty;
-            string[] candidates =
-            {
-                Path.Combine(assemblyDir, "ContractAudio", "Whistleblower", fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", "ContractAudio", "Whistleblower", fileName),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZUpgrades", "ContractAudio", "Whistleblower", fileName),
-                Path.Combine(Paths.PluginPath, "ContractAudio", "Whistleblower", fileName),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ContractAudio", "Whistleblower", fileName),
-            };
-
-            foreach (string candidate in candidates)
-            {
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-
-            return null;
-        }
-
-        private void PlayLocalChime(float pitch)
-        {
-            AudioSource source = creatureSFX != null ? creatureSFX : creatureVoice;
-            if (source == null)
-                return;
-
-            AudioClip clip = GetChimeClip();
-            if (clip == null)
-                return;
-
-            source.pitch = Mathf.Clamp(pitch, 0.65f, 1.55f);
-            source.PlayOneShot(clip, ChimeVolume * SfxSourceGainCompensation);
-        }
-
         private static string FormatVector(Vector3 value)
         {
             return $"{value.x:0.0},{value.y:0.0},{value.z:0.0}";
-        }
-
-        private static AudioClip _chimeClip;
-        private static AudioClip GetChimeClip()
-        {
-            if (_chimeClip != null)
-                return _chimeClip;
-
-            const int sampleRate = 22050;
-            const float duration = 0.24f;
-            int samples = Mathf.CeilToInt(sampleRate * duration);
-            float[] data = new float[samples];
-            for (int i = 0; i < samples; i++)
-            {
-                float t = i / (float)sampleRate;
-                float envelope = Mathf.Clamp01(1f - i / (float)samples);
-                float toneA = Mathf.Sin(2f * Mathf.PI * 660f * t);
-                float toneB = Mathf.Sin(2f * Mathf.PI * 990f * t) * 0.45f;
-                data[i] = (toneA + toneB) * envelope * 0.28f;
-            }
-
-            _chimeClip = AudioClip.Create("LGU Whistleblower Chime", samples, 1, sampleRate, false);
-            _chimeClip.SetData(data, 0);
-            return _chimeClip;
         }
     }
 }

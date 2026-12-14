@@ -11,7 +11,24 @@ namespace Y4NGZCompany.Contracts._Shared
         private Image _source;
         private bool _loggedSource;
         private Color _normalTint;
-        private float _fallbackWidth = 6f;
+        // The rounded-ring fallback's stroke in rect units, rescaled from px at 1080.
+        private float _strokeUnits = 6f;
+        private bool _styleHidden;
+
+        /// <summary>
+        /// #1684. The card style draws no frame: every mesh path emits nothing, so neither the frame nor its glow
+        /// shows. `enabled` stays with the theme ledgers.
+        /// </summary>
+        internal bool StyleHidden
+        {
+            get => _styleHidden;
+            set
+            {
+                if (_styleHidden == value) return;
+                _styleHidden = value;
+                SetVerticesDirty();
+            }
+        }
 
         internal static ContractHudFrame Create(Transform parent, string name)
         {
@@ -25,11 +42,15 @@ namespace Y4NGZCompany.Contracts._Shared
             frame.raycastTarget = false;
             frame.type = Type.Sliced;
             frame.fillCenter = false;
-            frame._normalTint = ContractUiTheme.HudFrame;
+            frame._normalTint = RestingTint;
             frame.color = frame._normalTint;
             frame.RefreshSource();
             return frame;
         }
+
+        // The card's frame role (ContractUiTheme.HudFrame): under Vanilla the card ink, the clock frame lending only its
+        // sprite and geometry; under Hairline still ClockFrame.color, as before #1523 W7-F.
+        private static Color RestingTint => ContractUiTheme.Role(ContractUiTheme.CardLook.FrameRole);
 
         private void LateUpdate() => RefreshSource();
 
@@ -52,16 +73,16 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private void RefreshSource()
         {
+            var tint = RestingTint;
+            // Preserve manager-owned warning pulses/result colors.
+            if (color == _normalTint && color != tint) color = tint;
+            _normalTint = tint;
             var source = ContractUiTheme.ClockFrame;
             if (_source != source)
             {
                 _source = source;
                 _loggedSource = false;
             }
-            var tint = ContractUiTheme.HudFrame;
-            // Preserve manager-owned warning pulses/result colors.
-            if (color == _normalTint && color != tint) color = tint;
-            _normalTint = tint;
             float targetUnits = ScreenUnits(rectTransform, canvas);
             if (_source == null)
             {
@@ -69,10 +90,10 @@ namespace Y4NGZCompany.Contracts._Shared
                 if (material != defaultMaterial) material = null;
                 if (targetUnits <= .001f) return;
                 // Only used when a mod removes the native clock frame. At 1080p use 4.5px.
-                float width = 4.5f * Screen.height / 1080f / Mathf.Max(.001f, targetUnits);
-                if (Mathf.Abs(width - _fallbackWidth) > .01f)
+                float width = ContractHudSkinPolicy.ClockFallbackStrokePx * Screen.height / 1080f / Mathf.Max(.001f, targetUnits);
+                if (Mathf.Abs(width - _strokeUnits) > .01f)
                 {
-                    _fallbackWidth = width;
+                    _strokeUnits = width;
                     SetVerticesDirty();
                 }
                 return;
@@ -112,23 +133,35 @@ namespace Y4NGZCompany.Contracts._Shared
 
         public override void OnPopulateMesh(VertexHelper vh)
         {
-            if (sprite != null) { base.OnPopulateMesh(vh); return; }
-            // Transparent rounded ring fallback. No filled panel if the clock is unavailable.
             vh.Clear();
+            if (_styleHidden) return;
+            if (sprite != null) { base.OnPopulateMesh(vh); return; }
             Rect outer = rectTransform.rect;
-            float width = Mathf.Min(_fallbackWidth, Mathf.Min(outer.width, outer.height) * .25f);
-            float radius = width * 1.5f;
+            // Transparent rounded ring fallback. No filled panel if the clock is unavailable.
+            float width = Mathf.Min(_strokeUnits, Mathf.Min(outer.width, outer.height) * .25f);
+            AddRing(vh, outer, width, width * ContractHudSkinPolicy.ClockFallbackRadiusFactor);
+        }
+
+        // A ring whose outer edge is the rect. A radius under the stroke leaves the inner corner square.
+        private void AddRing(VertexHelper vh, Rect outer, float width, float radius)
+        {
+            float innerInset = Mathf.Max(radius, width);
+            float innerRadius = Mathf.Max(0f, radius - width);
             const int steps = 6;
             for (int corner = 0; corner < 4; corner++)
             {
-                var center = new Vector2(corner == 0 || corner == 3 ? outer.xMax - radius : outer.xMin + radius,
-                    corner < 2 ? outer.yMax - radius : outer.yMin + radius);
+                bool right = corner == 0 || corner == 3;
+                bool top = corner < 2;
+                var center = new Vector2(right ? outer.xMax - radius : outer.xMin + radius,
+                    top ? outer.yMax - radius : outer.yMin + radius);
+                var innerCenter = new Vector2(right ? outer.xMax - innerInset : outer.xMin + innerInset,
+                    top ? outer.yMax - innerInset : outer.yMin + innerInset);
                 for (int step = 0; step <= steps; step++)
                 {
                     float angle = (corner * 90f + step * 90f / steps) * Mathf.Deg2Rad;
                     var direction = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
                     vh.AddVert(center + direction * radius, color, Vector2.zero);
-                    vh.AddVert(center + direction * Mathf.Max(0f, radius - width), color, Vector2.zero);
+                    vh.AddVert(innerCenter + direction * innerRadius, color, Vector2.zero);
                 }
             }
             int count = vh.currentVertCount;

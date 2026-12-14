@@ -13,6 +13,22 @@ namespace Y4NGZCompany.Contracts._Shared
     }
 
     /// <summary>
+    /// #1684. The one step sound an observe of the card's rows plays. The shared closing row
+    /// (<see cref="MoonContractObjective.ReturnObjectiveKey"/>, "Return to orbit") is never a step: completing it
+    /// plays nothing, and the final step is the last other row to complete.
+    /// </summary>
+    internal enum ContractHudStepCue
+    {
+        None = 0,
+        /// <summary>A step completed while another step is still open.</summary>
+        Intermediate = 1,
+        /// <summary>A step completed and every row but the closing row is now complete.</summary>
+        Final = 2,
+        /// <summary>A row turned failed, or arrived failed; wins over any completion in the same observe.</summary>
+        Failed = 3
+    }
+
+    /// <summary>
     /// #1196. Pure row-feedback policy: which cue a row plays and how each cue moves over time.
     /// Free of Unity and Netcode types so ContractHudPresentationRegression links it directly;
     /// ContractHudRowCueRenderer turns these numbers into TMP vertex edits.
@@ -131,6 +147,23 @@ namespace Y4NGZCompany.Contracts._Shared
             return age <= duration * .5f ? previousStart : now - (duration - age);
         }
 
+        /// <summary>#1684. The shared closing row every contract ends on (MoonContractState.GetObjectives).</summary>
+        internal static bool IsReturnRow(in MoonContractObjective row)
+            => string.Equals(row.Key, MoonContractObjective.ReturnObjectiveKey, StringComparison.Ordinal);
+
+        /// <summary>
+        /// #1684. The step sound of one observe: a failure wins over a completion, and a completion is the final step
+        /// when every row but the closing row is complete after it. However many steps completed together, it is one cue.
+        /// </summary>
+        internal static ContractHudStepCue StepCue(bool failed, bool stepCompleted, bool stepsAllComplete)
+        {
+            if (failed)
+                return ContractHudStepCue.Failed;
+            if (!stepCompleted)
+                return ContractHudStepCue.None;
+            return stepsAllComplete ? ContractHudStepCue.Final : ContractHudStepCue.Intermediate;
+        }
+
         /// <summary>The character ContractHudObjectivePresentation.Escape shows in place of <paramref name="c"/>.</summary>
         internal static char EscapedChar(char c) => c == '<' ? '\u2039' : c == '>' ? '\u203a' : c;
 
@@ -182,9 +215,12 @@ namespace Y4NGZCompany.Contracts._Shared
 
         /// <summary>Unscaled time until which some event cue may still draw.</summary>
         internal float ActiveUntil { get; private set; } = Never;
-        /// <summary>True only on the poll that first observes a row becoming complete, never
-        /// on a seed, repeated poll or glow frame.</summary>
-        internal bool CompletedThisObserve { get; private set; }
+        /// <summary>#1684. The step sound this observe plays (<see cref="ContractHudRowFeedback.StepCue"/>). Not None
+        /// only on the poll that starts a step's Complete cue or any row's Fail cue (a row turning failed, or a new row
+        /// that arrives failed), never on a seed, repeated poll or glow frame.</summary>
+        internal ContractHudStepCue StepCueThisObserve { get; private set; }
+        private bool _stepCompleted;
+        private bool _stepFailed;
 
         /// <summary>
         /// Records a snapshot. A seed pass (the card's reveal, a late join) records without cueing. A
@@ -194,7 +230,10 @@ namespace Y4NGZCompany.Contracts._Shared
         /// </summary>
         internal void Observe(IReadOnlyList<MoonContractObjective> rows, float now, bool seedOnly)
         {
-            CompletedThisObserve = false;
+            _stepCompleted = false;
+            _stepFailed = false;
+            // #1684: whether every row but the closing row is complete after this observe (final vs intermediate).
+            bool stepsAllComplete = true;
             for (int i = 0; i < _rows.Count; i++)
             {
                 ContractHudRowState state = _rows[i];
@@ -206,6 +245,7 @@ namespace Y4NGZCompany.Contracts._Shared
             for (int i = 0; i < count; i++)
             {
                 MoonContractObjective current = rows[i];
+                stepsAllComplete &= current.IsComplete || ContractHudRowFeedback.IsReturnRow(current);
                 int index = IndexOf(current.SignatureKey);
                 if (index < 0)
                 {
@@ -245,6 +285,8 @@ namespace Y4NGZCompany.Contracts._Shared
                 _rows.RemoveAt(i);
                 Revision++;
             }
+
+            StepCueThisObserve = ContractHudRowFeedback.StepCue(_stepFailed, _stepCompleted, stepsAllComplete);
         }
 
         /// <summary>Starts only the accent sweep for an already-seeded side row after its first reveal
@@ -286,7 +328,9 @@ namespace Y4NGZCompany.Contracts._Shared
         internal void Clear()
         {
             _rows.Clear();
-            CompletedThisObserve = false;
+            StepCueThisObserve = ContractHudStepCue.None;
+            _stepCompleted = false;
+            _stepFailed = false;
             ActiveUntil = Never;
             Revision++;
         }
@@ -311,8 +355,11 @@ namespace Y4NGZCompany.Contracts._Shared
 
         private void Start(ref ContractHudRowState row, ContractHudRowCue cue, float now)
         {
+            // #1684: completing the closing row is never a step, so it alone plays no step sound.
             if (cue == ContractHudRowCue.Complete)
-                CompletedThisObserve = true;
+                _stepCompleted |= !ContractHudRowFeedback.IsReturnRow(row.Last);
+            else if (cue == ContractHudRowCue.Fail)
+                _stepFailed = true;
             row.Cue = cue;
             if (cue == ContractHudRowCue.Progress)
                 row.SweepAt = now;
@@ -338,8 +385,8 @@ namespace Y4NGZCompany.Contracts._Shared
 
     /// <summary>
     /// #1196 cue C, the shared word-pulse primitive. One unscaled phase clock for every consumer,
-    /// so the card's key word and anything blinking in step with it (the #1197 pity-timer outline)
-    /// agree without talking to each other. External requests pulse the key word of the card row
+    /// so the card's key word and anything blinking in step with it agree without talking to each
+    /// other. External requests pulse the key word of the card row
     /// whose <see cref="MoonContractObjective.SignatureKey"/> matches for as long as they last.
     /// Presentation only: nothing here is networked, and the HUD clears it on every hide.
     /// </summary>
@@ -366,9 +413,6 @@ namespace Y4NGZCompany.Contracts._Shared
             phase -= Math.Floor(phase);
             return (float)(.5 - .5 * Math.Cos(2.0 * Math.PI * phase));
         }
-
-        /// <summary>Level(t) &gt;= 0.5f. The #1197 outline toggles on this so it blinks in step with the word.</summary>
-        internal static bool IsLit(float unscaledTime) => Level(unscaledTime) >= .5f;
 
         /// <summary>
         /// Pulses the key word of the row with this key until the given unscaled time. A repeat replaces

@@ -1,10 +1,11 @@
 using System.Collections.Generic;
-using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.Rendering;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Facility.Interior;
+using Y4NGZCompany.Contracts._Shared;
+using Y4NGZCompany.Experience.Scan;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Contracts.PestControl
 {
@@ -24,7 +25,7 @@ namespace Y4NGZCompany.Contracts.PestControl
         internal const string RootName = "Y4NGZ_PestControlTrapPreview";
         internal const string NetworkedRootName = "PestControlTrapAssembly";
 
-        // --- geometry constants (Phase 5: config) --------------------------------
+        // --- geometry constants --------------------------------------------------
         private const float PlatformThickness = 0.10f;
         private const float PostSection = 0.15f;
         private const float PulleySection = 0.22f;
@@ -42,8 +43,7 @@ namespace Y4NGZCompany.Contracts.PestControl
 
         // --- adaptive cage sizing ------------------------------------------------
         // The ceiling budget, spent top down: a margin, then the lift rig, then the cage, then
-        // the walk-under gap. The rig term is what the earlier "split the headroom in half"
-        // version had no concept of, and it is not optional -- a winch head is a real object.
+        // the walk-under gap. The rig term is not optional -- a winch head is a real object.
         // Without it a 4.5 m room put the cage top at 4.25 and the post top at 4.35, so the
         // 0.30 m head modelled in authoring/pestcontrol/PestControlTrap.blend hung 0.17 m
         // through the ceiling and its drum sat BELOW the cage's own rope eye, which is
@@ -84,20 +84,6 @@ namespace Y4NGZCompany.Contracts.PestControl
         internal const float RequiredCeilingMeters =
             CeilingMargin + RigHeadroomMeters + MinCageHeight + MinWalkUnderMeters;
 
-        /// <summary>
-        /// Preferred clearance between the cage edge and the lever, giving the operator room to
-        /// stand back from the corral. On the 6 m footprint the probe usually picks this puts the
-        /// lever 5.75 m from centre, which in a corridor is through the wall — so
-        /// <see cref="PestControlTrapAssembler.TryResolveLeverPose"/> treats it as the first rung
-        /// of a ladder and walks inward to <see cref="LeverMinimumOutsetMeters"/>.
-        /// </summary>
-        internal const float LeverOutsetMeters = 2.75f;
-
-        /// <summary>
-        /// Tightest the lever may sit to the cage edge: half the lever reservation (0.75 m) plus a
-        /// little, so the interaction envelope still clears the corral it opens.
-        /// </summary>
-        internal const float LeverMinimumOutsetMeters = 0.85f;
         internal const float LeverReservationSideMeters = 1.50f;
         internal const float LeverReservationHeightMeters = 2.10f;
 
@@ -117,10 +103,7 @@ namespace Y4NGZCompany.Contracts.PestControl
         /// <summary>Height of the arm's pivot above the lever's floor plate.</summary>
         private const float LeverAxleHeight = 0.95f;
 
-        /// <summary>How far in front of the handle the operator is planted for the throw.</summary>
-        private const float LeverStandOffsetMeters = 0.85f;
         private const int InteractLayer = 9;
-        private const int ScanNodeLayer = 22;
 
         private static readonly Color PlatformColor = new Color(0.26f, 0.25f, 0.23f, 1f);
         private static readonly Color PostColor = new Color(0.40f, 0.38f, 0.35f, 1f);
@@ -171,26 +154,36 @@ namespace Y4NGZCompany.Contracts.PestControl
             Current = null;
         }
 
-        /// <summary>Collider-free local preview, tracked in <see cref="Current"/>. Used when there is no networked trap.</summary>
+        /// <summary>
+        /// Collider-free local preview, tracked in <see cref="Current"/>. Used when there is no networked trap.
+        /// The lever stands at the placement's validated pose; a placement without one gets no lever at all.
+        /// </summary>
         internal static PestControlTrapPreview BuildLocalPreview(PestControlTrapPlacement placement)
         {
             Clear();
             if (placement == null || !placement.HasResult)
                 return null;
 
-            Current = Build(
+            Current = Assemble(
                 null,
                 RootName,
                 placement.Center,
                 placement.Yaw,
                 placement.FootprintMeters,
                 placement.CeilingClearanceMeters,
-                interactive: false);
+                interactive: false,
+                withLever: placement.LeverValidated,
+                leverPosition: placement.LeverPosition,
+                leverYaw: placement.LeverRotation.eulerAngles.y);
             return Current;
         }
 
         /// <summary>
-        /// Assembles the trap under <paramref name="parent"/> (or at the scene root when null).
+        /// Assembles the trap under <paramref name="parent"/> (or at the scene root when null), with
+        /// its lever at exactly the world pose <paramref name="leverPosition"/> /
+        /// <paramref name="leverYaw"/> (degrees). The assembler never solves a lever pose: the
+        /// networked trap passes the host's replicated one, so every peer's lever stands where the
+        /// host validated it.
         /// </summary>
         internal static PestControlTrapPreview Build(
             Transform parent,
@@ -199,7 +192,34 @@ namespace Y4NGZCompany.Contracts.PestControl
             float yaw,
             float footprintMeters,
             float ceilingClearanceMeters,
-            bool interactive)
+            bool interactive,
+            Vector3 leverPosition,
+            float leverYaw)
+        {
+            return Assemble(
+                parent,
+                rootName,
+                center,
+                yaw,
+                footprintMeters,
+                ceilingClearanceMeters,
+                interactive,
+                withLever: true,
+                leverPosition: leverPosition,
+                leverYaw: leverYaw);
+        }
+
+        private static PestControlTrapPreview Assemble(
+            Transform parent,
+            string rootName,
+            Vector3 center,
+            float yaw,
+            float footprintMeters,
+            float ceilingClearanceMeters,
+            bool interactive,
+            bool withLever,
+            Vector3 leverPosition,
+            float leverYaw)
         {
             DeriveCageMetrics(ceilingClearanceMeters, out float panelHeight, out float restBottom, out float postHeight);
             float side = Mathf.Clamp(
@@ -223,6 +243,9 @@ namespace Y4NGZCompany.Contracts.PestControl
                 postHeight,
                 ceilingClearanceMeters,
                 interactive,
+                withLever,
+                leverPosition,
+                leverYaw,
                 out PestControlTrapPreview authoredPreview))
                 return authoredPreview;
 
@@ -299,7 +322,10 @@ namespace Y4NGZCompany.Contracts.PestControl
                 ropes[i] = line;
             }
 
-            BuildLever(root.transform, center, yaw, side, interactive, out Vector3 leverPosition, out bool leverValidated, out InteractTrigger trigger, out Transform leverArm);
+            InteractTrigger trigger = null;
+            Transform leverArm = null;
+            if (withLever)
+                BuildLever(root.transform, leverPosition, leverYaw, interactive, out trigger, out leverArm);
 
             PestControlTrapPreview preview = root.AddComponent<PestControlTrapPreview>();
             preview.Initialize(fence.transform, ropes, ropeAnchors, sealColliders, sealObstacles, trigger, restBottom, leverArm);
@@ -307,8 +333,8 @@ namespace Y4NGZCompany.Contracts.PestControl
             preview.CageHeightMeters = panelHeight;
             preview.RestBottomMeters = restBottom;
             preview.PanelsPerSide = panelsPerSide;
-            preview.LeverPosition = leverPosition;
-            preview.LeverValidated = leverValidated;
+            if (withLever)
+                preview.LeverPosition = leverPosition;
             return preview;
         }
 
@@ -405,78 +431,28 @@ namespace Y4NGZCompany.Contracts.PestControl
         }
 
         /// <summary>
-        /// Lever sits outside the footprint on the side facing the nearest interior entrance, so
-        /// players approach it before walking into the corral. Slides along that edge when the
-        /// first spot has no floor under it.
+        /// Places the lever at the world pose it is given and solves nothing. The host chose that
+        /// pose (<see cref="PestControlCageSite.TrySelectLeverYaw"/> turned the cage so the lever
+        /// side faces the nearest entrance with a reachable operator stand, inside the cage's room)
+        /// and the networked trap replicates it, so every peer's lever stands on the slot the host
+        /// validated rather than on one a local solve picked against a different set of colliders.
         /// </summary>
         private static void BuildLever(
             Transform root,
-            Vector3 center,
-            float yaw,
-            float side,
+            Vector3 leverPosition,
+            float leverYaw,
             bool interactive,
-            out Vector3 leverPosition,
-            out bool leverValidated,
             out InteractTrigger trigger,
             out Transform leverArm)
         {
             trigger = null;
             leverArm = null;
-            List<Vector3> entrances = InteriorAnchorService.GetInteriorEntrancePositions();
-            Vector3 entrance = InteriorAnchorService.GetNearestEntrancePoint(entrances, center);
-            Quaternion rotation = Quaternion.Euler(0f, yaw, 0f);
-            Vector3 right = rotation * Vector3.right;
-            Vector3 forward = rotation * Vector3.forward;
-
-            Vector3 toEntrance = entrance - center;
-            toEntrance.y = 0f;
-            if (toEntrance.sqrMagnitude < 1e-4f)
-                toEntrance = forward;
-
-            Vector3 outward = forward;
-            Vector3 tangent = right;
-            float bestDot = float.MinValue;
-            Vector3[] axes = { forward, -forward, right, -right };
-            Vector3[] tangents = { right, right, forward, forward };
-            for (int i = 0; i < axes.Length; i++)
-            {
-                float dot = Vector3.Dot(axes[i], toEntrance);
-                if (dot <= bestDot)
-                    continue;
-
-                bestDot = dot;
-                outward = axes[i];
-                tangent = tangents[i];
-            }
-
-            float outset = side * 0.5f + LeverOutsetMeters;
-            float[] slides = { 0f, 1.0f, -1.0f, 2.0f, -2.0f };
-            Vector3 chosen = center + outward * outset;
-            leverValidated = false;
-            StartOfRound start = StartOfRound.Instance;
-            int mask = start != null ? start.collidersAndRoomMaskAndDefault : ~0;
-
-            for (int i = 0; i < slides.Length; i++)
-            {
-                Vector3 candidate = center + outward * outset + tangent * slides[i];
-                if (!Physics.Raycast(candidate + Vector3.up * 2.5f, Vector3.down, out RaycastHit hit, 6f, mask, QueryTriggerInteraction.Ignore))
-                    continue;
-
-                chosen = hit.point;
-                leverValidated = true;
-                break;
-            }
-
-            if (!leverValidated)
-                chosen = new Vector3(chosen.x, center.y, chosen.z);
-
-            leverPosition = chosen;
 
             var lever = new GameObject("Lever");
             lever.transform.SetParent(root, true);
             // Faces outward so the operator stands on local +Z, the side the arm throws toward.
-            // See TryResolveLeverPose — the authored path derives the same pose.
-            lever.transform.SetPositionAndRotation(chosen, Quaternion.LookRotation(outward, Vector3.up));
+            // The authored path places its lever at the same given pose.
+            lever.transform.SetPositionAndRotation(leverPosition, Quaternion.Euler(0f, leverYaw, 0f));
 
             CreateBox(lever.transform, "LeverBase", new Vector3(0f, 0.10f, 0f),
                 Quaternion.identity, new Vector3(0.36f, 0.20f, 0.36f), PostColor);
@@ -515,56 +491,26 @@ namespace Y4NGZCompany.Contracts.PestControl
             collider.isTrigger = true;
 
             var trigger = triggerObject.AddComponent<InteractTrigger>();
-            trigger.interactable = true;
-            trigger.oneHandedItemAllowed = true;
+            InteractTriggerSetup.ConfigureCommonTrigger(trigger, holdInteraction: false, InteractTriggerSetup.VanillaHoldSeconds);
             trigger.twoHandedItemAllowed = false;
-            trigger.holdInteraction = false;
-            trigger.interactCooldown = true;
             trigger.cooldownTime = 0.6f;
-            trigger.hoverTip = "Release trap : [LMB]";
+            InteractPrompt.Set(trigger, "Release trap");
             trigger.disabledHoverTip = "[ Rearming... ]";
-            trigger.disableTriggerMesh = true;
-            trigger.onInteract = new InteractEvent();
-            trigger.onInteractEarly = new InteractEvent();
-            trigger.onInteractEarlyOtherClients = new InteractEvent();
-            trigger.onStopInteract = new InteractEvent();
-            trigger.onCancelAnimation = new InteractEvent();
-            trigger.holdingInteractEvent = new InteractEventFloat();
 
             // Deliberately NOT trigger.specialCharacterAnimation. That path is the natural way to
             // freeze a player, but it opens with InteractTrigger.UpdateUsedByPlayerServerRpc, and
-            // this trigger is added to the trap AFTER NetworkObject.Spawn — so it is absent from
-            // the NetworkObject's cached ChildNetworkBehaviours and NGO would resolve its
-            // behaviour index to 0, misrouting the RPC onto PestControlTrapController. The hold is
-            // driven from PestControlLeverPlayerAnimation instead, through PlayerControllerB's own
+            // this trigger is added to the trap during PestControlTrapController.OnNetworkSpawn
+            // (the host assembles inside Spawn). NGO caches the NetworkObject's child
+            // NetworkBehaviour list before it calls any OnNetworkSpawn, on host and client, so the
+            // trigger is absent from that cached list and NGO would resolve its behaviour index to
+            // 0, misrouting the RPC onto PestControlTrapController. The hold is driven from
+            // PestControlLeverPlayerAnimation instead, through PlayerControllerB's own
             // registered RPCs.
             //
             // playerPositionNode carries no meaning to vanilla on the plain path; we set it purely
             // as the anchor the hold reads back.
             trigger.playerPositionNode = BuildLeverStandNode(lever);
-            ApplyLeverHoverIcon(trigger);
             return trigger;
-        }
-
-        /// <summary>
-        /// #756. Gives the lever trigger the vanilla hand icon. A trigger with no <c>hoverIcon</c>
-        /// draws Unity's default white texture above the tip, which is the blank square that used
-        /// to hang over the lever. The icon is copied from the local player the way every other
-        /// code-built trigger in this mod does it; when the player is not up yet (a trap assembled
-        /// before the round is live) the preview re-applies it on its next tip refresh.
-        /// </summary>
-        internal static void ApplyLeverHoverIcon(InteractTrigger trigger)
-        {
-            if (trigger == null || trigger.hoverIcon != null)
-                return;
-
-            PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController
-                                       ?? StartOfRound.Instance?.localPlayerController;
-            if (player?.grabItemIcon == null)
-                return;
-
-            trigger.hoverIcon = player.grabItemIcon;
-            trigger.disabledHoverIcon = player.grabItemIcon;
         }
 
         /// <summary>
@@ -575,7 +521,7 @@ namespace Y4NGZCompany.Contracts.PestControl
         {
             var node = new GameObject("LeverStandNode");
             node.transform.SetParent(lever, false);
-            node.transform.localPosition = new Vector3(0f, 0f, LeverStandOffsetMeters);
+            node.transform.localPosition = new Vector3(0f, 0f, PestControlCageSite.LeverStandOffsetMeters);
             node.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
             return node.transform;
         }
@@ -585,19 +531,13 @@ namespace Y4NGZCompany.Contracts.PestControl
             var scanObject = new GameObject("PestTrapLeverScanNode");
             scanObject.transform.SetParent(lever, false);
             scanObject.transform.localPosition = new Vector3(0f, 1.1f, 0f);
-            scanObject.layer = ScanNodeLayer;
 
             var collider = scanObject.AddComponent<SphereCollider>();
             collider.radius = 0.7f;
             collider.isTrigger = true;
 
             var scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = "TRAP RELEASE";
-            scanNode.subText = "pest control corral";
-            scanNode.maxRange = 24;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 0;
+            ScanNodePolicy.Apply(scanNode, ScanNodeRole.Objective, ScanNodePolicy.PointOfInterest, "TRAP RELEASE", "pest control corral");
         }
 
         private static Transform CreateBox(Transform parent, string boxName, Vector3 localPosition, Quaternion localRotation, Vector3 scale, Color color)
@@ -694,9 +634,10 @@ namespace Y4NGZCompany.Contracts.PestControl
             {
                 obj.tag = tag;
             }
-            catch
+            catch (UnityException e)
             {
-                ContractsBootstrap.Log?.LogWarning($"[MoonContracts.PestControl] Tag '{tag}' was not available for the trap lever.");
+                if (LogGate.Once("Contracted.PestControl.leverTag." + tag))
+                    ContractsBootstrap.Log?.LogWarning($"[MoonContracts.PestControl] Tag '{tag}' is not defined, so the trap lever keeps its default tag and may not take interaction: {e.Message}; check that the tag exists in the game's tag manager.");
             }
         }
     }

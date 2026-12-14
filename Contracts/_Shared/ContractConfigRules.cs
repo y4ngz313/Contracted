@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using System.Text;
 
 namespace Y4NGZCompany.Contracts._Shared
@@ -9,18 +8,10 @@ namespace Y4NGZCompany.Contracts._Shared
     public static class ContractConfigRules
     {
         internal const string DefaultContractWeights =
-            "None=2,Whistleblower=1,BlackoutAudit=1,ShadowRaid=1,ContainmentBreach=1,Survey=1,Defuse=1,Payload=1,PestControl=1,WasteDisposal=1," +
-            // #803: the LGU-backed directives roll at the same base weight; the LGU capability
+            "None=2,Whistleblower=1,BlackoutAudit=1,ShadowRaid=1,ContainmentBreach=1,Survey=1,Payload=1,PestControl=1,WasteDisposal=1," +
+            // The LGU-backed directives roll at the same base weight; the LGU capability
             // gate, not the weight, is what keeps them out of the pool without that mod.
             "LguDataRetrieval=1,LguExtermination=1,LguExtraction=1,LguExorcism=1,LguDefusal=1";
-        internal const string DefaultRewardPenaltyPercentByTier = "D=15,C=15,B=20,A=25,S=30";
-        internal const string DefaultBlackoutBreakerCountByTier = "D=1,C=1,B=2,A=3,S=3";
-        internal const string DefaultBlackoutAmbientFlickerIntervalSecondsByTier = "D=30,C=30,B=45,A=60,S=60";
-        internal const string DefaultSurveyDroneCountByTier = "D=1,C=1,B=2,A=3,S=4";
-        internal const string DefaultShadowRaidDrillDurationSecondsByTier = "D=60,C=60,B=90,A=120,S=180";
-        internal const string DefaultShadowRaidContainerCountByTier = "D=1,C=1,B=2,A=2,S=3";
-        internal const string DefaultContainmentWaveCountByTier = "D=1,C=1,B=2,A=3,S=4";
-        internal const string DefaultContainmentWaveDurationSecondsByTier = "D=45,C=45,B=60,A=75,S=90";
 
         internal static Dictionary<MoonContractType, int> ParseContractWeights(string value)
         {
@@ -62,32 +53,6 @@ namespace Y4NGZCompany.Contracts._Shared
                     continue;
 
                 result[scope] = weights;
-            }
-
-            return result;
-        }
-
-        internal static Dictionary<MoonContractType, List<string>> ParseContractStringLists(string value)
-        {
-            var result = new Dictionary<MoonContractType, List<string>>();
-            foreach (string entry in SplitEntries(value, ';'))
-            {
-                string key;
-                string rawValue;
-                if (!TrySplitPair(entry, out key, out rawValue))
-                    continue;
-                MoonContractType contract;
-                if (!TryParseContract(key, out contract))
-                    continue;
-
-                var values = SplitEntries(rawValue, ',')
-                    .Select(item => item.Trim())
-                    .Where(item => !string.IsNullOrWhiteSpace(item))
-                    .ToList();
-                if (values.Count == 0)
-                    continue;
-
-                result[contract] = values;
             }
 
             return result;
@@ -135,71 +100,6 @@ namespace Y4NGZCompany.Contracts._Shared
             }
 
             return result;
-        }
-
-        internal static Dictionary<char, List<string>> ParseTierStringLists(string value)
-        {
-            var result = new Dictionary<char, List<string>>();
-            foreach (string entry in SplitEntries(value, ';'))
-            {
-                string key;
-                string rawValue;
-                if (!TrySplitPair(entry, out key, out rawValue))
-                    continue;
-                char tier;
-                if (!TryParseTier(key, out tier))
-                    continue;
-
-                var values = SplitEntries(rawValue, ',')
-                    .Select(item => item.Trim())
-                    .Where(item => !string.IsNullOrWhiteSpace(item))
-                    .ToList();
-                if (values.Count == 0)
-                    continue;
-
-                result[tier] = values;
-            }
-
-            return result;
-        }
-
-        internal static int GetTierInt(Dictionary<char, int> values, char tier, int fallback)
-        {
-            tier = NormalizeTier(tier);
-            int value;
-            if (tier != '\0' && values != null && values.TryGetValue(tier, out value))
-                return value;
-            return fallback;
-        }
-
-        internal static float GetTierFloat(Dictionary<char, float> values, char tier, float fallback)
-        {
-            tier = NormalizeTier(tier);
-            float value;
-            if (tier != '\0' && values != null && values.TryGetValue(tier, out value))
-                return value;
-            return fallback;
-        }
-
-        internal static List<string> GetTierStringList(Dictionary<char, List<string>> values, char tier, IEnumerable<string> fallback)
-        {
-            tier = NormalizeTier(tier);
-            List<string> list;
-            if (tier != '\0' && values != null && values.TryGetValue(tier, out list) && list.Count > 0)
-                return list;
-            return fallback == null ? new List<string>() : fallback.Where(item => !string.IsNullOrWhiteSpace(item)).ToList();
-        }
-
-        internal static bool IsNameListed(
-            Dictionary<MoonContractType, List<string>> lists,
-            MoonContractType contract,
-            string name)
-        {
-            List<string> configured;
-            if (lists == null || !lists.TryGetValue(contract, out configured) || configured.Count == 0)
-                return false;
-
-            return configured.Any(entry => NameMatches(name, entry));
         }
 
         internal static bool NameMatches(string actualName, string configuredName)
@@ -278,12 +178,6 @@ namespace Y4NGZCompany.Contracts._Shared
                 case "survey":
                     contract = MoonContractType.Survey;
                     return true;
-                case "defuse":
-                case "deadrop":
-                case "deaddrop":
-                case "deaddropcontract":
-                    contract = MoonContractType.Defuse;
-                    return true;
                 case "wastedisposal":
                 case "incinerator":
                 case "scrapincineration":
@@ -293,11 +187,11 @@ namespace Y4NGZCompany.Contracts._Shared
                 case "pest":
                     contract = MoonContractType.PestControl;
                     return true;
-                // #803: the LGU-backed directives. Each accepts its enum name, its display
+                // The LGU-backed directives. Each accepts its enum name, its display
                 // name, its short name and the bare noun a player is most likely to type.
-                // "defusal" is deliberately the LGU one and "defuse" stays Contracted's own -
-                // the two are mutually exclusive at selection time, but they are separate
-                // config sections and a weight string has to be able to name either.
+                // "defuse" and "dead drop" name no contract: they deliberately do not
+                // resolve to LGU's Defusal, so a stale weight for the removed native Defuse
+                // case is skipped instead of moving onto a different contract.
                 case "lgudataretrieval":
                 case "dataretrieval":
                 case "lgudata":
@@ -321,9 +215,6 @@ namespace Y4NGZCompany.Contracts._Shared
                 case "exorcism":
                     contract = MoonContractType.LguExorcism;
                     return true;
-                // #804: the longer spellings are here so this parser and
-                // MoonContractState.NormalizeContractName accept exactly the same set of words
-                // for the same contract. They disagreed on "defusal" until then.
                 case "lgudefusal":
                 case "defusal":
                 case "defusalcontract":
@@ -332,55 +223,6 @@ namespace Y4NGZCompany.Contracts._Shared
                     return true;
                 default:
                     return Enum.TryParse(value, true, out contract);
-            }
-        }
-
-        /// <summary>
-        /// #804. The save-file and terminal spellings of a contract, resolved to an enum member
-        /// name for <c>Enum.TryParse</c>. It lived in <c>MoonContractState</c>, where nothing
-        /// could hold it to <see cref="TryParseContract"/> - and the two had drifted: "defusal"
-        /// meant Contracted's own Defuse here and Lategame Upgrades' Defusal there. Both tables
-        /// live in this file now, and ContractCatalogRegression asserts they agree.
-        ///
-        /// Unrecognised input is returned trimmed, so a plain enum name still parses.
-        /// </summary>
-        internal static string NormalizeContractName(string contractName)
-        {
-            if (string.IsNullOrWhiteSpace(contractName))
-                return string.Empty;
-
-            string trimmed = contractName.Trim();
-            string key = trimmed
-                .Replace("_", string.Empty)
-                .Replace("-", string.Empty)
-                .Replace(" ", string.Empty)
-                .ToLowerInvariant();
-
-            switch (key)
-            {
-                case "blacksite":
-                case "shippingcontainer":
-                case "shippingcontainercontract":
-                case "shadowraid":
-                    return nameof(MoonContractType.ShadowRaid);
-                // "defuse" and "dead drop" are Contracted's own case; "defusal" and its longer
-                // spellings are LGU's. The two are separate contracts with separate config
-                // sections, so the same word must not reach both.
-                case "deaddrop":
-                case "deaddropcontract":
-                case "defuse":
-                    return nameof(MoonContractType.Defuse);
-                case "defusal":
-                case "defusalcontract":
-                case "bombdefusal":
-                    return nameof(MoonContractType.LguDefusal);
-                case "wastedisposal":
-                case "wastedisposalcontract":
-                case "incinerator":
-                case "scrapincineration":
-                    return nameof(MoonContractType.WasteDisposal);
-                default:
-                    return trimmed;
             }
         }
 

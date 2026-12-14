@@ -5,11 +5,12 @@ using Unity.Collections;
 using Unity.Netcode;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Modules.Net;
 namespace Y4NGZCompany.Contracts._Shared
 {
     /// <summary>
-    /// Host-authoritative fan-out for contract progression events. Defuse and Payload own
-    /// NetworkBehaviours and publish through their own ClientRpcs; every other sub-objective is
+    /// Host-authoritative fan-out for contract progression events. Payload owns a
+    /// NetworkBehaviour and publishes through its own ClientRpc; every other sub-objective is
     /// resolved in static contract state, so it rides this named-message channel instead. Either
     /// way the outcome is identical: the host decides once, and every machine raises the same
     /// <see cref="ContractProgressionEvent"/> locally so a subscriber can filter to its own player.
@@ -17,18 +18,15 @@ namespace Y4NGZCompany.Contracts._Shared
     internal static class ContractProgressionNetwork
     {
         private const string ProgressionMessage = "Y4NGZCompany.ContractProgression.v1";
-        // #406: a client asks for this round's ledger the moment its handler exists. Named
-        // messages sent before that registration were dropped on the floor with no replay, so a
-        // client that finished loading late simply never saw the sub-objectives it had earned.
+        // A client asks for this round's ledger as soon as its handler exists: NGO drops a named
+        // message that arrives before its handler is registered and replays nothing, so a client
+        // that finishes loading late would otherwise miss the sub-objectives it earned.
         private const string ReplayRequestMessage = "Y4NGZCompany.ContractProgression.Replay.v1";
         private const int MaxTextLength = 96;
         private const int WriterCapacity = 1024;
         /// <summary>Bound on the host's per-round replay ledger; a round cannot plausibly exceed it.</summary>
         private const int MaxReplayEvents = 256;
-        // #435: the messaging manager, not the NetworkManager, is what handlers live on. NGO
-        // builds a new one per StartHost/StartClient while the singleton persists, so a
-        // NetworkManager-keyed latch silently skips registration in a session's second lobby.
-        private static CustomMessagingManager _registeredMessaging;
+        private static readonly NamedMessageRegistration Messages = BuildMessages();
 
         /// <summary>
         /// Host-side: every event published this round, in publish order, capped.
@@ -59,44 +57,37 @@ namespace Y4NGZCompany.Contracts._Shared
         private static int _replayRequests;
         private static float _nextReplayRequestAt;
         private static bool _replaySatisfied;
+        private static bool _replayGaveUpLogged;
         private static string _clientRoundId = string.Empty;
 
-        internal static void EnsureNetworkHandlers()
+        private static NamedMessageRegistration BuildMessages()
         {
-            NetworkManager network = NetworkManager.Singleton;
-            if (network == null || network.CustomMessagingManager == null || !network.IsListening)
-                return;
-
-            CustomMessagingManager messaging = network.CustomMessagingManager;
-            if (ReferenceEquals(messaging, _registeredMessaging))
+            var registration = new NamedMessageRegistration(
+                "contract progression",
+                new NamedMessageHandler(ProgressionMessage, OnProgressionMessage),
+                new NamedMessageHandler(ReplayRequestMessage, OnReplayMessage));
+            registration.Registered += _ =>
             {
-                RequestReplay(network, messaging);
-                return;
-            }
-
-            if (_registeredMessaging != null)
-            {
-                try { _registeredMessaging.UnregisterNamedMessageHandler(ProgressionMessage); }
-                catch { }
-                try { _registeredMessaging.UnregisterNamedMessageHandler(ReplayRequestMessage); }
-                catch { }
-            }
-
-            try
-            {
-                messaging.RegisterNamedMessageHandler(ProgressionMessage, OnProgressionMessage);
-                messaging.RegisterNamedMessageHandler(ReplayRequestMessage, OnReplayMessage);
-                _registeredMessaging = messaging;
                 // A new messaging manager is a new lobby: neither side's bookkeeping carries over.
                 ResetLedger();
                 ResetClientReplayState(ContractProgressionEvents.CurrentRoundId());
                 ContractsBootstrap.Log?.LogDebug("[MoonContracts.Progression] Progression message handlers registered.");
-                RequestReplay(network, messaging);
-            }
-            catch (Exception ex)
-            {
-                ContractsBootstrap.Log?.LogDebug($"[MoonContracts.Progression] Handler registration skipped: {ex.Message}");
-            }
+            };
+            return registration;
+        }
+
+        /// <summary>
+        /// Called every tick. <see cref="RequestReplay"/> runs once per tick while the handlers are
+        /// on this lobby's messaging manager; on the tick that registers them it runs after the new
+        /// lobby's resets.
+        /// </summary>
+        internal static void EnsureNetworkHandlers()
+        {
+            Messages.EnsureRegistered();
+            // Null with no live session, while not listening and after a failed registration.
+            NetworkManager network = Messages.RegisteredNetworkManager;
+            if (network != null)
+                RequestReplay(network, network.CustomMessagingManager);
         }
 
         private static void ResetLedger()
@@ -114,6 +105,7 @@ namespace Y4NGZCompany.Contracts._Shared
             _replayRequests = 0;
             _nextReplayRequestAt = 0f;
             _replaySatisfied = false;
+            _replayGaveUpLogged = false;
         }
 
         private static void RequestReplay(NetworkManager network, CustomMessagingManager messaging)
@@ -121,15 +113,21 @@ namespace Y4NGZCompany.Contracts._Shared
             if (network.IsServer || messaging == null || !network.IsConnectedClient)
                 return;
 
-            // #716/B13: this runs every frame on every client. The round-change check cannot
-            // move below the _replaySatisfied early-out — a satisfied client would then never
-            // notice the next round and never ask for its ledger — so the fix is on the other
-            // side: CurrentRoundId() now compares the seed and level ints and only rebuilds
-            // the string when they actually move, and the comparison below short-circuits on
-            // reference equality for the cached instance.
+            // Runs every frame on every client. The round-change check cannot move below the
+            // _replaySatisfied early-out: a satisfied client would never notice the next round and
+            // never ask for its ledger. CurrentRoundId() only rebuilds its string when the seed or
+            // level moves, and the comparison below short-circuits on reference equality.
             string roundId = ContractProgressionEvents.CurrentRoundId();
             if (!string.Equals(roundId, _clientRoundId, StringComparison.Ordinal))
                 ResetClientReplayState(roundId);
+
+            // Latched: the give-up state holds for the rest of the round on a per-frame path, so its line is built once.
+            if (!_replayGaveUpLogged && !_replaySatisfied && _replayRequests >= MaxReplayRequests
+                && UnityEngine.Time.realtimeSinceStartup >= _nextReplayRequestAt)
+            {
+                _replayGaveUpLogged = true;
+                ContractMessageDrops.ReplayGaveUp(ContractsBootstrap.Log, "Progression", "this round's progression events", _replayRequests, roundId);
+            }
 
             if (_replaySatisfied
                 || _replayRequests >= MaxReplayRequests
@@ -175,12 +173,14 @@ namespace Y4NGZCompany.Contracts._Shared
             try
             {
                 reader.ReadValueSafe(out int schemaVersion);
-                if (schemaVersion != ContractProgressionEvents.CurrentSchemaVersion)
+                if (!ContractMessageDrops.SchemaMatches(
+                        ContractsBootstrap.Log, "Progression", schemaVersion, ContractProgressionEvents.CurrentSchemaVersion, senderClientId))
                     return;
                 ReadText(ref reader, out roundId);
             }
-            catch
+            catch (Exception ex)
             {
+                ContractMessageDrops.ReadFailed(ContractsBootstrap.Log, "Progression", "Replay message unreadable", senderClientId, ex);
                 return;
             }
 
@@ -358,7 +358,7 @@ namespace Y4NGZCompany.Contracts._Shared
             WriteText(ref writer, progressionEvent.ContractType);
             WriteText(ref writer, progressionEvent.SourceLabel);
             WriteText(ref writer, progressionEvent.RiskLevel);
-            // #1201: appended after the last string, so the message name stays .v1. An older
+            // Appended after the last string, so the message name stays .v1. An older
             // client stops reading before it and ignores it; an older host never sends it and the
             // reader below defaults it to false. Replay re-writes the stored event, so a late
             // joiner gets the flag too.
@@ -393,7 +393,11 @@ namespace Y4NGZCompany.Contracts._Shared
                 }
 
                 if (!Enum.IsDefined(typeof(ContractProgressionEventKind), kind))
+                {
+                    ContractMessageDrops.Dropped(ContractsBootstrap.Log, "Progression", "undefined event kind",
+                        $"kind={kind} from client {senderClientId} (event '{eventId}'); this build does not define that kind, so the event is not applied");
                     return;
+                }
 
                 // Every id on this channel is unique per (round, occurrence, credited player), so
                 // an id already seen here can only be the replay overlapping the live mirror.

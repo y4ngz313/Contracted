@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using BepInEx.Bootstrap;
@@ -331,5 +332,156 @@ namespace Y4NGZCompany.Escalations.Bundy
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void EndFinisherGoreImpl(int key, string reason) =>
             BloodFXDirector.EndFinisherGore(key, reason);
+
+        // ---------------------------------------------------------------- finisher gib
+
+        private const string FinisherGibSourceKey = "Bundy.Chainsaw";
+        private const string GibApiTypeName = "Y4NGZCompany.Experience.BloodFX.BloodFXGibApi";
+
+        private static bool? _hasAuthorizedKindMask;
+
+        /// <summary>
+        /// #1702 S11 D4: ask BloodFX to gib the finisher death about to be dealt to
+        /// <paramref name="victim"/>, choosing the variant's kind among those the host authorizes
+        /// now. Call on the victim's owner immediately before <c>KillPlayer</c>. Never throws: a
+        /// failing BloodFX must not block the death.
+        /// </summary>
+        /// <param name="kind">The kind BloodFX tagged the death with; 0 when it tagged none.</param>
+        /// <param name="failure">Why no kind was tagged; null when one was.</param>
+        internal static bool RequestFinisherGib(PlayerControllerB victim, int bodyIndex, out int kind, out string failure)
+        {
+            kind = BundyFinisherGibKind.None;
+            failure = null;
+            if (!Available)
+            {
+                failure = "BloodFX absent";
+                return false;
+            }
+
+            try
+            {
+                // A BloodVFX before 1.1.2 has no AuthorizedKindMask. Naming it faults the whole
+                // Impl when it is compiled, so that BloodVFX takes the legacy request instead.
+                return HasAuthorizedKindMask()
+                    ? RequestFinisherGibImpl(victim, bodyIndex, out kind, out failure)
+                    : RequestLegacyFinisherGibImpl(victim, out kind, out failure);
+            }
+            catch (System.Exception e)
+            {
+                kind = BundyFinisherGibKind.None;
+                failure = $"{e.GetType().Name}: {e.Message}";
+                return false;
+            }
+        }
+
+        private static bool HasAuthorizedKindMask() =>
+            _hasAuthorizedKindMask ??= FindAuthorizedKindMask();
+
+        // #1702 S11: looks the method up by name on the loaded BloodFX plugin's assembly, so this
+        // check compiles against any BloodVFX. Resolved once; any failure reads as absent. The
+        // plugin is matched with a plain null test: BepInEx's manager object may have been
+        // destroyed by another mod, which Unity's == would report as null.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool FindAuthorizedKindMask()
+        {
+            try
+            {
+                if (!Chainloader.PluginInfos.TryGetValue(BloodFXPluginGuid, out BepInEx.PluginInfo plugin) || !(plugin.Instance is object instance))
+                    return false;
+
+                System.Type api = instance.GetType().Assembly.GetType(GibApiTypeName, false);
+                MethodInfo method = api?.GetMethod(
+                    "AuthorizedKindMask", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(string) }, null);
+                return method != null && method.ReturnType == typeof(int);
+            }
+            catch (System.Exception)
+            {
+                return false;
+            }
+        }
+
+        // BloodVFX 1.1.2+: the only method that names AuthorizedKindMask.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool RequestFinisherGibImpl(PlayerControllerB victim, int bodyIndex, out int kind, out string failure)
+        {
+            int selected = BundyFinisherGibKind.Select(bodyIndex, BloodFXGibApi.AuthorizedKindMask(FinisherGibSourceKey));
+            if (selected == BundyFinisherGibKind.None)
+            {
+                // #1702 S11: nothing is authorized, so this request is refused. When the reason is
+                // the host's 'Stranger Chainsaw Effect' at Off, BloodFX still names the death
+                // Bundy.Chainsaw and keeps it vanilla; without the request the velocity and cause
+                // rules would decide it. Any other refusal leaves nothing behind.
+                BloodFXGibApi.RequestGib(victim, FinisherGibSourceKey, BundyFinisherGibKind.Preferred(bodyIndex));
+                kind = BundyFinisherGibKind.None;
+                failure = "no kind authorized for Bundy.Chainsaw (the host's source is Off, or gib deaths are unavailable)";
+                return false;
+            }
+
+            if (BloodFXGibApi.RequestGib(victim, FinisherGibSourceKey, selected))
+            {
+                kind = selected;
+                failure = null;
+                return true;
+            }
+
+            kind = BundyFinisherGibKind.None;
+            failure = $"BloodFX refused authorized kind {selected}";
+            return false;
+        }
+
+        // #1702 S11: BloodVFX 1.1.1 has neither AuthorizedKindMask nor source allowances, so
+        // Bundy.Chainsaw follows its 'Modded Creature Death Effect' rule, which can only be Full or Off;
+        // a refused request there changes nothing. Names only RequestGib, which 1.1.1 already has.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool RequestLegacyFinisherGibImpl(PlayerControllerB victim, out int kind, out string failure)
+        {
+            if (BloodFXGibApi.RequestGib(victim, FinisherGibSourceKey, BundyFinisherGibKind.Full))
+            {
+                kind = BundyFinisherGibKind.Full;
+                failure = null;
+                return true;
+            }
+
+            kind = BundyFinisherGibKind.None;
+            failure = "BloodVFX before 1.1.2 refused the Creature Mod Full request";
+            return false;
+        }
+
+        // ------------------------------------------------------------------ code warm
+
+        /// <summary>
+        /// #1863 S2: pays <see cref="FindAuthorizedKindMask"/>'s one lookup (pure reflection, cached
+        /// for the process) ahead of the first finisher gib. Nothing with BloodFX absent.
+        /// </summary>
+        internal static void PrepareFinisherGib()
+        {
+            if (Available)
+                HasAuthorizedKindMask();
+        }
+
+        /// <summary>
+        /// #1863 S2: whether <see cref="BundyFinisherCodeWarm"/> may compile <paramref name="method"/>,
+        /// one of this class's or of a type nested in it. Compiling an <c>*Impl</c> resolves the BloodFX
+        /// types it names, the fault the split above keeps out of a profile without BloodFX, so those
+        /// compile only with BloodFX loaded, and of the two finisher gib Impls only the one this BloodVFX
+        /// takes (the other names a method an older BloodVFX lacks). Nested types are compiler-generated
+        /// code that may come from an Impl, so they follow BloodFX's presence too.
+        /// </summary>
+        internal static bool CompilesAhead(MethodBase method)
+        {
+            if (method.DeclaringType != typeof(BundyBloodFXBridge))
+                return Available;
+
+            string name = method.Name;
+            if (!name.EndsWith("Impl", System.StringComparison.Ordinal))
+                return true;
+            if (!Available)
+                return false;
+            if (name == nameof(RequestFinisherGibImpl))
+                return HasAuthorizedKindMask();
+            if (name == nameof(RequestLegacyFinisherGibImpl))
+                return !HasAuthorizedKindMask();
+            return true;
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -6,6 +7,7 @@ using BepInEx;
 using GameNetcodeStuff;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Interop;
 
 namespace Y4NGZCompany.Contracts.PestControl
 {
@@ -71,6 +73,9 @@ namespace Y4NGZCompany.Contracts.PestControl
         private static bool _packFailureLogged;
         private static bool _disabledByPackFailure;
 
+        /// <summary>Whether registering the lever pack was tried and refused; reads only.</summary>
+        internal static bool PackDisabled => _disabledByPackFailure;
+
         // The Interactions API initializes after this plugin, so an early registration attempt
         // fails with interaction_animation_api_not_initialized. That failure is transient: retry
         // (throttled) instead of permanently falling back to the legacy path.
@@ -124,25 +129,21 @@ namespace Y4NGZCompany.Contracts.PestControl
 
             try
             {
-                _apiType = FindType("Y4NGZInteractions.InteractionAnimationApi.LCInteractionAnimationAPI");
-                _packDefinitionType = FindType("Y4NGZInteractions.InteractionAnimationApi.InteractionAnimationPackDefinition");
-                _interactionDefinitionType = FindType("Y4NGZInteractions.InteractionAnimationApi.InteractionAnimationDefinition");
-                _presentationKindType = FindType("Y4NGZInteractions.InteractionAnimationApi.InteractionAnimationPresentationKind");
-                _requestType = FindType("Y4NGZInteractions.InteractionAnimationApi.InteractionAnimationRequest");
-                _handleType = FindType("Y4NGZInteractions.InteractionAnimationApi.InteractionAnimationHandle");
-                _stopReasonType = FindType("Y4NGZInteractions.InteractionAnimationApi.InteractionAnimationStopReason");
-
-                if (_apiType == null ||
-                    _packDefinitionType == null ||
-                    _interactionDefinitionType == null ||
-                    _presentationKindType == null ||
-                    _requestType == null ||
-                    _handleType == null ||
-                    _stopReasonType == null)
+                // No log for an absent Interactions: Pest warns the same line whether it is absent
+                // or lacks a type.
+                if (!InteractionsBridge.TryResolveApiTypes(null, null, null, out InteractionsBridge.ApiTypes types, out _))
                 {
                     LogResolutionFailureOnce("required Y4NGZInteractions API types were not found");
                     return false;
                 }
+
+                _apiType = types.Api;
+                _packDefinitionType = types.PackDefinition;
+                _interactionDefinitionType = types.InteractionDefinition;
+                _presentationKindType = types.PresentationKind;
+                _requestType = types.Request;
+                _handleType = types.Handle;
+                _stopReasonType = types.StopReason;
 
                 _tryRegisterInteractionPack = _apiType.GetMethod(
                     "TryRegisterInteractionPack",
@@ -363,6 +364,8 @@ namespace Y4NGZCompany.Contracts.PestControl
                 SetProperty(request, "Player", player);
                 SetProperty(request, "PackId", PackId);
                 SetProperty(request, "InteractionId", interactionId);
+                Y4NGZCore.Interop.InteractionsBridge.ApplyPriorityConflictPolicy(
+                    request, "StationOrMovement");
 
                 object[] args = { request, null, null };
                 bool started = (bool)_tryStartInteraction.Invoke(null, args);
@@ -399,8 +402,8 @@ namespace Y4NGZCompany.Contracts.PestControl
 
         /// <summary>
         /// Ends a throw. The graceful path fires the authored exit trigger and crossfades back to
-        /// Neutral over the manifest's exitSeconds, which is the whole reason the exit no longer
-        /// reads as the arm vanishing; a hard stop is only for interruption.
+        /// Neutral over the manifest's exitSeconds, which keeps the exit from reading as the arm
+        /// vanishing; a hard stop is only for interruption.
         /// </summary>
         internal static bool TryEndLeverThrow(object handle, bool interrupted)
         {
@@ -458,7 +461,7 @@ namespace Y4NGZCompany.Contracts.PestControl
         {
             object pack = Activator.CreateInstance(_packDefinitionType);
             SetProperty(pack, "PackId", PackId);
-            SetProperty(pack, "Version", ContractsBootstrap.PLUGIN_VERSION);
+            SetProperty(pack, "Version", Plugin.Version);
             SetProperty(pack, "AssetRootPath", Path.GetDirectoryName(resolvedBundlePath) ?? string.Empty);
 
             Array interactions = Array.CreateInstance(_interactionDefinitionType, 2);
@@ -593,19 +596,6 @@ namespace Y4NGZCompany.Contracts.PestControl
                 reason.IndexOf("controller_missing", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private static Type FindType(string fullName)
-        {
-            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-            for (int i = 0; i < assemblies.Length; i++)
-            {
-                Type type = assemblies[i].GetType(fullName, throwOnError: false);
-                if (type != null)
-                    return type;
-            }
-
-            return null;
-        }
-
         private static void SetProperty(object target, string propertyName, object value)
         {
             PropertyInfo property = target?.GetType().GetProperty(
@@ -623,32 +613,17 @@ namespace Y4NGZCompany.Contracts.PestControl
             if (Path.IsPathRooted(fileName))
                 return fileName;
 
-            string companyPluginPath = Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", fileName);
-            if (File.Exists(companyPluginPath))
-                return companyPluginPath;
+            return InteractionsBridge.ResolvePackageFile(RuntimeAssetFolders(), fileName);
+        }
 
-            string assemblyDirectory = Path.GetDirectoryName(
-                typeof(PestControlLeverInteractionsBridge).Assembly.Location);
-            if (!string.IsNullOrWhiteSpace(assemblyDirectory))
-            {
-                string assemblyPath = Path.Combine(assemblyDirectory, fileName);
-                if (File.Exists(assemblyPath))
-                    return assemblyPath;
-            }
-
-            string interactionsPluginPath = Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZInteractions", fileName);
-            if (File.Exists(interactionsPluginPath))
-                return interactionsPluginPath;
-
-            string pluginRootPath = Path.Combine(Paths.PluginPath, fileName);
-            if (File.Exists(pluginRootPath))
-                return pluginRootPath;
-
-            string baseDirectoryPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
-            if (File.Exists(baseDirectoryPath))
-                return baseDirectoryPath;
-
-            return companyPluginPath;
+        /// <summary>Where the lever pack's files are looked for, in order; the first is where they belong.</summary>
+        private static IEnumerable<string> RuntimeAssetFolders()
+        {
+            yield return Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany");
+            yield return Path.GetDirectoryName(typeof(PestControlLeverInteractionsBridge).Assembly.Location);
+            yield return Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZInteractions");
+            yield return Paths.PluginPath;
+            yield return AppDomain.CurrentDomain.BaseDirectory;
         }
 
         private static string JsonFloat(float value)

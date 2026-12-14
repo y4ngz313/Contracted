@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -8,7 +7,6 @@ using Y4NGZCompany.Escalations.Bundy;
 using Y4NGZCompany.Escalations.Bundy.AI;
 using Y4NGZCompany.Facility.Elevators;
 using GameNetcodeStuff;
-using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -64,13 +62,14 @@ public abstract partial class BundyAIBase
         float radius = agent != null
             ? Mathf.Clamp(agent.radius * 0.9f, 0.24f, 0.42f)
             : 0.32f;
+        float castDistance = distance + MovementWallClampPadding;
 
         if (!Physics.SphereCast(
                 origin,
                 radius,
                 direction,
                 out RaycastHit hit,
-                distance + MovementWallClampPadding,
+                castDistance,
                 GetWorldCollisionMask(),
                 QueryTriggerInteraction.Ignore) ||
             !IsBundyMovementBlockingSurface(hit))
@@ -79,19 +78,19 @@ public abstract partial class BundyAIBase
             return;
         }
 
-        bool openedDoor = _doorOpener != null && _doorOpener.ForceOpenDoorForCollider(hit.collider);
         Vector3 hitNormal = hit.normal.sqrMagnitude > 0.001f ? hit.normal.normalized : -direction;
         _lastMovementClampHitNormal = hitNormal;
         _lastMovementClampHitAt = Time.time;
 
         Vector3 contactPosition = previous + direction * Mathf.Max(0f, hit.distance - MovementWallClampPadding);
 
-        // #271: a closed door leaf is ~0.1m thick and does not carve the NavMesh while unlocked, so the
+        // A closed door leaf is ~0.1m thick and does not carve the NavMesh while unlocked, so the
         // slide-and-resample below sees near-mesh on BOTH sides and phased him through in one frame.
-        // Hold on the near side while the opener works instead. Doors ONLY — the hold must never come
-        // back for general geometry (#306). Locked doors skip the hold entirely (policy pending, #278),
-        // and the hold window caps at MovementWallClampDoorHoldMaxSeconds so a door that will not open
-        // falls through to the normal slide.
+        // Hold on the near side instead while vanilla's enemy door meter (DoorLock.OnTriggerStay) opens it.
+        // Doors ONLY — the hold must never come back for general geometry. A locked door gets no hold:
+        // nothing opens it there (only a door saw that ran its full length unlocks it), and the hold exists
+        // only to wait for an open that will come. The hold window caps at MovementWallClampDoorHoldMaxSeconds
+        // so a door that will not open falls through to the normal slide.
         DoorLock blockingDoor = hit.collider.GetComponentInParent<DoorLock>();
         if (blockingDoor != null && !blockingDoor.isLocked && !BundyDoorOpener.DoorIsOpen(blockingDoor))
         {
@@ -129,8 +128,7 @@ public abstract partial class BundyAIBase
                     _nextMovementWallClampLogAt = Time.time + MovementWallClampDiagnosticIntervalSeconds;
                     LogDiagnostic(BundyLogCategory.Movement, BundyLogGate.DefaultVerbosity,
                         $"Movement wall clamp door hold: door={ColliderLabel(hit.collider)}, " +
-                        $"layer={hit.collider.gameObject.layer}, openedDoor={openedDoor}, " +
-                        $"held={FormatVector(holdPosition)}.");
+                        $"layer={hit.collider.gameObject.layer}, held={FormatVector(holdPosition)}.");
                 }
                 return;
             }
@@ -182,13 +180,23 @@ public abstract partial class BundyAIBase
         _lastMovementWallClampPosition = resolvedPosition;
 
         if (CanResolveChainsawWallImpact())
-            ResolveChainsawWallImpact(hit.point, hit.normal.sqrMagnitude > 0.001f ? hit.normal : -direction, hit.collider, "movement wall clamp");
+        {
+            // A cast that started inside the wall whose surface cannot be recovered still strikes it; its effects
+            // sit at the cast origin, facing back along the move.
+            bool surfaceFound = TryGetCastHitSurface(hit, origin, direction, castDistance, out Vector3 point, out Vector3 normal);
+            ResolveChainsawWallImpact(
+                surfaceFound ? point : origin,
+                surfaceFound && normal.sqrMagnitude > 0.001f ? normal : -direction,
+                hit.collider,
+                "movement wall clamp",
+                surfaceFound);
+        }
 
         if (Time.time >= _nextMovementWallClampLogAt)
         {
             _nextMovementWallClampLogAt = Time.time + MovementWallClampDiagnosticIntervalSeconds;
             LogDiagnostic(
-                $"Movement wall clamp slide: collider={ColliderLabel(hit.collider)}, openedDoor={openedDoor}, " +
+                $"Movement wall clamp slide: collider={ColliderLabel(hit.collider)}, " +
                 $"from={FormatVector(previous)}, attempted={FormatVector(current)}, slid={FormatVector(resolvedPosition)}.");
         }
     }
@@ -286,23 +294,13 @@ public abstract partial class BundyAIBase
 
     private void RunBaseAIIntervalIfSafe()
     {
-        long baseIntervalTimingStarted = BundyRuntimePerformanceDiagnostics.Begin();
-        try
-        {
-            if (agent == null)
-                return;
+        if (agent == null)
+            return;
 
-            if (moveTowardsDestination && agent.enabled && !agent.isOnNavMesh)
-                return;
+        if (moveTowardsDestination && agent.enabled && !agent.isOnNavMesh)
+            return;
 
-            base.DoAIInterval();
-        }
-        finally
-        {
-            BundyRuntimePerformanceDiagnostics.End(
-                BundyRuntimeStep.BaseAIInterval,
-                baseIntervalTimingStarted);
-        }
+        base.DoAIInterval();
     }
 
     private void SetLocalBehaviourState(int stateIndex)
@@ -340,7 +338,6 @@ public abstract partial class BundyAIBase
 
         _lastMotionState = motionState;
         SetMotionState(motionState);
-        LogMotionStateChangeDiagnostics(motionState);
         // Job 1: 424 lines in run 5. It is a locomotion-state trace, not a behaviour-state transition —
         // the state machine every remaining diagnosis reads through is BundyPerception, not this.
         LogInfo(BundyLogCategory.Anim, 2, $"MotionState={motionState} ({MotionStateName(motionState)}).");

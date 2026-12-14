@@ -2,6 +2,7 @@ using Unity.Netcode;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Escalations._Shared;
 
 namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
 {
@@ -69,13 +70,20 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             if (rig == null || !rig.IsValid || rig.WeaponRoot == null)
                 return;
 
-            if (!BlacksiteUpgradesWeaponBridge.IsAvailable())
+            bool available;
+            using (new MoonContractTimingScope("Soldier.Equipment.AttachHostedWeapon.Availability"))
+                available = BlacksiteUpgradesWeaponBridge.IsAvailable();
+            if (!available)
             {
                 _attachAttempted = BlacksiteUpgradesWeaponBridge.IsPermanentlyInert;
                 return;
             }
 
-            if (!BlacksiteUpgradesWeaponBridge.TryInstantiateWorldModel(rig.WeaponRoot, out GameObject model))
+            GameObject model;
+            bool instantiated;
+            using (new MoonContractTimingScope("Soldier.Equipment.AttachHostedWeapon.Instantiate"))
+                instantiated = BlacksiteUpgradesWeaponBridge.TryInstantiateWorldModel(rig.WeaponRoot, out model);
+            if (!instantiated)
             {
                 _attachAttempted = BlacksiteUpgradesWeaponBridge.IsPermanentlyInert;
                 return;
@@ -88,14 +96,16 @@ namespace Y4NGZCompany.Escalations.BlacksiteRetrieval
             modelTransform.localRotation = Quaternion.Euler(BlacksiteRetrievalTuning.HostedWeaponLocalEuler);
             modelTransform.localScale = Vector3.one * BlacksiteRetrievalTuning.HostedWeaponUniformScale;
 
-            ReseatMuzzle(rig, modelTransform);
-            BlacksiteUpgradesWeaponBridge.TryGetFireClips(out _fireClips);
-            // #929: the hosted pack's own fire clips are what a peer carrying an MX16A4 actually
-            // hears, so they get the same measured scaling to the -1 dBFS ceiling the built-in
-            // gunshot cues do - once, here, rather than per shot.
-            if (_fireClips != null)
-                for (int i = 0; i < _fireClips.Length; i++)
-                    _fireClips[i] = BlacksiteAudioPolicy.NormalizedShot(_fireClips[i]);
+            using (new MoonContractTimingScope("Soldier.Equipment.AttachHostedWeapon.Muzzle"))
+                ReseatMuzzle(rig, modelTransform);
+            AudioClip[] sourceClips;
+            using (new MoonContractTimingScope("Soldier.Equipment.AttachHostedWeapon.FireClips"))
+                BlacksiteUpgradesWeaponBridge.TryGetFireClips(out sourceClips);
+            // Preflight/inbound preparation publishes this complete, per-round set. A late join
+            // without that lead time takes the separately timed synchronous fallback; neither
+            // the pack's source array nor an earlier soldier's published array is modified.
+            using (new MoonContractTimingScope("Soldier.Equipment.AttachHostedWeapon.Normalize"))
+                _fireClips = BlacksiteAudioPolicy.NormalizedHostedShots(sourceClips);
 
             ContractsBootstrap.Log?.LogInfo(
                 $"[MoonContracts.Blacksite] Soldier {_soldier?.MemberIndex ?? -1} is carrying a hosted MX16A4"

@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using UnityEngine;
 using UnityEngine.AI;
+using Y4NGZCore.Interop;
 
 namespace Y4NGZCompany.Facility.Elevators;
 
@@ -22,6 +23,9 @@ internal sealed class SmartElevatorRideCoordinator
     private const float ElevatorStallProgressEpsilon = 0.45f;
     private const float ElevatorApproachSampleDistance = 7f;
     private const float ElevatorProgressLogIntervalSeconds = 1.5f;
+    private const float ElevatorPositionSyncIntervalSeconds = 0.15f;
+    private const float WaitingForArrivalTimeoutSeconds = 25f;
+    private const float RidingTimeoutSeconds = 45f;
     private const float ElevatorWaitPauseSeconds = 0.25f;
     private const float ElevatorCommandPauseSeconds = 0.45f;
     private const string ElevatorInterfaceTypeName = "PathfindingLib.API.SmartPathfinding.IElevator";
@@ -33,6 +37,8 @@ internal sealed class SmartElevatorRideCoordinator
     private Vector3 _lastApproachDestination;
     private float _lastApproachDistance = float.PositiveInfinity;
     private float _lastApproachProgressAt;
+    private float _stageStartedAt;
+    private float _nextPositionSyncAt;
     private float _nextProgressLogAt;
 
     // A ride owns the agent: KeepActorOnElevator/ForceActorOntoElevator call ResetPath every tick,
@@ -84,6 +90,16 @@ internal sealed class SmartElevatorRideCoordinator
                     return true;
                 }
 
+                // A9-F5: bound PathfindingLib elevator waits so a stalled or held car never softlocks the actor.
+                if (_stageStartedAt > 0f && Time.time - _stageStartedAt >= WaitingForArrivalTimeoutSeconds)
+                {
+                    log?.Invoke(
+                        $"Elevator ride wait timed out after {WaitingForArrivalTimeoutSeconds:F0}s at {FloorLabel(_activeFloor)}; restarting route.");
+                    Reset();
+                    restartTask = true;
+                    return false;
+                }
+
                 issueDestination?.Invoke(issuedDestination);
                 pause?.Invoke(ElevatorWaitPauseSeconds);
                 LogProgress(
@@ -98,12 +114,23 @@ internal sealed class SmartElevatorRideCoordinator
                 issuedDestination = info.InsideButton.position + _rideOffset;
                 if (IsFloorCurrentAndOpen(info, _activeFloor))
                 {
+                    actor.SyncPositionToClients();
                     log?.Invoke(
                         $"Elevator ride exit: destinationFloor={FloorLabel(_activeFloor)}, " +
                         $"inside={FormatVector(info.InsideButton.position)}, actor={FormatVector(actor.transform.position)}.");
                     Reset();
                     restartTask = true;
                     return true;
+                }
+
+                if (_stageStartedAt > 0f && Time.time - _stageStartedAt >= RidingTimeoutSeconds)
+                {
+                    actor.SyncPositionToClients();
+                    log?.Invoke(
+                        $"Elevator ride transit timed out after {RidingTimeoutSeconds:F0}s toward {FloorLabel(_activeFloor)}; restarting route.");
+                    Reset();
+                    restartTask = true;
+                    return false;
                 }
 
                 pause?.Invoke(ElevatorWaitPauseSeconds);
@@ -194,6 +221,9 @@ internal sealed class SmartElevatorRideCoordinator
                 $"inside={FormatVector(info.InsideButton.position)}, actor={FormatVector(actor.transform.position)}.");
             info.CallFloor(elevatorFloor);
             _stage = RideStage.Riding;
+            _stageStartedAt = Time.time;
+            _nextPositionSyncAt = Time.time + ElevatorPositionSyncIntervalSeconds;
+            actor.SyncPositionToClients();
             _activeFloor = elevatorFloor;
             _activeElevator = info.Elevator;
             _rideOffset = actor.transform.position - info.InsideButton.position;
@@ -230,6 +260,7 @@ internal sealed class SmartElevatorRideCoordinator
         }
 
         _stage = RideStage.WaitingForArrival;
+        _stageStartedAt = Time.time;
         _activeFloor = elevatorFloor;
         _activeElevator = info.Elevator;
         _rideOffset = Vector3.zero;
@@ -244,6 +275,8 @@ internal sealed class SmartElevatorRideCoordinator
         _activeFloor = null;
         _activeElevator = null;
         _rideOffset = Vector3.zero;
+        _stageStartedAt = 0f;
+        _nextPositionSyncAt = 0f;
         ResetApproachTracking();
         _nextProgressLogAt = 0f;
     }
@@ -253,7 +286,7 @@ internal sealed class SmartElevatorRideCoordinator
         return info.DoorsAreOpen && ReferenceEquals(info.CurrentFloor, floor);
     }
 
-    private static void KeepActorOnElevator(EnemyAI actor, NavMeshAgent agent, ElevatorInfo info)
+    private void KeepActorOnElevator(EnemyAI actor, NavMeshAgent agent, ElevatorInfo info)
     {
         actor.MoveWithMineshaftElevator();
         Vector3 target = info.InsideButton.position;
@@ -278,6 +311,13 @@ internal sealed class SmartElevatorRideCoordinator
         {
             actor.transform.position = target;
             actor.serverPosition = target;
+        }
+
+        // A11-F4: push elevator ride position to remote clients while DoAIInterval is paused.
+        if (Time.time >= _nextPositionSyncAt)
+        {
+            _nextPositionSyncAt = Time.time + ElevatorPositionSyncIntervalSeconds;
+            actor.SyncPositionToClients();
         }
     }
 
@@ -448,7 +488,7 @@ internal sealed class SmartElevatorRideCoordinator
 
     private static Type ResolveElevatorInterfaceType(object elevator)
     {
-        Type interfaceType = FindType(ElevatorInterfaceTypeName);
+        Type interfaceType = TypeLookup.Find(ElevatorInterfaceTypeName);
         if (interfaceType != null && (elevator == null || interfaceType.IsInstanceOfType(elevator)))
             return interfaceType;
 
@@ -465,29 +505,6 @@ internal sealed class SmartElevatorRideCoordinator
         }
 
         return interfaceType;
-    }
-
-    private static Type FindType(string fullName)
-    {
-        Type type = Type.GetType(fullName, throwOnError: false);
-        if (type != null)
-            return type;
-
-        Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-        for (int i = 0; i < assemblies.Length; i++)
-        {
-            try
-            {
-                type = assemblies[i].GetType(fullName, throwOnError: false);
-                if (type != null)
-                    return type;
-            }
-            catch
-            {
-            }
-        }
-
-        return null;
     }
 
     private static bool LogElevatorInfoFailure(Action<string> log, Type floorType, Type elevatorType, string missingMember)
